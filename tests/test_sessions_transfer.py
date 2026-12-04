@@ -29,12 +29,16 @@ class FakeSender:
     def __init__(self) -> None:
         self.sent: list[str] = []
         self.documents: list = []
+        self.photos: list = []
 
     async def send_message(self, chat_id: int, text: str, reply_markup=None) -> None:
         self.sent.append(text)
 
     async def send_document(self, chat_id: int, document, caption: str | None = None) -> None:
         self.documents.append((document, caption))
+
+    async def send_photo(self, chat_id: int, photo) -> None:
+        self.photos.append(photo)
 
 
 class FakeMessage:
@@ -495,6 +499,36 @@ def test_setup_files_are_ready_to_hand_out(monkeypatch):
     assert setup_repo_url() == "https://github.com/jheujfgbe/flbot-bot"
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/other")
     assert setup_repo_url() == "https://github.com/someone/other"
+
+
+async def test_new_platform_error_reaches_owner_with_screenshot(tmp_path, monkeypatch):
+    """Биржа не разобралась — владелец видит ошибку и снимок страницы, без повторов."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.owner_id = 1
+        shots = tmp_path / "shots"
+        shots.mkdir()
+        (shots / "workzilla-unparsed-1.png").write_bytes(b"\x89PNG")
+        monkeypatch.setattr("flbot.telegram.bot.SCREENSHOTS", shots)
+        status = types.SimpleNamespace(error=None, adapter=types.SimpleNamespace(title="Workzilla"))
+        app.registry = types.SimpleNamespace(statuses={"workzilla": status})
+
+        status.error = "лента загрузилась, но карточки не узнаны (снимок: workzilla-unparsed-1.png)"
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 1 and "<b>Workzilla</b>" in app.bot.sent[0]
+        assert len(app.bot.photos) == 1
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 1  # та же ошибка — не спамим
+
+        status.error = None
+        await app.report_platform_problems()
+        status.error = "страница не открылась (TimeoutError)"
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 2 and "TimeoutError" in app.bot.sent[1]
+        assert len(app.bot.photos) == 1  # у этой ошибки снимка нет
+    finally:
+        await db.close()
 
 
 async def test_replied_orders_stay_visible_to_other_accounts(tmp_path):

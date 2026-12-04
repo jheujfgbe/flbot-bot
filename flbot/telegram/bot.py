@@ -55,6 +55,7 @@ from flbot.platforms import session_store
 from flbot.platforms.browser import (
     ON_WINDOWS,
     PLATFORMS,
+    SCREENSHOTS,
     SEND_NOTE,
     SessionError,
     Sessions,
@@ -227,6 +228,7 @@ class BotApp:
         self._tail: deque[str] = tail if tail is not None else deque(maxlen=800)
         self.sessions = Sessions(env.telegram_bot_token)
         self._pending_send: dict[int, dict] = {}  # чат -> отклик, форму по которому показали и ждут «✅»
+        self._alerted: dict[str, str] = {}  # биржа -> ошибка, о которой владельцу уже рассказали
 
     # --- базовые вещи ---
 
@@ -787,6 +789,7 @@ class BotApp:
                 log.warning("не получилось получить заказы: %r", exc)
                 await self.say(self.owner_id, f"⚠ Не получилось получить заказы: {esc(str(exc)[:300])}")
                 return stats
+            await self.report_platform_problems()
             stats.new = len(pending)
             owner_persona = await self.persona(self.owner_id)
             recent = await self.db.recent_proposals()
@@ -823,6 +826,30 @@ class BotApp:
                 await self.apply_auto(passed, stats)
             stats.delivered = await self.deliver()
         return stats
+
+    async def report_platform_problems(self) -> None:
+        """Новая ошибка биржи — владельцу в чат, со снимком страницы, если адаптор его сделал.
+
+        Биржа, которую не получилось разобрать, видна владельцу сразу, а не только в
+        «📊 Статус»; повторно о той же ошибке не пишем.
+        """
+        if self.registry is None or self.owner_id is None:
+            return
+        for platform, status in self.registry.statuses.items():
+            if status.error is None:
+                self._alerted.pop(platform, None)
+                continue
+            if self._alerted.get(platform) == status.error:
+                continue
+            self._alerted[platform] = status.error
+            await self.say(self.owner_id, f"⚠️ <b>{esc(status.adapter.title)}</b>: {esc(status.error)}")
+            shot = re.search(r"(\S+\.png)", status.error)
+            path = SCREENSHOTS / shot.group(1) if shot else None
+            if path is not None and path.exists():
+                try:
+                    await self.bot.send_photo(self.owner_id, FSInputFile(path))
+                except Exception:  # noqa: BLE001 — снимок полезен, но не обязателен
+                    log.warning("не отправился снимок страницы биржи", exc_info=True)
 
     # --- автоматический режим ---
 
