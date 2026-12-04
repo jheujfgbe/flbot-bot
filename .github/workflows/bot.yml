@@ -1,0 +1,86 @@
+name: flbot
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # подстраховка: GitHub сам поднимает раз в 6 часов
+  workflow_dispatch: {}      # ручной запуск и самозапуск из конца задачи
+
+permissions:
+  contents: write   # сохранять зашифрованное состояние на отдельную ветку
+  actions: write    # перезапускать себя в конце задачи
+
+concurrency:
+  group: flbot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверить секреты
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          missing=0
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "❌ Секрет TELEGRAM_BOT_TOKEN не задан!"
+            echo "   Добавь: Settings → Secrets and variables → Actions → New repository secret"
+            missing=1
+          fi
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "❌ Секрет LLM_API_KEY не задан!"
+            echo "   Добавь там же. Значение — ключ из файла .env"
+            missing=1
+          fi
+          if [ "$missing" = "1" ]; then
+            echo "Заполни секреты и нажми Run workflow ещё раз."
+            exit 1
+          fi
+
+      # Репозиторий публичный: база, сессии и работы лежат зашифрованными на ветке state.
+      # Восстановление идёт до установки зависимостей и до запуска бота: не прочиталось —
+      # бот не стартует, чтобы пустой базой не затереть настоящее состояние.
+      - name: Восстановить состояние (зашифрованный архив)
+        id: restore
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python -m flbot.statestore restore
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Установить зависимости
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
+          python -m playwright install-deps chromium
+
+      - name: Запустить бота (~5 ч 35 мин, до лимита задачи)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          # бот сам замечает новую версию в репозитории и завершает работу,
+          # а следующие шаги сохраняют состояние и запускают его заново
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          timeout 340m python -u -m flbot || true
+
+      - name: Сохранить состояние (зашифрованный архив)
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python -m flbot.statestore save
+
+      - name: Перезапустить себя (непрерывная работа)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run "flbot.yml" --ref "${GITHUB_REF_NAME}" && echo "Перезапуск запланирован" \
+            || echo "Не удалось перезапустить — cron поднимет по расписанию"

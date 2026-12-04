@@ -1,0 +1,332 @@
+"""Клавиатуры бота: постоянная панель и кнопки под сообщениями."""
+
+from __future__ import annotations
+
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+
+from flbot.config import AutoConfig, BotConfig
+from flbot.core.pipeline import Processed
+
+BTN_SCAN = "🔍 Сканировать"
+BTN_STATUS = "📊 Статус"
+BTN_PERSONA = "📝 Анкета"
+BTN_PERSONA_DONE = "📝 Анкета ✓"
+BTN_FILTERS = "⚙️ Фильтры"
+BTN_MODE = "🎛 Режим"
+BTN_USERS = "👥 Доступ"
+BTN_JOBS = "🛠 Работы"
+BTN_SESSIONS = "🌐 Биржи"
+BTN_LOGS = "📋 Логи"
+BTN_HELP = "❓ Помощь"
+BTN_ORDERS = "📚 Заказы"
+BTN_NOTIFY = "🔔 Уведомления"
+FILTER_EDIT_KEYS = ("min_budget", "max_budget", "include_any", "exclude")
+FILTER_LABELS = {
+    "min_budget": "💰 Бюджет от",
+    "max_budget": "💰 Бюджет до",
+    "include_any": "🔎 Обязательные слова",
+    "exclude": "🚫 Исключить слова",
+}
+BTN_PAUSE = "⏸ Пауза"
+BTN_RESUME = "▶️ Продолжить"
+BTN_CANCEL = "стоп"  # слово-выход из анкеты; кнопкой не показывается
+
+PAGE_SIZE = 8  # заказов на странице дайджеста
+
+
+def main_menu(*, is_owner: bool, paused: bool, persona_filled: bool) -> ReplyKeyboardMarkup:
+    """Постоянная панель под полем ввода. Владельцу — управление, остальным — работа."""
+    persona = KeyboardButton(text=BTN_PERSONA_DONE if persona_filled else BTN_PERSONA)
+    rows = [
+        [KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
+        [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
+        [KeyboardButton(text=BTN_SESSIONS), persona, KeyboardButton(text=BTN_FILTERS)],
+        [KeyboardButton(text=BTN_NOTIFY)],
+    ]
+    if is_owner:
+        rows.append(
+            [
+                KeyboardButton(text=BTN_USERS),
+                KeyboardButton(text=BTN_MODE),
+                KeyboardButton(text=BTN_LOGS),
+            ]
+        )
+        rows.append([KeyboardButton(text=BTN_RESUME if paused else BTN_PAUSE)])
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Ниже — панель управления ⬇️",
+    )
+
+
+def order_key(item: Processed) -> str:
+    return f"{item.order.platform}:{item.order.external_id}"
+
+
+def _on_off(value: bool) -> str:
+    return "вкл ✅" if value else "выкл"
+
+
+def mode_keyboard(config: BotConfig) -> InlineKeyboardMarkup:
+    auto: AutoConfig = config.auto
+    current = config.mode
+    marks = {"manual": "▪ ", "auto": "▪ ", "off": "▪ "}
+    marks[current] = "● "
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"{marks['manual']}✋ Ручной", callback_data="mode:manual"),
+                InlineKeyboardButton(text=f"{marks['auto']}🤖 Авто", callback_data="mode:auto"),
+                InlineKeyboardButton(text=f"{marks['off']}⏸ Пауза", callback_data="mode:off"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
+                    callback_data="cfg:auto_replies",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🛠 Авто-выполнение ТЗ: {_on_off(auto.auto_jobs)}",
+                    callback_data="cfg:auto_jobs",
+                )
+            ],
+        ]
+    )
+
+
+def digest_keyboard(
+    digest_id: str,
+    page: int,
+    pages: int,
+    items: list[Processed],
+    start: int,
+    ready_keys: set[str] = frozenset(),
+) -> InlineKeyboardMarkup:
+    """Кнопки страницы: листание и по строке на заказ — отклик и ссылка.
+
+    ready_keys — заказы, чей черновик уже написан для этого пользователя (📝 вместо ✍️).
+    """
+    rows = []
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀️", callback_data=f"pg:{digest_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="pg:stay"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="▶️", callback_data=f"pg:{digest_id}:{page + 1}"))
+        rows.append(nav)
+    for offset, item in enumerate(items):
+        key = order_key(item)
+        row = [
+            InlineKeyboardButton(
+                text="📝 отклик" if key in ready_keys else "📖 карточка",
+                callback_data=f"card:{key}",
+            )
+        ]
+        if item.order.url:
+            number = start + offset
+            title = item.order.title[:30] + ("…" if len(item.order.title) > 30 else "")
+            row.append(InlineKeyboardButton(text=f"{number}. 🔗 {title}", url=item.order.url))
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def card_keyboard(
+    item: Processed,
+    *,
+    drafted: bool,
+    can_send: bool = False,
+    already_sent: bool = False,
+) -> InlineKeyboardMarkup:
+    """Кнопки полной карточки заказа."""
+    key = order_key(item)
+    rows = []
+    if already_sent:
+        rows.append([InlineKeyboardButton(text="✅ Отклик уже отправлен", callback_data="noop")])
+    else:
+        if not drafted:
+            rows.append([InlineKeyboardButton(text="✍️ Написать отклик", callback_data=f"draft:{key}")])
+        elif can_send:
+            rows.append(
+                [InlineKeyboardButton(text="📤 Отправить отклик на биржу", callback_data=f"send:{key}")]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📋 Текст отклика отдельно", callback_data=f"text:{key}"
+                    ),
+                    InlineKeyboardButton(text="🔄 Переписать", callback_data=f"redo:{key}"),
+                ]
+            )
+    if item.declined is None:
+        rows.append([InlineKeyboardButton(text="🛠 Выполнить ТЗ", callback_data=f"run:{key}")])
+    tail = []
+    if item.order.url:
+        tail.append(InlineKeyboardButton(text="🔗 Открыть заказ", url=item.order.url))
+    tail.append(InlineKeyboardButton(text="❌ Скрыть", callback_data=f"hide:{key}"))
+    rows.append(tail)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def sessions_keyboard(platforms: dict[str, dict], open_windows: set[str]) -> InlineKeyboardMarkup:
+    """Панель биржевых сессий: по строке на биржу — войти и проверить."""
+    rows = []
+    for platform, info in platforms.items():
+        window = " 🖥открыто" if platform in open_windows else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔓 Войти — {info['title']}", callback_data=f"ses:login:{platform}"
+                ),
+                InlineKeyboardButton(
+                    text=f"✅ {info['title']}{window}", callback_data=f"ses:check:{platform}"
+                ),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="💻 Установить на компьютер", callback_data="ses:setup")])
+    rows.append([InlineKeyboardButton(text="🔄 Проверить все", callback_data="ses:check:all")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def filters_keyboard(rules) -> InlineKeyboardMarkup:
+    """Настройка фильтров: переключатели и кнопки правки значений."""
+    free = "вкл ✅" if rules.only_free_reply else "выкл"
+    risk_cycle = {"low": "medium", "medium": "high", "high": "low"}
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"💰 бюджет от ({rules.min_budget or 'любой'})",
+                    callback_data="flt:min_budget",
+                ),
+                InlineKeyboardButton(
+                    text=f"💰 до ({rules.max_budget or 'любой'})",
+                    callback_data="flt:max_budget",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔎 слова-фильтры ({len(rules.include_any)})",
+                    callback_data="flt:include_any",
+                ),
+                InlineKeyboardButton(
+                    text=f"🚫 стоп-слова ({len(rules.exclude)})",
+                    callback_data="flt:exclude",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🆓 только бесплатные: {free}", callback_data="flt:free"
+                ),
+                InlineKeyboardButton(
+                    text=f"⚠️ макс. риск: {rules.max_risk} → {risk_cycle[rules.max_risk]}",
+                    callback_data="flt:risk",
+                ),
+            ],
+        ]
+    )
+
+
+NOTIFY_MODES = {"all": "📥 Все заказы", "best": "⭐ Только лучшие", "muted": "🔕 Пауза"}
+
+
+def notify_keyboard(mode: str) -> InlineKeyboardMarkup:
+    """Персональный режим уведомлений пользователя."""
+    rows = []
+    for key, label in NOTIFY_MODES.items():
+        mark = "● " if key == mode else "○ "
+        rows.append([InlineKeyboardButton(text=f"{mark}{label}", callback_data=f"ntf:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def logs_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📄 Последние строки", callback_data="log:tail"),
+                InlineKeyboardButton(text="💾 Файлом", callback_data="log:file"),
+            ],
+            [
+                InlineKeyboardButton(text="⚠️ Только ошибки", callback_data="log:errors"),
+                InlineKeyboardButton(text="🛠 Журналы работ", callback_data="log:jobs"),
+            ],
+        ]
+    )
+
+
+def confirm_send_keyboard(key: str) -> InlineKeyboardMarkup:
+    """Шаг 2 отправки отклика: форма заполнена и снят скриншот — ждём подтверждения."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Подтвердить отправку", callback_data=f"sendgo:{key}"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data="noop"),
+            ]
+        ]
+    )
+
+
+def job_keyboard(key: str, *, finished: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if not finished:
+        rows.append(
+            [
+                InlineKeyboardButton(text="🔧 Доработать", callback_data=f"fix:{key}"),
+                InlineKeyboardButton(text="✅ Сдано заказчику", callback_data=f"done:{key}"),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="📁 Архив работы", callback_data=f"zip:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def request_access_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🙋 Запросить доступ", callback_data=f"req:{user_id}")]]
+    )
+
+
+def access_decision_keyboard(user_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Пустить", callback_data=f"usr:{user_id}:approve"),
+                InlineKeyboardButton(text="🚫 Отказать", callback_data=f"usr:{user_id}:deny"),
+            ]
+        ]
+    )
+
+
+def access_panel_keyboard(users: dict[str, dict]) -> InlineKeyboardMarkup:
+    """Панель владельца: по строке кнопок на каждого пользователя."""
+    rows = []
+    for user_id, info in users.items():
+        status = info.get("status")
+        if status == "pending":
+            rows.append(access_decision_keyboard(user_id).inline_keyboard[0])
+        elif status == "approved":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🚫 Закрыть доступ — {info.get('name', user_id)[:24]}",
+                        callback_data=f"usr:{user_id}:block",
+                    )
+                ]
+            )
+        elif status == "blocked":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🗑 Убрать из списка — {info.get('name', user_id)[:24]}",
+                        callback_data=f"usr:{user_id}:deny",
+                    )
+                ]
+            )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

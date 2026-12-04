@@ -1,0 +1,173 @@
+"""Kwork: каталог заказов по категориям, через headless Edge.
+
+Прямой HTTP-запрос к каталогу капчится, а страница в браузере отдаёт серверный HTML
+с карточками заказов. Адреса фильтров — https://kwork.ru/projects?c=<id>&page=<номер>;
+id категорий лежат в config/settings.yaml. Форма карточки проверена пробником
+probes/discover_kwork.py.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import ClassVar
+
+from flbot.models import Order
+from flbot.platforms.base import PlatformAdapter, PlatformError
+from flbot.platforms.browser_launch import launch_browser
+from flbot.platforms.http_utils import HttpClient
+
+CATALOG = "https://kwork.ru/projects"
+PAGE_PAUSE = 2.0  # секунд между загрузками страниц каталога
+
+_JS_EXTRACT = """
+() => Array.from(document.querySelectorAll('.want-card')).map(card => {
+    const pick = (selector) => card.querySelector(selector);
+    const text = (element) => element ? element.textContent.replace(/\\s+/g, ' ').trim() : '';
+    const link = pick('.wants-card__header-title a');
+    const full = pick('.wants-card__description-text div[style="display: none;"]');
+    const buyer = pick('.want-payer-statistic a[href*="/user/"]');
+    return {
+        href: link ? link.getAttribute('href') : null,
+        title: link ? link.textContent.trim() : null,
+        description: full ? full.textContent.trim() : text(pick('.wants-card__description-text')),
+        price: text(pick('.wants-card__price')),
+        price_max: text(pick('.wants-card__description-higher-price')),
+        client: buyer ? buyer.getAttribute('href') : '',
+        stats: Array.from(card.querySelectorAll('.want-card__statistic-item')).map(text),
+        informers: Array.from(card.querySelectorAll('.want-card__informers-row span')).map(text),
+    };
+})
+"""
+
+_AMOUNT = re.compile(r"\d(?:[\d\s\xa0]*\d)?")
+_FIELD = re.compile(
+    r"Размещено проектов на бирже:\s*(?P<client_projects>\d+)"
+    r"|Нанято:\s*(?P<client_hired_pct>\d+)%"
+    r"|Предложений:\s*(?P<offers>\d+)"
+)
+_TIME_LEFT = re.compile(r"Осталось:\s*(?:(\d+)\s*д\.\s*)?(?:(\d+)\s*ч\.\s*)?(?:(\d+)\s*мин\.)?")
+# Заголовок каталога всегда один и тот же — название категории берём из этого списка.
+CATEGORY_TITLES = {
+    5: "Тексты и переводы",
+    7: "Аудио, видео, съемка",
+    11: "Разработка и IT",
+    15: "Дизайн",
+    17: "SEO и трафик",
+    45: "Соцсети и маркетинг",
+    83: "Бизнес и жизнь",
+}
+# Категории, где бот способен выполнить заказ сам; id подкатегорий — из дерева на kwork.ru/projects.
+DOABLE_CATEGORIES = {
+    37: "Создание сайта",
+    38: "Доработка и настройка сайта",
+    39: "Мобильные приложения",
+    41: "Скрипты, боты и mini apps",
+    56: "Статистика и аналитика",
+    71: "Семантическое ядро",
+    73: "Тексты и наполнение сайта",
+    74: "Продающие и бизнес-тексты",
+    79: "Верстка",
+    80: "Десктоп программирование",
+    81: "Юзабилити, тесты и помощь",
+    113: "Базы данных и клиентов",
+    235: "Резюме и вакансии",
+    255: "Сервера и хостинг",
+    270: "Презентации и инфографика",
+}
+CATEGORY_TITLES |= DOABLE_CATEGORIES
+
+
+def _amount(text: str) -> float | None:
+    match = _AMOUNT.search(text or "")
+    return float(match.group(0).replace("\xa0", "").replace(" ", "")) if match else None
+
+
+def parse_card(row: dict, category: int | None = None) -> Order | None:
+    """Одна карточка каталога → заказ. None, если в карточке нет ссылки на проект."""
+    match = re.search(r"/projects/(\d+)", row.get("href") or "")
+    title = (row.get("title") or "").strip()
+    if not match or not title:
+        return None
+    desired = _amount(row.get("price"))
+    allowed = _amount(row.get("price_max"))
+    # «Желаемый бюджет» — то, что хочет заказчик; «допустимый» — потолок, который он готов дать.
+    budget_max = allowed if allowed and desired and allowed > desired else desired
+    meta = " ".join([*row.get("stats", []), *row.get("informers", [])])
+    raw = {found.lastgroup: int(found.group(found.lastgroup)) for found in _FIELD.finditer(meta)}
+    left = _TIME_LEFT.search(meta)
+    if left and any(left.groups()):
+        days, hours, minutes = (int(part or 0) for part in left.groups())
+        raw["minutes_left"] = (days * 24 + hours) * 60 + minutes
+    client = re.search(r"/user/(\d+)", row.get("client") or "")
+    return Order(
+        platform=KworkAdapter.id,
+        external_id=match.group(1),
+        title=title,
+        description=(row.get("description") or "").strip(),
+        url=f"https://kwork.ru/projects/{match.group(1)}",
+        budget_min=desired,
+        budget_max=budget_max,
+        currency="RUB" if desired is not None else None,
+        category=CATEGORY_TITLES.get(category, f"Kwork · категория {category}"),
+        client_name=client.group(1) if client else "",
+        free_to_reply=True,
+        raw=raw,
+    )
+
+
+class KworkAdapter(PlatformAdapter):
+    id: ClassVar[str] = "kwork"
+    title: ClassVar[str] = "Kwork"
+
+    def __init__(
+        self, http: HttpClient, catalog: dict[int, int] | None = None, headless: bool = True
+    ) -> None:
+        super().__init__(http)
+        self.headless = headless
+        # id категории → сколько страниц каталога читать за один опрос
+        self.catalog = catalog if catalog is not None else {11: 1}
+
+    async def fetch_orders(self) -> list[Order]:
+        pages = await asyncio.to_thread(self._fetch_pages)
+        orders = []
+        for category, cards in pages:
+            orders.extend(
+                order for order in (parse_card(card, category) for card in cards) if order is not None
+            )
+        return orders
+
+    def _fetch_pages(self) -> list[tuple[int, list[dict]]]:
+        """Синхронная часть: у Playwright свой цикл событий, ей нужен отдельный поток.
+
+        Не загрузившаяся категория пропускается: одна не должна глушить остальные.
+        """
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+
+        pages: list[tuple[int, list[dict]]] = []
+        failures: list[str] = []
+        with sync_playwright() as p:
+            browser = launch_browser(p, headless=self.headless)
+            page = browser.new_page(locale="ru-RU", viewport={"width": 1366, "height": 900})
+            for category, depth in self.catalog.items():
+                for number in range(1, depth + 1):
+                    try:
+                        pages.append(self._load(page, category, number))
+                    except PlaywrightError as exc:
+                        failures.append(f"категория {category}, стр. {number}: {exc.__class__.__name__}")  # noqa: E501 — длинная регулярка/формула
+                        break  # следующие страницы той же категории тоже не загрузятся
+                    time.sleep(PAGE_PAUSE)
+            browser.close()
+        if failures and len(failures) == len(self.catalog):
+            raise PlatformError(f"Kwork: каталог не загрузился ({failures[0]})")
+        return pages
+
+    @staticmethod
+    def _load(page, category: int, number: int) -> tuple[int, list[dict]]:
+        url = f"{CATALOG}?c={category}&page={number}"
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        # Список есть даже в пустой категории; его отсутствие — значит, страница не та.
+        page.wait_for_selector(".project-list", timeout=20_000)
+        return category, page.evaluate(_JS_EXTRACT)

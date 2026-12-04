@@ -1,0 +1,434 @@
+"""Хранилище на SQLite: заказы, решения по ним, доставка пользователям, работы, настройки."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from flbot.models import Order
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    platform       TEXT NOT NULL,
+    external_id    TEXT NOT NULL,
+    url            TEXT NOT NULL DEFAULT '',
+    title          TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    budget_min     REAL,
+    budget_max     REAL,
+    currency       TEXT,
+    category       TEXT NOT NULL DEFAULT '',
+    tags           TEXT NOT NULL DEFAULT '[]',
+    client_name    TEXT NOT NULL DEFAULT '',
+    published_at   TEXT,
+    fetched_at     TEXT NOT NULL,
+    is_vacancy     INTEGER NOT NULL DEFAULT 0,
+    free_to_reply  INTEGER,
+    status         TEXT NOT NULL DEFAULT 'new',
+    raw            TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (platform, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+
+CREATE TABLE IF NOT EXISTS proposals (
+    platform     TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    text         TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    persona_key  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    platform     TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'running',
+    folder       TEXT NOT NULL DEFAULT '',
+    report       TEXT NOT NULL DEFAULT '',
+    review       TEXT NOT NULL DEFAULT '{}',
+    rounds       INTEGER NOT NULL DEFAULT 0,
+    started_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (platform, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    chat_id       INTEGER NOT NULL,
+    platform       TEXT NOT NULL,
+    external_id    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (chat_id, platform, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+# Колонки, появившиеся после первой версии базы, — добавляются, если их нет.
+MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    # (таблица, колонка, описание колонки)
+    ("orders", "decision", "TEXT NOT NULL DEFAULT ''"),  # JSON: оценка модели, причина отказа
+    ("orders", "decided_at", "TEXT NOT NULL DEFAULT ''"),  # когда модель решила показывать
+    ("orders", "taken_at", "TEXT NOT NULL DEFAULT ''"),  # заказ взят в работу
+    ("proposals", "persona_key", "TEXT NOT NULL DEFAULT ''"),  # для чьей анкеты написан черновик
+    ("jobs", "started_at", "TEXT NOT NULL DEFAULT ''"),
+)
+
+ORDER_COLUMNS = (
+    "platform, external_id, url, title, description, budget_min, budget_max, currency, "
+    "category, tags, client_name, published_at, fetched_at, is_vacancy, free_to_reply, status, raw"
+)
+
+# Уже знакомый заказ обновляется свежими данными (категория, число откликов), но его статус
+# остаётся прежним: решённое не решается повторно.
+UPSERT_ORDER = f"""
+INSERT INTO orders ({ORDER_COLUMNS}) VALUES ({", ".join("?" * 17)})
+ON CONFLICT(platform, external_id) DO UPDATE SET
+    url = excluded.url,
+    title = excluded.title,
+    description = excluded.description,
+    budget_min = excluded.budget_min,
+    budget_max = excluded.budget_max,
+    currency = excluded.currency,
+    category = excluded.category,
+    tags = excluded.tags,
+    client_name = excluded.client_name,
+    published_at = excluded.published_at,
+    is_vacancy = excluded.is_vacancy,
+    free_to_reply = excluded.free_to_reply,
+    raw = excluded.raw
+"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Database:
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    @classmethod
+    async def open(cls, path: Path) -> Database:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(path)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL")
+        await conn.executescript(SCHEMA)
+        await cls._migrate(conn)
+        await conn.commit()
+        return cls(conn)
+
+    @staticmethod
+    async def _migrate(conn: aiosqlite.Connection) -> None:
+        for table, column, definition in MIGRATIONS:
+            info = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
+            if column not in {row["name"] for row in info}:
+                await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    async def close(self) -> None:
+        await self.conn.close()
+
+    # --- заказы ---
+
+    async def add_orders(self, orders: list[Order]) -> list[Order]:
+        """Сохраняет заказы. Знакомые обновляет свежими данными, статус не трогает."""
+        for order in orders:
+            if order.fetched_at is None:
+                order.fetched_at = datetime.now(UTC)
+            await self.conn.execute(UPSERT_ORDER, _order_row(order))
+        await self.conn.commit()
+        return orders
+
+    async def pending_orders(self, limit: int = 60) -> list[Order]:
+        """Заказы, по которым ещё не принято решение: свежие вперёд."""
+        cursor = await self.conn.execute(
+            "SELECT * FROM orders WHERE status = 'new' "
+            "ORDER BY COALESCE(published_at, fetched_at) DESC LIMIT ?",
+            (limit,),
+        )
+        return [order_from_row(row) for row in await cursor.fetchall()]
+
+    async def get_order(self, platform: str, external_id: str) -> Order | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM orders WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
+        )
+        row = await cursor.fetchone()
+        return order_from_row(row) if row else None
+
+    async def get_order_full(self, platform: str, external_id: str) -> dict | None:
+        """Сырая строка заказа, включая статус и решение модели."""
+        cursor = await self.conn.execute(
+            "SELECT * FROM orders WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def save_decision(
+        self, platform: str, external_id: str, *, passed: bool, decision: dict | None = None
+    ) -> None:
+        """Результат оценки заказа: «passed» — показывать пользователям, «skipped» — нет."""
+        await self.conn.execute(
+            "UPDATE orders SET status = ?, decision = ?, decided_at = ? "
+            "WHERE platform = ? AND external_id = ?",
+            (
+                "passed" if passed else "skipped",
+                json.dumps(decision or {}, ensure_ascii=False),
+                _now() if passed else "",
+                platform,
+                external_id,
+            ),
+        )
+        await self.conn.commit()
+
+    async def set_order_status(
+        self, platform: str, external_id: str, status: str, *, taken: bool = False
+    ) -> None:
+        await self.conn.execute(
+            "UPDATE orders SET status = ?, taken_at = ? WHERE platform = ? AND external_id = ?",
+            (status, _now() if taken else "", platform, external_id),
+        )
+        await self.conn.commit()
+
+    async def count_orders(self, status: str | None = None) -> int:
+        if status is None:
+            cursor = await self.conn.execute("SELECT COUNT(*) FROM orders")
+        else:
+            cursor = await self.conn.execute("SELECT COUNT(*) FROM orders WHERE status = ?", (status,))
+        return int((await cursor.fetchone())[0])
+
+    # --- доставка пользователям ---
+
+    async def undelivered(self, chat_id: int, within_hours: float, limit: int = 40) -> list[dict]:
+        """Отобранные заказы, которые этому пользователю ещё не показывали.
+
+        «replied» тоже показываем: отклик ушёл с аккаунта одного пользователя, остальные
+        отвечают со своих.
+        """
+        since = datetime.now(UTC) - timedelta(hours=within_hours)
+        cursor = await self.conn.execute(
+            "SELECT o.*, d.chat_id AS delivered_to FROM orders o "
+            "LEFT JOIN deliveries d ON d.platform = o.platform AND d.external_id = o.external_id "
+            "AND d.chat_id = ? "
+            "WHERE o.status IN ('passed', 'replied') AND o.decided_at >= ? AND d.chat_id IS NULL "
+            "ORDER BY o.decided_at DESC LIMIT ?",
+            (chat_id, since.isoformat(timespec="seconds"), limit),
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+    async def mark_delivered(self, chat_id: int, orders: list[tuple[str, str]]) -> None:
+        await self.conn.executemany(
+            "INSERT OR IGNORE INTO deliveries (chat_id, platform, external_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            [(chat_id, platform, external_id, _now()) for platform, external_id in orders],
+        )
+        await self.conn.commit()
+
+    async def count_delivered(self, chat_id: int) -> int:
+        cursor = await self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE chat_id = ?", (chat_id,))
+        return int((await cursor.fetchone())[0])
+
+    async def delivered_orders(self, chat_id: int, limit: int = 60) -> list[dict]:
+        """Заказы, уже показанные этому пользователю, свежие вперёд — для «📚 Заказы»."""
+        cursor = await self.conn.execute(
+            "SELECT o.* FROM orders o "
+            "JOIN deliveries d ON d.platform = o.platform AND d.external_id = o.external_id "
+            "AND d.chat_id = ? "
+            "WHERE o.status IN ('passed', 'sent', 'replied') "
+            "ORDER BY o.decided_at DESC LIMIT ?",
+            (chat_id, limit),
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+    # --- черновики ---
+
+    async def save_proposal(self, platform: str, external_id: str, text: str, persona_key: str = "") -> None:
+        await self.conn.execute(
+            "INSERT INTO proposals (platform, external_id, text, created_at, persona_key) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(platform, external_id) DO UPDATE SET text = excluded.text, "
+            "created_at = excluded.created_at, persona_key = excluded.persona_key",
+            (platform, external_id, text, _now(), persona_key),
+        )
+        await self.conn.commit()
+
+    async def get_proposal(self, platform: str, external_id: str) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT text, persona_key FROM proposals WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def drafts_of(self, chat_id: int) -> set[tuple[str, str]]:
+        """Заказы, под чью анкету уже написан черновик."""
+        cursor = await self.conn.execute(
+            "SELECT platform, external_id FROM proposals WHERE persona_key = ?",
+            (str(chat_id),),
+        )
+        return {(row["platform"], row["external_id"]) for row in await cursor.fetchall()}
+
+    async def recent_proposals(self, limit: int = 20) -> list[str]:
+        cursor = await self.conn.execute(
+            "SELECT text FROM proposals ORDER BY created_at DESC LIMIT ?", (limit,)
+        )
+        return [row["text"] for row in await cursor.fetchall()]
+
+    # --- работы (выполнение ТЗ) ---
+
+    # --- отправленные отклики ---
+
+    async def mark_replied(self, platform: str, external_id: str) -> None:
+        await self.conn.execute(
+            "UPDATE orders SET status = 'replied' WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
+        )
+        await self.conn.commit()
+
+    async def replied_keys(self) -> set[str]:
+        """Заказы, отклики по которым уже ушли на биржу — чтобы не отправить дважды."""
+        cursor = await self.conn.execute("SELECT platform, external_id FROM orders WHERE status = 'replied'")
+        return {f"{row['platform']}:{row['external_id']}" for row in await cursor.fetchall()}
+
+    async def job_upsert(
+        self,
+        platform: str,
+        external_id: str,
+        *,
+        status: str,
+        folder: str = "",
+        report: str = "",
+        review: dict | None = None,
+        rounds: int = 0,
+    ) -> None:
+        """Создаёт или обновляет запись о работе; пустые поля не затирают прежние."""
+        await self.conn.execute(
+            "INSERT INTO jobs (platform, external_id, status, folder, report, review, rounds, "
+            "started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(platform, external_id) DO UPDATE SET status = excluded.status, "
+            "folder = CASE WHEN excluded.folder != '' THEN excluded.folder ELSE jobs.folder END, "
+            "report = CASE WHEN excluded.report != '' THEN excluded.report ELSE jobs.report END, "
+            "review = CASE WHEN excluded.review != '{}' THEN excluded.review ELSE jobs.review END, "
+            "rounds = MAX(jobs.rounds, excluded.rounds), updated_at = excluded.updated_at",
+            (
+                platform,
+                external_id,
+                status,
+                folder,
+                report,
+                json.dumps(review or {}, ensure_ascii=False),
+                rounds,
+                _now(),
+                _now(),
+            ),
+        )
+        await self.conn.commit()
+
+    async def job_get(self, platform: str, external_id: str) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM jobs WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        job = dict(row)
+        job["review"] = json.loads(job["review"] or "{}")
+        return job
+
+    async def job_count(self, status: str) -> int:
+        cursor = await self.conn.execute("SELECT COUNT(*) FROM jobs WHERE status = ?", (status,))
+        return int((await cursor.fetchone())[0])
+
+    async def jobs_recent(self, limit: int = 8) -> list[dict]:
+        """Последние работы с названиями заказов — для списка «🛠 Работы»."""
+        cursor = await self.conn.execute(
+            "SELECT j.*, o.title AS title FROM jobs j "
+            "LEFT JOIN orders o ON o.platform = j.platform AND o.external_id = j.external_id "
+            "ORDER BY j.updated_at DESC LIMIT ?",
+            (limit,),
+        )
+        jobs = []
+        for row in await cursor.fetchall():
+            job = dict(row)
+            job["review"] = json.loads(job["review"] or "{}")
+            jobs.append(job)
+        return jobs
+
+    async def jobs_started_today(self) -> int:
+        """Сколько работ взято в работу за сутки — автоматический режим не превышает это."""
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE started_at >= ?", (midnight.isoformat(),)
+        )
+        return int((await cursor.fetchone())[0])
+
+    # --- настройки ---
+
+    async def kv_get(self, key: str, default: Any = None) -> Any:
+        cursor = await self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,))
+        row = await cursor.fetchone()
+        return json.loads(row["value"]) if row else default
+
+    async def kv_set(self, key: str, value: Any) -> None:
+        await self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+        await self.conn.commit()
+
+    async def kv_delete(self, key: str) -> None:
+        await self.conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+        await self.conn.commit()
+
+
+def _order_row(order: Order) -> tuple:
+    return (
+        order.platform,
+        order.external_id,
+        order.url,
+        order.title,
+        order.description,
+        order.budget_min,
+        order.budget_max,
+        order.currency,
+        order.category,
+        json.dumps(order.tags, ensure_ascii=False),
+        order.client_name,
+        order.published_at.isoformat() if order.published_at else None,
+        (order.fetched_at or datetime.now(UTC)).isoformat(timespec="seconds"),
+        int(order.is_vacancy),
+        None if order.free_to_reply is None else int(order.free_to_reply),
+        "new",
+        json.dumps(order.raw, ensure_ascii=False, default=str),
+    )
+
+
+def order_from_row(row: aiosqlite.Row | dict) -> Order:
+    """Строка базы → заказ."""
+    return Order(
+        platform=row["platform"],
+        external_id=row["external_id"],
+        url=row["url"],
+        title=row["title"],
+        description=row["description"],
+        budget_min=row["budget_min"],
+        budget_max=row["budget_max"],
+        currency=row["currency"],
+        category=row["category"],
+        tags=json.loads(row["tags"] or "[]"),
+        client_name=row["client_name"],
+        published_at=datetime.fromisoformat(row["published_at"]) if row["published_at"] else None,
+        fetched_at=datetime.fromisoformat(row["fetched_at"]) if row["fetched_at"] else None,
+        is_vacancy=bool(row["is_vacancy"]),
+        free_to_reply=None if row["free_to_reply"] is None else bool(row["free_to_reply"]),
+        raw=json.loads(row["raw"] or "{}"),
+    )

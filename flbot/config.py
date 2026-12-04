@@ -1,0 +1,76 @@
+"""Конфигурация: секреты из .env, поведение из config/settings.yaml."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from flbot.core.filters import FilterRules
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Env(BaseSettings):
+    """То, что не должно попадать в репозиторий."""
+
+    model_config = SettingsConfigDict(env_file=ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
+
+    telegram_bot_token: str = ""
+    llm_base_url: str = "https://api.z.ai/api/paas/v4"
+    llm_api_key: str = ""
+    llm_model: str = "glm-4.7-flash"
+    # Несколько моделей через запятую: пока одна упирается в лимит, работает следующая.
+    llm_models: str = "glm-4.7-flash,glm-4.5-flash"
+    # Рассуждение модели перед ответом: медленнее и дороже по токенам, здесь не нужно.
+    llm_thinking: bool = False
+
+
+class EngineConfig(BaseModel):
+    call_timeout_sec: int = 90
+    max_drafts_per_scan: int = 12  # беречь дневной лимит: остальные карточки — без черновика
+
+
+class AutoConfig(BaseModel):
+    """Что бот делает сам, без кнопки владельца. Оба переключателя по умолчанию выключены."""
+
+    auto_replies: bool = False  # сам присылает готовые отклики на лучшие заказы
+    auto_jobs: bool = False  # сам берёт посильные заказы в работу
+    min_fit: int = 6  # соответствие анкете не ниже
+    min_clarity: int = 5  # ТЗ достаточно ясное
+    max_hours: float = 20  # оценки крупнее — только вручную
+    max_daily_replies: int = 20  # авто-откликов в сутки
+    max_daily_jobs: int = 3  # работ, взятых автоматически, в сутки
+    max_jobs: int = 2  # работ выполняется одновременно
+
+
+class KworkConfig(BaseModel):
+    """Какие категории каталога Kwork читать: id категории → сколько страниц за один опрос."""
+
+    categories: dict[int, int] = {11: 2}
+
+
+class BotConfig(BaseModel):
+    mode: Literal["off", "manual", "auto"] = "manual"
+    poll_interval_sec: int = 240
+    poll_jitter_sec: int = 60
+    deliver_hours: float = 6  # заказы, отобранные раньше, новым пользователям не шлём
+    engine: EngineConfig = EngineConfig()
+    auto: AutoConfig = AutoConfig()
+    filters: FilterRules = FilterRules()
+    telegram_channels: list[str] = []
+    kwork: KworkConfig = KworkConfig()
+    freelancer_pages: int = 3  # страниц каталога Freelancer.com за один опрос
+    mql5_pages: int = 2  # страниц биржи MQL5 (третья повторяет вторую)
+    zelenka_pages: int = 2  # страниц Zelenka.work
+
+
+def load_config(path: Path) -> BotConfig:
+    """Читает settings.yaml, подставляя значения по умолчанию там, где ключей нет."""
+    if not path.exists():
+        return BotConfig()
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return BotConfig.model_validate(data)

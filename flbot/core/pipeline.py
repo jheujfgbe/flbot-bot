@@ -1,0 +1,244 @@
+"""Конвейер: биржи → дедупликация → фильтры → оценка модели → карточка для Telegram."""
+
+from __future__ import annotations
+
+import html
+import json
+from dataclasses import dataclass
+from datetime import datetime
+
+from flbot.core.filters import FilterEngine, Verdict
+from flbot.core.persona import Persona
+from flbot.db import Database, order_from_row
+from flbot.engine.base import EngineError
+from flbot.engine.chain import Chain
+from flbot.engine.proposal import Assessment, assess_and_propose
+from flbot.models import Order
+
+PLATFORM_TITLES = {
+    "flru": "FL.ru",
+    "kwork": "Kwork",
+    "mql5": "MQL5",
+    "freelancer": "Freelancer.com",
+}
+DRAFT_PREVIEW = 1500  # знаков черновика в карточке: длиннее Telegram не примет
+DESCRIPTION_PREVIEW = 1200  # знаков текста заказа в полной карточке
+
+
+@dataclass
+class Processed:
+    order: Order
+    verdict: Verdict
+    assessment: Assessment | None = None
+    note: str | None = None  # почему карточка пришла без черновика
+    declined: str | None = None  # почему заказ не берём
+
+    @property
+    def has_draft(self) -> bool:
+        return self.assessment is not None and bool(self.assessment.proposal)
+
+    def to_dict(self) -> dict:
+        """Решение по заказу без самого заказа — так оно хранится в базе."""
+        return {
+            "assessment": self.assessment.to_dict() if self.assessment else None,
+            "note": self.note,
+            "declined": self.declined,
+            "in_scope": self.verdict.in_scope,
+            "rule_risk": self.verdict.risk,
+        }
+
+    @classmethod
+    def from_row(cls, row: dict) -> Processed:
+        """Восстанавливает решение по строке базы: для показа другому пользователю."""
+        data = json.loads(row["decision"] or "{}")
+        verdict = Verdict(True, "", data.get("rule_risk") or "medium", (), data.get("in_scope", True))
+        return cls(
+            order=order_from_row(row),
+            verdict=verdict,
+            assessment=Assessment.from_dict(data["assessment"]) if data.get("assessment") else None,
+            note=data.get("note"),
+            declined=data.get("declined"),
+        )
+
+
+def platform_title(order: Order) -> str:
+    if order.platform == "tg":
+        return f"Telegram {order.client_name}"
+    return PLATFORM_TITLES.get(order.platform, order.platform)
+
+
+def _when_text(order: Order) -> str:
+    """Сколько заказ ещё висит; у Kwork это пишут прямо в карточке."""
+    minutes_left = order.raw.get("minutes_left")
+    if minutes_left is not None:
+        return f"ещё ~{max(1, round(minutes_left / 60))} ч"
+    moment = order.published_at
+    return f"{moment.astimezone():%d.%m %H:%M}" if moment else ""
+
+
+def order_card(processed: Processed, markup: bool = False) -> str:
+    """Карточка заказа. markup=True — HTML для Telegram, иначе чистый текст."""
+    order, assessment = processed.order, processed.assessment
+    esc = html.escape if markup else (lambda text: text)
+    title = esc(order.title)
+    if markup:
+        title = f"<b>{title}</b>"
+
+    head = [f"🌐 {platform_title(order)}", f"💰 {order.budget_text}"]
+    offers = order.raw.get("offers")
+    if offers is not None:
+        head.append(f"👥 откл. {offers}")
+    when = _when_text(order)
+    if when:
+        head.append(f"⏳ {when}")
+    lines = [title, " · ".join(head)]
+    if order.category:
+        lines.append(f"🏷 {esc(order.category)}")
+    if not markup and order.url:
+        lines.append(order.url)
+    if order.description:
+        # Текст заказа: по нему решают, браться ли. Длинное обрезаем — карточка должна влезть.
+        text = esc(order.description[:DESCRIPTION_PREVIEW])
+        lines.append(
+            f"\n📄 <b>ТЗ</b>\n<blockquote expandable>{text}</blockquote>" if markup else f"\nТЗ:\n{text}"
+        )  # noqa: E501
+
+    if not processed.verdict.ok:
+        return "\n".join([*lines, f"\n⛔ {esc(processed.verdict.reason)}"])
+    if processed.declined:
+        return "\n".join([*lines, f"\n✗ Модель не берёт: {esc(processed.declined)}"])
+
+    if assessment is not None:
+        lines.append(
+            f"⭐ {assessment.fit}/10 · 🕐 ~{_hours(assessment.hours)} ч · 📋 ТЗ {assessment.clarity}/10"
+        )  # noqa: E501
+    if processed.has_draft:
+        draft = esc(assessment.proposal[:DRAFT_PREVIEW])
+        if markup:
+            lines.append(f"\n📝 <b>Черновик отклика</b>\n<blockquote>{draft}</blockquote>")
+        else:
+            lines.append(f"\nЧерновик отклика:\n—\n{draft}\n—")
+        if assessment.problems:
+            lines.append("⚠ Проверь перед отправкой: " + esc("; ".join(assessment.problems)))
+    elif processed.note:
+        lines.append(f"\nℹ️ Без черновика: {esc(processed.note)}")
+    return "\n".join(lines)
+
+
+def _hours(hours: float | None) -> str:
+    return "—" if hours is None else f"{hours:g}"
+
+
+def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
+    """Одна строка дайджеста: заказ целиком не влезет в общее сообщение."""
+    order, assessment = processed.order, processed.assessment
+    esc = html.escape if markup else (lambda text: text)
+    head = [f"💰 {order.budget_text}", f"🌐 {platform_title(order)}"]
+    offers = order.raw.get("offers")
+    if offers is not None:
+        head.append(f"👥 {offers}")
+    minutes_left = order.raw.get("minutes_left")
+    if minutes_left is not None:
+        head.append(f"⏳ ~{max(1, round(minutes_left / 60))} ч")
+    line = f"{number}. <b>{esc(order.title[:80])}</b>\n   {' · '.join(head)}"
+    if assessment is not None:
+        line += (
+            f"\n   ⭐ {assessment.fit}/10 · 📋 ТЗ {assessment.clarity}/10 · 🕐 ~{_hours(assessment.hours)} ч"  # noqa: E501
+        )
+    return line
+
+
+def split_pages(items: list[Processed], page_size: int = 8) -> list[list[Processed]]:
+    """Заказы по страницам дайджеста: столько, чтобы текст и кнопки влезли в сообщение."""
+    pages: list[list[Processed]] = []
+    for start in range(0, len(items), page_size):
+        pages.append(items[start : start + page_size])
+    return pages
+
+
+def digest_page(items: list[Processed], page: int, pages: int, start: int = 1) -> str:
+    """Текст одной страницы дайджеста: заголовок со счётчиком и строки заказов."""
+    now = datetime.now().astimezone()
+    header = (
+        f"📡 <b>Заказы — {now:%d.%m %H:%M}</b> · стр. {page + 1}/{pages}\n"
+        "👇 «✍️ N» — отклик на заказ N · «🔗» — открыть на бирже\n\n"
+    )
+    body = "\n\n".join(digest_line(item, start + offset, markup=True) for offset, item in enumerate(items))
+    return header + body
+
+
+def priority(order: Order) -> tuple[int, int] | tuple[int]:
+    """Порядок выдачи: Kwork по числу откликов, остальное — как пришло (свежие раньше)."""
+    if order.platform == "kwork":
+        offers = order.raw.get("offers")
+        return (0, offers if offers is not None else 999)
+    return (1,)
+
+
+class Pipeline:
+    def __init__(self, db: Database, filters: FilterEngine, chain: Chain) -> None:
+        self.db = db
+        self.filters = filters
+        self.chain = chain
+
+    async def pending(self, registry, limit: int = 60) -> list[Order]:
+        """Свежие заказы с бирж плюс те, что не успели обработать в прошлый круг.
+
+        Первыми идут заказы Kwork с меньшим числом откликов: там отклик бесплатный,
+        а шансы выше там, где конкуренция меньше.
+        """
+        await self.db.add_orders(await registry.fetch_orders())
+        pending = await self.db.pending_orders(limit)
+        pending.sort(key=priority)
+        return pending
+
+    async def process_one(
+        self,
+        order: Order,
+        persona: Persona,
+        previous_replies: list[str] | tuple[str, ...] = (),
+        allow_draft: bool = True,
+    ) -> Processed:
+        verdict = self.filters.check(order)
+        if not verdict.ok:
+            return Processed(order, verdict)
+        note = (
+            self._draft_blocker(persona)
+            if allow_draft
+            else "лимит черновиков на этот скан — нажми «✍️» рядом с заказом"
+        )
+        if note:
+            return Processed(order, verdict, note=note)
+        try:
+            assessment = await assess_and_propose(self.chain, order, persona.as_text(), previous_replies)
+        except EngineError as exc:
+            return Processed(order, verdict, note=str(exc))
+        if assessment is None:
+            return Processed(order, verdict, note="модель ответила не по формату")
+        declined = assessment.declined
+        if declined is None and not verdict.in_scope and assessment.risk != "low":
+            # Заказ вне привычных категорий: верим модели только при её низкой оценке риска.
+            declined = f"вне привычных категорий, модель оценила риск как {assessment.risk}"
+        if declined and verdict.in_scope and not assessment.can_execute and not assessment.flags:
+            # Правила считают заказ посильным, модель сомневается. Заказ не прячем:
+            # карточка приходит без черновика, отклик можно заказать кнопкой.
+            return Processed(
+                order, verdict, assessment, note=f"модель сомневается, что справится ({declined})"
+            )
+        return Processed(order, verdict, assessment, declined=declined)
+
+    async def process(self, orders: list[Order], persona: Persona) -> list[Processed]:
+        results: list[Processed] = []
+        for order in orders:
+            results.append(await self.process_one(order, persona))
+        return results
+
+    def _draft_blocker(self, persona: Persona) -> str | None:
+        """Причина, по которой черновик сейчас написать нельзя; None — можно."""
+        if not persona.filled:
+            return "анкета не заполнена («📝 Анкета»)"
+        if not self.chain.ready:
+            return "не задан ключ модели (LLM_API_KEY в .env)"
+        if self.chain.down_for is not None:
+            return "модель недоступна, попробуй позже"
+        return None
