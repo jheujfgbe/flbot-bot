@@ -81,6 +81,19 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          # имя задачи и путь её файла — как их видит сам GitHub; угаданное имя
+          # («flbot.yml» при файле bot.yml) однажды стоило боту ночи простоя
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
-          gh workflow run "flbot.yml" --ref "${GITHUB_REF_NAME}" && echo "Перезапуск запланирован" \
-            || echo "Не удалось перезапустить — cron поднимет по расписанию"
+          own="${WORKFLOW_REF#*/}"
+          own="${own#*/}"
+          own="${own%%@*}"
+          for target in "$WORKFLOW_NAME" "$own"; do
+            if gh workflow run "$target" --ref "${GITHUB_REF_NAME}"; then
+              echo "Перезапуск запланирован ($target)"
+              exit 0
+            fi
+          done
+          echo "::error::Не удалось перезапустить задачу — cron поднимет её по расписанию"
+          exit 1

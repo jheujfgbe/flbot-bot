@@ -606,6 +606,26 @@ def test_server_without_session_file_explains_how_to_get_one(monkeypatch):
         raise AssertionError("ожидалась SessionError")
 
 
+def test_server_workflow_restarts_itself_by_its_real_name():
+    """Однажды шаг перезапуска просил «flbot.yml» при файле bot.yml — бот простоял ночь,
+    а запуск выглядел успешным. Теперь имя берётся у GitHub, неудача видна."""
+    import yaml
+
+    data = yaml.safe_load((ROOT / ".github" / "workflows" / "bot.yml").read_text(encoding="utf-8"))
+    steps = data["jobs"]["run"]["steps"]
+    by_name = {step.get("name", ""): step for step in steps}
+    restart = next(step for name, step in by_name.items() if name.startswith("Перезапустить"))
+    assert "flbot.yml" not in restart["run"]
+    assert restart["env"]["WORKFLOW_NAME"] == "${{ github.workflow }}"
+    assert "github.workflow_ref" in restart["env"]["WORKFLOW_REF"]
+    assert restart["run"].rstrip().endswith("exit 1")
+    restore = next(step for step in steps if (step.get("run") or "").endswith("statestore restore"))
+    save = next(step for step in steps if (step.get("run") or "").endswith("statestore save"))
+    assert restore["id"] == "restore" and "TELEGRAM_BOT_TOKEN" in restore["env"]
+    assert save["if"] == "always() && steps.restore.outcome == 'success'"
+    assert steps.index(restore) < steps.index(save)
+
+
 # --- самообновление сервера ---
 
 
