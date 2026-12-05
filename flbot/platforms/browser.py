@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -321,40 +322,67 @@ class OrderClosed(Exception):
         self.screenshot = screenshot
 
 
-# Кнопка отклика на странице заказа Kwork — div «Предложить услугу». Рядом лежит похожая
-# кнопка «Оставить отзыв» (про заказчика, класс want-card__open-review) — её задевать нельзя.
+# Кнопка отклика на странице заказа Kwork — «Предложить услугу» (класс projects-offer-btn). Рядом
+# лежит похожая «Оставить отзыв» (про заказчика, класс want-card__open-review) — её задевать нельзя.
 OFFER_BUTTON = ".projects-offer-btn:not(.want-card__open-review)"
-OFFER_FALLBACKS = (
-    "button:has-text('Предложить услугу')",
-    "a:has-text('Предложить услугу')",
-    "button:has-text('Откликнуться')",
-)
+OFFER_FALLBACKS = ("button:has-text('Предложить услугу')", "a:has-text('Предложить услугу')")
 REVIEW_WORDS = ("отзыв", "жалоб")  # кнопки про заказчика, а не про заказ
 # Так Kwork встречает того, кто не вошёл: окно регистрации вместо формы предложения.
 AUTH_WALL = ("чтобы отправить свое предложение", "чтобы откликнуться", "необходимо авторизоватьс")
-SUBMIT_BUTTONS = (
-    "button:has-text('Предложить услугу')",
-    "button:has-text('Отправить')",
-    "button:has-text('Откликнуться')",
-)
+
+# Форма отклика для вошедшего — отдельная страница /new_offer?project=<id> (снята с настоящей
+# 2026-12-06): описание в текстовом редакторе, цена, срок из списка, название заказа, «Предложить».
+FORM_URL_PART = "/new_offer"
+DESCRIPTION_EDITOR = '.trumbowyg-editor[placeholder^="Напишите, как вы будете"]'  # на странице их пять
+TITLE_EDITOR = '.trumbowyg-editor[placeholder="Введите название заказа"]'  # появляется после срока
+PRICE_FIELD = "#offer-custom-price"
+DEADLINE_SELECT = ".duration-select"  # список срока; открытые варианты живут отдельным слоем
+DEADLINE_TOGGLE = ".duration-select .vs__dropdown-toggle"
+DEADLINE_OPTION = ".vs__dropdown-option"
+DEADLINE_CHOSEN = ".duration-select__selected-option"  # поле, где Kwork показывает выбранный срок
+DESCRIPTION_MAX = 2000  # знаков описания — столько разрешает Kwork
+TITLE_MAX = 70  # знаков названия заказа
+# Сроки, которые предлагает Kwork, — только эти; нужное число дней округляется вверх до ближайшего.
+DEADLINES = {
+    1: "1 день",
+    2: "2 дня",
+    3: "3 дня",
+    4: "4 дня",
+    5: "5 дней",
+    6: "6 дней",
+    7: "7 дней",
+    10: "10 дней",
+    14: "2 недели",
+    21: "3 недели",
+    30: "1 месяц",
+    60: "2 месяца",
+}
+DEADLINE_DEFAULT = 3  # когда срок не указан
+SUBMIT_BUTTON = re.compile(r"^\s*Предложить\s*$")  # «Предложить услугу» — заголовок и кнопка на заказе
+FORM_ERRORS = ".form-item__error:visible"  # красные подписи Kwork под полями
+PRICE_RANGE = re.compile(r"(\d[\d\s\u00a0]*?)\s*[-–]\s*(\d[\d\s\u00a0]*)")  # «2 000 - 30 000» в поле цены
+FORM_VIEWPORT = {"width": 1280, "height": 2100}  # форма целиком влезает в один снимок
 # Отправка подтверждается только адресом личного кабинета или видимой надписью биржи:
 # слова «успешно» в тексте заказа недостаточно — иначе отметим неотправленное как отправленное.
 SUCCESS_TEXT = "предложение отправлено"
 SUCCESS_URL_PARTS = ("/manage-orders", "/offers", "sent=")
 NO_OFFER_BUTTON = (
-    "На странице заказа нет кнопки «Предложить услугу»: заказ закрыт, отклики уже не "
-    "принимаются или страница изменилась."
+    "Kwork не открыл страницу заказа: скорее всего, заказ уже закрыт или снят, отклики не "
+    "принимаются. Снимок прилагаю."
 )
 AUTH_LOST = "Kwork просит войти"
 
 
 def _open_offer_page(context, order_id: str):
-    """Открывает страницу заказа. SessionError — биржа уводит на вход: сессия не сработала."""
+    """Открывает страницу заказа. SessionError — биржа уводит на вход; OrderClosed — заказа нет:
+    закрытый или снятый заказ Kwork молча перекидывает на общий список."""
     page = context.new_page()
     page.goto(f"https://kwork.ru/projects/{order_id}", wait_until="domcontentloaded", timeout=60_000)
     page.wait_for_timeout(3_000)
     if "/login" in page.url:
         raise SessionError(AUTH_LOST)
+    if f"/projects/{order_id}" not in page.url:
+        raise OrderClosed(_screenshot(page, "kwork-closed"))
     return page
 
 
@@ -367,10 +395,15 @@ def _visible_text(page, phrase: str) -> bool:
 
 
 def _find_offer_button(page):
-    """Кнопка «Предложить услугу»; None — её нет, заказ закрыт для откликов."""
+    """Видимая кнопка «Предложить услугу»; None — её нет, заказ закрыт для откликов.
+
+    В карточках общего списка лежит такая же, но спрятанная (она видна только на телефоне).
+    """
     for selector in (OFFER_BUTTON, *OFFER_FALLBACKS):
-        for locator in page.locator(selector).all()[:4]:
+        for locator in page.locator(selector).all()[:6]:
             try:
+                if not locator.is_visible():
+                    continue
                 text = (locator.inner_text(timeout=2_000) or "").lower()
             except Exception:  # noqa: BLE001 — элемент мог исчезнуть или быть скрытым
                 continue
@@ -381,35 +414,155 @@ def _find_offer_button(page):
 
 def _open_offer_form(page) -> None:
     """Нажимает кнопку отклика и убеждается, что биржа показала форму, а не окно входа."""
+    try:  # страница достраивается: кнопка появляется позже события загрузки
+        page.locator(OFFER_BUTTON).first.wait_for(state="attached", timeout=12_000)
+    except Exception:  # noqa: BLE001 — не появилась: ниже скажем, что заказа нет
+        pass
     button = _find_offer_button(page)
     if button is None:
         raise OrderClosed(_screenshot(page, "kwork-nobutton"))
     button.click()
+    try:
+        page.wait_for_url(f"**{FORM_URL_PART}*", wait_until="domcontentloaded", timeout=10_000)
+    except Exception:  # noqa: BLE001 — не дождались страницы формы: разберёмся ниже по полям
+        pass
     page.wait_for_timeout(2_500)
     asked_to_login = any(part in page.url for part in ("/login", "/register"))
     if asked_to_login or any(_visible_text(page, mark) for mark in AUTH_WALL):
         raise SessionError(AUTH_LOST)
 
 
-def _fill_form(page, comment: str, price: float | None, days: int | None) -> str:
-    """Заполняет форму предложения. Возвращает, что не удалось заполнить."""
-    missing = []
-    textareas = page.locator("textarea:visible")
-    if textareas.count():
-        textareas.first.fill(comment[:4000])
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _type_text(page, selector: str, text: str, wait_ms: int = 5_000) -> bool:
+    """Вписывает текст в редактор Kwork (у него своя рамка, обычного поля там нет) — взамен тому,
+    что там было: биржа хранит черновик формы и подставляет его при новом открытии."""
+    editor = page.locator(selector).first
+    try:
+        editor.wait_for(state="visible", timeout=wait_ms)
+        editor.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Delete")
+        page.wait_for_timeout(300)
+        editor.click()  # после очистки редактор перерисовывается и выпускает фокус — вернуть
+        page.keyboard.insert_text(text)
+        page.wait_for_timeout(300)
+        typed = _squash(editor.inner_text(timeout=2_000))
+    except Exception:  # noqa: BLE001 — редактора нет или он не принял клик
+        return False
+    wanted = _squash(text)
+    # Текст должен стоять целиком (иначе поле пустое) и без остатков прежнего черновика.
+    return typed.startswith(wanted[:20]) and wanted[-20:] in typed and len(typed) < len(wanted) + 40
+
+
+def _number(digits: str) -> int:
+    return int(re.sub(r"\D", "", digits))
+
+
+def _price_limits(page) -> tuple[int | None, int | None]:
+    """Минимум и максимум цены для этого заказа: Kwork пишет их в подсказке поля — «2 000 - 30 000»."""
+    try:
+        hint = (page.locator(PRICE_FIELD).first.get_attribute("placeholder") or "").replace("\u00a0", " ")
+    except Exception:  # noqa: BLE001
+        return None, None
+    found = PRICE_RANGE.search(hint)
+    return (_number(found.group(1)), _number(found.group(2))) if found else (None, None)
+
+
+def _deadline(days: int | None) -> tuple[int, str]:
+    """Срок из списка Kwork, ближайший не меньший нужному; не влезает — самый длинный."""
+    wanted = DEADLINE_DEFAULT if not days or days < 1 else int(days)
+    for value in sorted(DEADLINES):
+        if value >= wanted:
+            return value, DEADLINES[value]
+    longest = max(DEADLINES)
+    return longest, DEADLINES[longest]
+
+
+def _pick_deadline(page, days: int | None) -> str:
+    """Выбирает срок в списке. Возвращает подпись выбранного срока или '' — не получилось."""
+    _, label = _deadline(days)
+    try:
+        toggle = page.locator(DEADLINE_TOGGLE).first
+        toggle.click(timeout=10_000)
+        page.wait_for_timeout(700)
+        option = page.locator(DEADLINE_OPTION).filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$"))
+        option.first.click(timeout=10_000)
+        page.wait_for_timeout(800)
+        chosen = page.locator(f"{DEADLINE_SELECT} {DEADLINE_CHOSEN}:visible").first.input_value(timeout=3_000)
+    except Exception:  # noqa: BLE001 — список не открылся или вариант не нашёлся
+        return ""
+    return label if label in chosen else ""
+
+
+def _fill_form(page, comment: str, price: float | None, days: int | None, title: str = "") -> tuple[str, str]:
+    """Заполняет форму предложения. Возвращает (что заполнить не удалось, что пришлось поправить)."""
+    missing, notes = [], []
+    if not _type_text(page, DESCRIPTION_EDITOR, comment[:DESCRIPTION_MAX]):
+        missing.append("поле описания")
+    low, high = _price_limits(page)
+    wanted = int(price) if price is not None else low
+    if wanted is None:
+        missing.append("поле цены (у заказа не указан бюджет)")
     else:
-        missing.append("поле комментария")
-    numbers = page.locator("input[type='number']:visible")
-    if numbers.count():
-        if price is not None:
-            numbers.nth(0).fill(str(int(price)))
-        if numbers.count() > 1 and days is not None:
-            numbers.nth(1).fill(str(days))
-    else:
-        missing.append("поля цены/срока")
-    if page.locator("select:visible").count():
-        missing.append("выбор кворка (список на странице)")
-    return "; ".join(missing)
+        corrected = max(low or wanted, min(high or wanted, wanted))
+        if corrected != int(price or 0):
+            notes.append(f"цену поставил {corrected} ₽ — так требуют лимиты заказа")
+        try:
+            field = page.locator(PRICE_FIELD).first
+            field.fill(str(corrected), timeout=8_000)
+            field.press("Tab")
+        except Exception:  # noqa: BLE001
+            missing.append("поле цены")
+    if not _pick_deadline(page, days):
+        missing.append("срок выполнения (список на странице)")
+    if not _type_text(page, TITLE_EDITOR, title[:TITLE_MAX]):
+        missing.append("название заказа")
+    return "; ".join(missing), "; ".join(notes)
+
+
+def _form_errors(page) -> str:
+    """Что Kwork подписал под полями формы — его пояснения, по ним видно, что не понравилось."""
+    try:
+        texts = [text.strip() for text in page.locator(FORM_ERRORS).all_inner_texts() if text.strip()]
+    except Exception:  # noqa: BLE001
+        return ""
+    return "; ".join(dict.fromkeys(texts))[:400]
+
+
+def _sent(page) -> bool:
+    """Kwork подтвердил отправку: ушёл с формы в личный кабинет или написал об этом прямо."""
+    if any(part in page.url for part in SUCCESS_URL_PARTS) or _visible_text(page, SUCCESS_TEXT):
+        return True
+    left_form = FORM_URL_PART not in page.url and page.locator(PRICE_FIELD).count() == 0
+    return left_form and not any(part in page.url for part in ("/login", "/register"))
+
+
+_clock = time.monotonic  # часы ожидания; тесты подменяют, не трогая системное время
+
+
+def _wait_for_sent(page, timeout_ms: int = 12_000) -> bool:
+    """Ждёт реакции на «Предложить»: уход с формы может занять несколько секунд."""
+    deadline = _clock() + timeout_ms / 1000
+    while True:
+        if _sent(page):
+            return True
+        if _clock() >= deadline:
+            return False
+        page.wait_for_timeout(500)
+
+
+def _form_screenshot(page, name: str) -> Path | None:
+    """Снимок формы целиком: окно на время растягивается по высоте, чтобы всё вошло в один кадр."""
+    try:
+        page.set_viewport_size(FORM_VIEWPORT)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(500)
+    except Exception:  # noqa: BLE001 — не вышло — снимем как есть
+        pass
+    return _screenshot(page, name)
 
 
 def _open_logged_in(
@@ -445,6 +598,7 @@ def _run_offer_page(
     price: float | None,
     days: int | None,
     submit: bool,
+    title: str = "",
 ) -> SendResult:
     """Один заход с сессией пользователя: открыть заказ, найти форму, заполнить; submit — нажать."""
     from playwright.sync_api import sync_playwright
@@ -458,50 +612,41 @@ def _run_offer_page(
             return SendResult(False, opened)
         source, context, page = opened
         try:
-            missing = _fill_form(page, comment, price, days)
+            missing, note = _fill_form(page, comment, price, days, title)
             if missing:
                 return SendResult(
                     False,
-                    f"Форма открылась, но я не смог заполнить: {missing}. Прислал снимок — "
-                    "заполни и отправь вручную, по снимку автомат подстроят.",
-                    _screenshot(page, f"kwork-{order_id}-form"),
+                    f"Форма открылась, но заполнить не вышло: {missing}. Прислал снимок — заполни "
+                    "и отправь руками, а снимок покажет, что подправить.",
+                    _form_screenshot(page, f"kwork-{order_id}-form"),
                 )
+            ready = "Форма заполнена, снимок в чате"
+            if note:
+                ready += f" ({note})"
             if not submit:
-                return SendResult(
-                    True,
-                    "Форма заполнена, снимок в чате. Нажми «✅ Подтвердить» — отправлю.",
-                    _screenshot(page, f"kwork-{order_id}-ready"),
+                return SendResult(  # ничего ещё не отправлено — только форма готова
+                    False,
+                    ready + ". Нажми «✅ Подтвердить» — отправлю.",
+                    _form_screenshot(page, f"kwork-{order_id}-ready"),
                     needs_confirm=True,
                 )
-            submit_button = None
-            for selector in SUBMIT_BUTTONS:
-                locator = page.locator(selector).last
-                if locator.count():
-                    submit_button = locator
-                    break
-            if submit_button is None:
-                return SendResult(
-                    False,
-                    "Не нашёл кнопку отправки в форме.",
-                    _screenshot(page, "kwork-nosubmit"),
-                )
-            submit_button.click()
-            page.wait_for_timeout(4_000)
-            sent = any(part in page.url for part in SUCCESS_URL_PARTS) or _visible_text(page, SUCCESS_TEXT)
-            if sent:
+            page.locator("button").filter(has_text=SUBMIT_BUTTON).last.click(timeout=10_000)
+            if _wait_for_sent(page):
                 sessions.remember(context, page, platform, chat_id, source)
                 return SendResult(True, "✅ Отклик отправлен на Kwork")
-            return SendResult(
-                False,
+            text = (
                 "Kwork не подтвердил отправку, и я ничего не отметил как отправленное. Снимок "
-                "прилагаю — скорее всего, биржа требует выбрать кворк или заполнить цену.",
-                _screenshot(page, f"kwork-{order_id}-after"),
+                "прилагаю. Перед повтором загляни в «Мои отклики» на Kwork — вдруг отклик всё же ушёл."
             )
+            problems = _form_errors(page)
+            if problems:
+                text += f"\nПодписи биржи под полями: {problems}"
+            return SendResult(False, text, _form_screenshot(page, f"kwork-{order_id}-after"))
         except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
             return SendResult(
                 False,
                 f"Ошибка во время отправки: {exc.__class__.__name__}",
-                _screenshot(page, "kwork-error"),
+                _form_screenshot(page, "kwork-error"),
             )
         finally:
             stack.close()
@@ -515,12 +660,13 @@ async def prepare_offer(
     comment: str,
     price: float | None,
     days: int | None,
+    title: str = "",
 ) -> SendResult:
     """Шаг 1: открыть форму, заполнить и показать пользователю. Без отправки."""
     if platform != "kwork":
         return SendResult(False, f"Отправка на {platform} пока не подключена")
     args = (sessions, platform, chat_id, order_id, comment, price, days)
-    return await asyncio.to_thread(_run_offer_page, *args, False)
+    return await asyncio.to_thread(_run_offer_page, *args, False, title)
 
 
 async def submit_offer(
@@ -531,12 +677,13 @@ async def submit_offer(
     comment: str,
     price: float | None,
     days: int | None,
+    title: str = "",
 ) -> SendResult:
     """Шаг 2: повторить заполнение и нажать отправку после подтверждения пользователя."""
     if platform != "kwork":
         return SendResult(False, f"Отправка на {platform} пока не подключена")
     args = (sessions, platform, chat_id, order_id, comment, price, days)
-    return await asyncio.to_thread(_run_offer_page, *args, True)
+    return await asyncio.to_thread(_run_offer_page, *args, True, title)
 
 
 def _screenshot(page, name: str) -> Path | None:

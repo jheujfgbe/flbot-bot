@@ -1,0 +1,380 @@
+"""Отправка отклика на Kwork: настоящая форма для вошедшего (снята с живой 2026-12-06)."""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from flbot.platforms import browser
+
+SHOTS = Path(tempfile.gettempdir())
+LONG = "x" * 40  # хвост, по которому проверяем, что текст вписался целиком
+CHOSEN = f"{browser.DEADLINE_SELECT} {browser.DEADLINE_CHOSEN}:visible"
+OFFER = browser.OFFER_BUTTON
+REVIEW = ".projects-offer-btn.want-card__open-review"
+
+
+class FakeLocator:
+    def __init__(self, page, selector: str, elements: list[dict]) -> None:
+        self.page, self.selector, self.elements = page, selector, elements
+
+    @property
+    def first(self):
+        return self
+
+    @property
+    def last(self):
+        return FakeLocator(self.page, self.selector, self.elements[-1:])
+
+    def all(self):
+        return [FakeLocator(self.page, self.selector, [element]) for element in self.elements]
+
+    def filter(self, has_text=None):
+        kept = [element for element in self.elements if has_text is None or has_text.search(element["text"])]
+        return FakeLocator(self.page, self.selector, kept)
+
+    def count(self):
+        return len(self.elements)
+
+    def all_inner_texts(self):
+        return [element["text"] for element in self.elements]
+
+    def _one(self):
+        if not self.elements:
+            raise AssertionError(f"нет элемента {self.selector}")
+        return self.elements[0]
+
+    def is_visible(self):
+        return self._one()["visible"]
+
+    def inner_text(self, timeout=None):
+        return self._one()["text"]
+
+    def input_value(self, timeout=None):
+        return self._one()["value"]
+
+    def get_attribute(self, name):
+        return self._one()["attrs"].get(name)
+
+    def wait_for(self, state=None, timeout=None):
+        if not self.elements or (state == "visible" and not self._one()["visible"]):
+            raise AssertionError(f"{self.selector} не в состоянии {state}")
+
+    def click(self, timeout=None):
+        text = self._one()["text"]
+        self.page.actions.append(("click", self.selector, text[:30]))
+        self.page.focus = self._one()
+        self.page.hooks.get(self.selector, lambda text: None)(text)
+
+    def fill(self, value, timeout=None):
+        self._one()["value"] = value
+        self.page.actions.append(("fill", self.selector, value))
+        self.page.focus = self._one()
+
+    def press(self, key):
+        self.page.keyboard.press(key)
+
+
+class FakeKeyboard:
+    def __init__(self, page) -> None:
+        self.page = page
+
+    def press(self, key: str) -> None:
+        self.page.actions.append(("key", key))
+        if self.page.focus is not None and key in ("Delete", "Backspace"):
+            self.page.focus["text"] = ""
+
+    def insert_text(self, text: str) -> None:
+        self.page.actions.append(("insert", text[:30]))
+        if self.page.focus is not None and not self.page.drop_typing:
+            self.page.focus["text"] += text
+
+
+class FakePage:
+    """Страница с «элементами»: видимость, текст, значения — и журнал действий бота."""
+
+    def __init__(self, url: str, elements: dict[str, list[dict]]) -> None:
+        self.url = url
+        self.elements = elements
+        self.actions: list[tuple] = []
+        self.hooks: dict[str, object] = {}  # что страница делает в ответ на клик по элементу
+        self.focus: dict | None = None
+        self.drop_typing = False  # редактор после очистки потерял фокус — ввод пропал
+        self.keyboard = FakeKeyboard(self)
+
+    def locator(self, selector: str):
+        if ":visible" in selector:  # псевдо Playwright: остаются только видимые
+            base = selector.replace(":visible", "")
+            found = self.elements.get(selector, self.elements.get(base, []))
+            return FakeLocator(self, selector, [e for e in found if e["visible"]])
+        return FakeLocator(self, selector, self.elements.get(selector, []))
+
+    def get_by_text(self, phrase: str, exact=False):
+        found = [
+            {"text": element["text"], "visible": element["visible"], "value": "", "attrs": {}}
+            for elements in self.elements.values()
+            for element in elements
+            if phrase in element["text"]
+        ]
+        return FakeLocator(self, f"text={phrase}", found)
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def goto(self, url: str, **kwargs) -> None:
+        self.actions.append(("goto", url))  # адрес после перехода задан в конструкторе: биржа перекидывает
+
+    def wait_for_url(self, pattern: str, **kwargs) -> None:
+        self.actions.append(("wait_url", pattern))
+
+    def set_viewport_size(self, size: dict) -> None:
+        self.actions.append(("viewport", size["height"]))
+
+    def evaluate(self, script: str) -> None:
+        pass
+
+    def screenshot(self, path: str) -> None:
+        self.actions.append(("shot", Path(path).name.split("-")[0]))
+
+
+def element(text: str = "", *, visible: bool = True, value: str = "", placeholder: str = "") -> dict:
+    attrs = {"placeholder": placeholder} if placeholder else {}
+    return {"text": text, "visible": visible, "value": value, "attrs": attrs}
+
+
+def test_deadline_rounds_up_to_what_kwork_offers():
+    assert browser._deadline(None) == (3, "3 дня")  # срок не указан — три дня
+    assert browser._deadline(5) == (5, "5 дней")
+    assert browser._deadline(8) == (10, "10 дней")  # восьми дней в списке нет
+    assert browser._deadline(14) == (14, "2 недели")
+    assert browser._deadline(45) == (60, "2 месяца")  # дольше двух месяцев Kwork не предлагает
+
+
+def test_price_limits_come_from_the_field_hint():
+    page = FakePage("", {browser.PRICE_FIELD: [element(placeholder="2\u00a0000 - 30\u00a0000")]})
+    assert browser._price_limits(page) == (2000, 30000)
+    assert browser._price_limits(FakePage("", {})) == (None, None)
+
+
+def test_offer_button_must_be_visible_and_not_about_the_customer():
+    # в карточках общего списка та же кнопка спрятана (видна только на телефоне)
+    listing = FakePage("https://kwork.ru/projects", {OFFER: [element("Предложить услугу", visible=False)]})
+    assert browser._find_offer_button(listing) is None
+
+    order = FakePage(
+        "https://kwork.ru/projects/1/view",
+        {
+            REVIEW: [element("Оставить отзыв")],
+            OFFER: [
+                element("Оставить отзыв"),
+                element("Предложить услугу", visible=False),
+                element("Предложить услугу"),
+            ],
+        },
+    )
+    assert browser._find_offer_button(order).inner_text() == "Предложить услугу"
+
+
+def test_closed_order_is_recognised_by_the_silent_redirect():
+    def opened(url):
+        return SimpleNamespace(new_page=lambda: FakePage(url, {}), close=lambda: None)
+
+    with pytest.raises(browser.OrderClosed):  # закрытый заказ Kwork молча уводит в общий список
+        browser._open_offer_page(opened("https://kwork.ru/projects"), "1")
+    with pytest.raises(browser.SessionError, match="войти"):
+        browser._open_offer_page(opened("https://kwork.ru/login"), "1")
+    page = browser._open_offer_page(opened("https://kwork.ru/projects/1/view"), "1")
+    assert page.url.endswith("/projects/1/view")
+
+
+def test_form_wait_gives_the_button_time_to_appear(monkeypatch):
+    monkeypatch.setattr(browser, "SCREENSHOTS", SHOTS)
+    waited = []
+    original = FakeLocator.wait_for
+
+    def spy(self, state=None, timeout=None):
+        waited.append((self.selector, state, timeout))
+        original(self, state, timeout)
+
+    monkeypatch.setattr(FakeLocator, "wait_for", spy)
+    page = FakePage("https://kwork.ru/projects/1/view", {OFFER: [element("Предложить услугу")]})
+    browser._open_offer_form(page)
+    assert waited[0] == (OFFER, "attached", 12_000)  # страница достраивается позже события загрузки
+    assert ("click", OFFER, "Предложить услугу") in page.actions
+    assert ("wait_url", "**/new_offer*") in page.actions
+
+
+def test_typed_text_replaces_the_saved_draft_and_must_really_land():
+    # Kwork хранит черновик формы: открывается она уже с текстом
+    saved = FakePage("", {browser.DESCRIPTION_EDITOR: [element("прежний черновик" + LONG)]})
+    assert browser._type_text(saved, browser.DESCRIPTION_EDITOR, "новый текст" + LONG) is True
+    assert saved.elements[browser.DESCRIPTION_EDITOR][0]["text"] == "новый текст" + LONG
+    assert ("key", "Control+A") in saved.actions and ("key", "Delete") in saved.actions
+    # после очистки редактор перерисовывается: без второго клика ввод пропадает — и это видно
+    saved.focus, saved.drop_typing = None, True
+    assert browser._type_text(saved, browser.DESCRIPTION_EDITOR, "новый текст" + LONG) is False
+    # остаток прежнего черновика рядом с новым текстом — тоже не годится
+    stuck = FakePage("", {browser.DESCRIPTION_EDITOR: [element("остаток" + LONG)]})
+    stuck.drop_typing = True
+    assert browser._type_text(stuck, browser.DESCRIPTION_EDITOR, "новый текст" + LONG) is False
+    assert browser._type_text(FakePage("", {}), browser.DESCRIPTION_EDITOR, "текст") is False
+
+
+def form_page() -> FakePage:
+    return FakePage(
+        "https://kwork.ru/new_offer?project=1",
+        {
+            browser.DESCRIPTION_EDITOR: [element()],
+            browser.TITLE_EDITOR: [element()],
+            browser.PRICE_FIELD: [element(placeholder="2 000 - 30 000")],
+            browser.DEADLINE_TOGGLE: [element("")],
+            browser.DEADLINE_OPTION: [element(label) for label in browser.DEADLINES.values()],
+            CHOSEN: [element(value="")],
+            "button": [element("Предложить услугу"), element("Окей!"), element("Предложить")],
+        },
+    )
+
+
+def kwork_shows_the_choice(page: FakePage) -> None:
+    # выбранный срок Kwork кладёт в отдельное поле внутри списка — текстом его не прочесть
+    page.hooks[browser.DEADLINE_OPTION] = lambda text: page.elements[CHOSEN][0].update(value=text)
+
+
+def test_deadline_choice_is_verified_by_the_field_kwork_shows_it_in():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    assert browser._pick_deadline(page, None) == "3 дня"
+    assert browser._pick_deadline(page, 9) == "10 дней"
+    page.hooks[browser.DEADLINE_OPTION] = lambda text: None  # выбор не сработал
+    assert browser._pick_deadline(page, None) == ""
+    page.elements[browser.DEADLINE_TOGGLE] = []  # списка нет вовсе
+    assert browser._pick_deadline(page, None) == ""
+
+
+def test_form_is_filled_the_way_kwork_expects():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    page.elements[browser.DESCRIPTION_EDITOR][0]["text"] = "старый черновик" + LONG
+    comment = "Здравствуйте!\n\nСделаю под ключ." + LONG
+    missing, note = browser._fill_form(page, comment, 500, None, "Парсер товаров" * 10)
+    assert missing == ""
+    assert note == "цену поставил 2000 ₽ — так требуют лимиты заказа"
+    fields = page.elements
+    assert fields[browser.DESCRIPTION_EDITOR][0]["text"] == comment  # прежний черновик заменён
+    assert fields[browser.TITLE_EDITOR][0]["text"] == ("Парсер товаров" * 10)[: browser.TITLE_MAX]
+    assert fields[browser.PRICE_FIELD][0]["value"] == "2000"
+    assert fields[CHOSEN][0]["value"] == "3 дня"
+
+    page = form_page()
+    kwork_shows_the_choice(page)
+    missing, note = browser._fill_form(page, comment, 9000, 5, "Т")
+    assert missing == "" and note == "" and page.elements[browser.PRICE_FIELD][0]["value"] == "9000"
+    # у заказа нет бюджета: бот берёт минимум, который разрешает Kwork, и говорит об этом
+    bare = form_page()
+    missing, note = browser._fill_form(bare, "x" * 60, None, None, "Т")
+    assert missing == "срок выполнения (список на странице)"  # выбора срока на этой заглушке нет
+    assert bare.elements[browser.PRICE_FIELD][0]["value"] == "2000"
+    assert note == "цену поставил 2000 ₽ — так требуют лимиты заказа"
+
+
+def test_submit_needs_kwork_to_confirm_or_it_is_not_marked_as_sent():
+    assert browser._sent(FakePage("https://kwork.ru/manage-orders", {})) is True
+    still = {browser.PRICE_FIELD: [element()]}
+    assert browser._sent(FakePage("https://kwork.ru/new_offer?project=1", still)) is False
+    assert browser._sent(FakePage("https://kwork.ru/login", {})) is False  # сессия слетела посреди дела
+    assert browser._sent(FakePage("https://kwork.ru/projects/1/success", {})) is True  # ушёл с формы
+
+
+@pytest.fixture
+def no_browser(monkeypatch, tmp_path):
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", contextlib.nullcontext)
+    monkeypatch.setattr(browser, "SCREENSHOTS", tmp_path)
+
+
+def run_offer(monkeypatch, page: FakePage, *, submit: bool) -> browser.SendResult:
+    monkeypatch.setattr(browser, "_open_logged_in", lambda *args: ("state", None, page))
+    kwork_shows_the_choice(page)
+    args = (None, "kwork", 1, "1", "Текст отклика" + LONG, 500, None, submit, "Название")
+    return browser._run_offer_page(*args)
+
+
+def test_prepare_stops_before_the_submit_button(monkeypatch, no_browser):
+    page = form_page()
+    result = run_offer(monkeypatch, page, submit=False)
+    assert result.needs_confirm and not result.sent and "цену поставил 2000 ₽" in result.text
+    assert "Нажми «✅ Подтвердить»" in result.text
+    clicked = [action[2] for action in page.actions if action[0] == "click"]
+    assert "Предложить" not in clicked  # кнопку отправки не трогали
+    assert ("viewport", browser.FORM_VIEWPORT["height"]) in page.actions  # форма целиком в одном кадре
+    assert page.actions[-1] == ("shot", "kwork")
+
+
+def test_submit_presses_exactly_the_offer_button(monkeypatch, no_browser):
+    page = form_page()
+    result = run_offer(monkeypatch, page, submit=True)
+    assert not result.sent  # страница формы осталась — отправка не подтверждена
+    assert "Мои отклики" in result.text  # прежде чем повторять — проверь, не ушёл ли отклик
+    assert page.actions[-1] == ("shot", "kwork")
+    assert ("click", "button", "Предложить") in page.actions  # а не «Предложить услугу» и не «Окей!»
+
+
+def test_form_kwork_did_not_accept_is_explained_by_its_own_captions(monkeypatch, no_browser):
+    page = form_page()
+    page.elements[browser.FORM_ERRORS] = [element("Стоимость может быть от 2 000 руб. до 30 000 руб.")]
+    result = run_offer(monkeypatch, page, submit=True)
+    assert "Подписи биржи под полями: Стоимость может быть от 2 000 руб." in result.text
+
+
+async def test_both_steps_carry_the_order_title_to_the_form(monkeypatch):
+    seen = []
+
+    async def fake_run(function, *args):
+        seen.append(args)
+        return browser.SendResult(True, "готово", needs_confirm=True)
+
+    monkeypatch.setattr(browser.asyncio, "to_thread", fake_run)
+    sessions, order = SimpleNamespace(), ("kwork", 1, "5", "текст", 100, None, "Парсер")
+    assert (await browser.prepare_offer(sessions, *order)).needs_confirm
+    await browser.submit_offer(sessions, *order)
+    assert [args[7] for args in seen] == [False, True]  # первый шаг без отправки, второй — с ней
+    assert all(args[8] == "Парсер" for args in seen)
+    other = await browser.prepare_offer(sessions, "flru", 1, "5", "текст", 100, None)
+    assert other.text == "Отправка на flru пока не подключена"
+
+
+def test_slow_redirect_after_submit_counts_as_sent(monkeypatch):
+    polls = []
+    original = FakePage.wait_for_timeout
+
+    def tick(self, ms):  # часы заглушки идут вместе с опросами
+        polls.append(ms)
+        original(self, ms)
+        if len(polls) == 5:  # Kwork подумал две с половиной секунды и ушёл с формы
+            self.url, self.elements = "https://kwork.ru/projects/1?offer=sent", {}
+
+    monkeypatch.setattr(FakePage, "wait_for_timeout", tick)
+    monkeypatch.setattr(browser, "_clock", lambda: len(polls) * 0.5)
+    page = FakePage("https://kwork.ru/new_offer?project=1", {browser.PRICE_FIELD: [element()]})
+    assert browser._wait_for_sent(page) is True and len(polls) == 5
+
+    def plain(self, ms):  # теперь Kwork молчит и остаётся на форме
+        polls.append(ms)
+        original(self, ms)
+
+    monkeypatch.setattr(FakePage, "wait_for_timeout", plain)
+    polls.clear()
+    page = FakePage("https://kwork.ru/new_offer?project=1", {browser.PRICE_FIELD: [element()]})
+    assert browser._wait_for_sent(page, timeout_ms=3_000) is False  # Kwork молчит: сдаёмся через 3 с
+    assert len(polls) == 6
+
+
+def test_small_helpers():
+    assert browser._squash(" a\n\n b \n c ") == "abc"
+    assert browser.SUBMIT_BUTTON.search("Предложить")
+    assert not browser.SUBMIT_BUTTON.search("Предложить услугу")
+    assert re.fullmatch(r"\s*3 дня\s*", " 3 дня ")

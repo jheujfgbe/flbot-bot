@@ -1528,6 +1528,7 @@ class BotApp:
             stored["text"],
             order.budget_max or order.budget_min,
             None,
+            order.title,
         )
         label = f" — «{esc(order.title[:70])}»"
         await self.send_shot(chat_id, result)
@@ -1561,6 +1562,7 @@ class BotApp:
             pending["text"],
             order.budget_max or order.budget_min,
             None,
+            order.title,
         )
         self._pending_send.pop(chat_id, None)
         await self.send_shot(chat_id, result)
