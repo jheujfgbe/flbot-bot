@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 from flbot.config import Env
 from flbot.core.filters import FilterEngine, FilterRules
 from flbot.core.persona import save_persona
-from flbot.core.pipeline import Pipeline
+from flbot.core.pipeline import OVERLOAD_NOTE, Pipeline
 from flbot.db import Database
 from flbot.engine import openai_compat
 from flbot.engine.base import EngineBusy, EngineError, humanize
@@ -457,7 +458,7 @@ async def test_draft_button_explains_overload_in_plain_words(tmp_path):
         await db.close()
 
 
-async def test_scan_holds_orders_until_the_model_recovers(tmp_path, monkeypatch):
+async def test_scan_gives_an_overloaded_order_one_more_round(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
         chain, engine = stub_chain(EngineBusy("сервис модели перегружен"))
@@ -472,16 +473,27 @@ async def test_scan_holds_orders_until_the_model_recovers(tmp_path, monkeypatch)
         app.registry = SimpleNamespace(statuses={}, fetch_orders=nothing)
         await app.run_scan()
         assert engine.calls == 1  # дальше перегруженную модель не дёргают
-        assert len(await db.pending_orders()) == 2  # оба заказа дождутся следующего круга
-        assert app.bot.sent == []  # и не уезжают без черновиков
+        held = [tuple(key) for key in await db.kv_get(bot_module.HELD_KV, [])]
+        waiting = await db.pending_orders()
+        assert len(held) == 1 and [order.key for order in waiting] == [f"{p}:{e}" for p, e in held]
+        # остальные уехали сразу: карточка без черновика лучше тишины, и пометка — словами
+        other = await db.get_order_full("kwork", "2" if held[0][1] == "1" else "1")
+        note = json.loads(other["decision"])["note"]
+        assert note == OVERLOAD_NOTE and not any(noise in note for noise in NOISE)
 
-        chain._down_until, chain._down_kind = None, None
+        chain._last_call, chain._down_until, chain._down_kind = None, None, None
+        await app.run_scan()  # перегрузка затянулась: второй раз заказ не ждёт
+        assert engine.calls == 2 and len(await db.pending_orders()) == 0
+        assert await db.kv_get(bot_module.HELD_KV, []) == []
+        last = await db.get_order_full(*held[0])
+        assert json.loads(last["decision"])["note"] == OVERLOAD_NOTE
+
+        # модель ожила: новый заказ получает черновик как ни в чём не бывало
+        chain._last_call, chain._down_until, chain._down_kind = None, None, None
         chain.engines = [StubEngine(GOOD_PARTS)]
+        await db.add_orders([_order(title="Третий", external_id="3")])
         await app.run_scan()
-        assert len(await db.pending_orders()) == 0
-        stored = await db.get_proposal("kwork", "1")
-        assert stored["text"] == GOOD_REPLY  # черновики доехали — на круг позже, но с откликами
-        assert "Первый" in "\n".join(app.bot.sent) and "Второй" in "\n".join(app.bot.sent)
+        assert (await db.get_proposal("kwork", "3"))["text"] == GOOD_REPLY
     finally:
         await db.close()
 

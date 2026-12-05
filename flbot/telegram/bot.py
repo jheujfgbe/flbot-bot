@@ -40,6 +40,7 @@ from flbot.core.persona import (
     save_persona,
 )
 from flbot.core.pipeline import (
+    OVERLOAD_NOTE,
     Pipeline,
     Processed,
     digest_page,
@@ -118,6 +119,7 @@ FILTERS_KV = "filters"  # настройки фильтров, изменённ�
 USER_MODE_KV = "user_mode"  # персональный режим уведомлений
 REPLIED_KV = "replied"  # заказы, на которые этот пользователь уже отправил отклик
 JOBWAIT_KV = "jobwait"  # работы, ждущие перегруженную модель: для кого работать и сколько раз ждали
+HELD_KV = "held_overload"  # заказы, которые из-за перегрузки модели ждут следующего круга (один раз)
 NOTIFY_TITLES = {"all": "все заказы", "best": "только лучшие", "muted": "пауза"}
 LOG_FILE = ROOT / "workspace" / "bot.log"  # сюда пишет shell при запуске бота
 LOG_LINES = 60  # строк журнала в сообщении Telegram
@@ -816,10 +818,12 @@ class BotApp:
             recent = await self.db.recent_proposals()
             drafts_left = self.config.engine.max_drafts_per_scan
             passed: list[Processed] = []
-            holding = False  # модель перегрузилась посреди круга: остаток заказов подождёт до следующего
+            # Заказ, на котором модель перегрузилась, один круг ждёт следующего: короткий сбой
+            # не должен стоить черновика. Ждать дважды нельзя — при долгой перегрузке заказы
+            # тогда вообще перестанут приходить, а карточка без черновика лучше тишины.
+            held = {tuple(key) for key in await self.db.kv_get(HELD_KV, [])}
             for order in pending:
-                if holding:
-                    continue  # не раздавать без черновиков то, что через круг может уйти с черновиком
+                key = (order.platform, order.external_id)
                 try:
                     item = await self.pipeline.process_one(
                         order, owner_persona, recent, allow_draft=drafts_left > 0
@@ -827,10 +831,17 @@ class BotApp:
                 except Exception:  # noqa: BLE001 — баг не должен зациклить заказ
                     log.exception("не обработался заказ %s", order.key)
                     await self.db.save_decision(order.platform, order.external_id, passed=False)
+                    if key in held:
+                        await self.release_held(held, key)
                     continue
+                if item.busy and key not in held:
+                    held.add(key)
+                    await self.db.kv_set(HELD_KV, sorted(held))
+                    continue
+                if key in held:
+                    await self.release_held(held, key)
                 if item.busy:
-                    holding = True
-                    continue
+                    item.note = OVERLOAD_NOTE
                 if not item.verdict.ok or item.declined:
                     await self.db.save_decision(order.platform, order.external_id, passed=False)
                     continue
@@ -853,6 +864,11 @@ class BotApp:
                 await self.apply_auto(passed, stats)
             stats.delivered = await self.deliver()
         return stats
+
+    async def release_held(self, held: set, key: tuple) -> None:
+        """Заказ больше не ждёт модель — убрать из списка ждущих."""
+        held.discard(key)
+        await self.db.kv_set(HELD_KV, sorted(held))
 
     async def report_platform_problems(self) -> None:
         """Новая ошибка биржи — владельцу в чат, со снимком страницы, если адаптор его сделал.

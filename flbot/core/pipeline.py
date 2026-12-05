@@ -23,6 +23,7 @@ PLATFORM_TITLES = {
 }
 DRAFT_PREVIEW = 1500  # знаков черновика в карточке: длиннее Telegram не примет
 DESCRIPTION_PREVIEW = 1200  # знаков текста заказа в полной карточке
+OVERLOAD_NOTE = "модель перегружена — отклик напишет кнопка «✍️» чуть позже"
 
 
 @dataclass
@@ -242,6 +243,6 @@ class Pipeline:
             return "не задан ключ модели (LLM_API_KEY в .env)"
         if self.chain.down_for is not None:
             if self.chain.busy:
-                return "модель перегружена — отклик напишет кнопка «✍️» чуть позже"
+                return OVERLOAD_NOTE
             return "модель недоступна, попробуй позже"
         return None
