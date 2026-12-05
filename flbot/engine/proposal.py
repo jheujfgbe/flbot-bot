@@ -35,12 +35,23 @@ SYSTEM = """Ты — фрилансер, который откликается �
 - flags — короткие пометки сомнительного: обман, спам, чужие кабинеты, вредоносный код, \
 нелегальное. Если нечего брать — can_execute=false и причину в reason.
 
+Отклик строится по схеме 70/20/10: заказчик видит, что его выслушали, а не получили рассылку.
+— 70% текста — о задаче заказчика: opening, insight и plan. Это основная часть.
+— 20% — о себе: about, один абзац заметно короче всего остального.
+— 10% — следующий шаг: terms и question, одна-две фразы в конце.
+Пропорции проверяет программа: о задаче пиши подробнее всего, о себе — коротко, в конце — сжато.
+
 Части отклика (каждая — один короткий абзац своими словами, без списков внутри):
 - opening: суть задачи своими словами — что нужно сделать и зачем заказчику. Без приветствий \
 и «меня заинтересовало».
 - insight: одна неочевидная деталь, риск или развилка в задаче — видно, что ты вчитался. Не \
 выдумывай технических фактов: не уверен в детали — назови простой риск (объём, сроки, доступы).
 - plan: 2–4 шага работы, коротко.
+- about: один короткий абзац о себе — только то из анкеты, что относится к этой задаче: умения, \
+инструменты, описанные в анкете работы. Для каждого заказа бери из анкеты разное — что ближе \
+к его задаче. Пересказывай своими словами и без слов «кейс», «портфолио», «проект»; без лет, \
+цифр, клиентов и работ, которых нет в анкете. Если в анкете нет ничего подходящего — одно \
+предложение о том, какие умения из анкеты здесь пригодятся.
 - terms: срок и цена одной фразой, с обоснованием. Цена — в бюджете заказа или честно рядом. \
 Никаких других условий: без оплат по результату, гарантий и бесплатных проверок.
 - question: один точный вопрос по задаче.
@@ -64,7 +75,8 @@ SYSTEM = """Ты — фрилансер, который откликается �
  "clarity": <0-10>, "hours": <число>, "fit": <0-10>,
  "risk": <"low", "medium" или "high">,
  "flags": [] или ["..."],
- "opening": "...", "insight": "...", "plan": ["...", "..."], "terms": "...", "question": "..."}"""
+ "opening": "...", "insight": "...", "plan": ["...", "..."], \
+ "about": "...", "terms": "...", "question": "..."}"""
 
 USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ:
 {persona}
@@ -164,9 +176,10 @@ def _clean(value) -> str:
 
 
 def assemble(parts: dict) -> tuple[str, list[str]]:
-    """Собирает текст отклика из частей. Возвращает текст и проблемы заполнения."""
+    """Собирает текст отклика из частей: задача заказчика → о себе → срок и цена → вопрос."""
     opening, insight = _clean(parts.get("opening")), _clean(parts.get("insight"))
-    terms, question = _clean(parts.get("terms")), _clean(parts.get("question"))
+    about, terms = _clean(parts.get("about")), _clean(parts.get("terms"))
+    question = _clean(parts.get("question"))
     plan = [step for step in (_clean(item) for item in parts.get("plan") or []) if step]
     problems: list[str] = []
     if not opening:
@@ -182,11 +195,40 @@ def assemble(parts: dict) -> tuple[str, list[str]]:
     blocks = [block for block in (opening, insight) if block]
     if plan:
         blocks.append("\n".join(f"— {step}" for step in plan))
-    if terms:
-        blocks.append(terms)
-    if question:
-        blocks.append(question)
+    blocks += [block for block in (about, terms, question) if block]
     return "\n\n".join(blocks), problems
+
+
+NO_PERSONA = "(анкета не заполнена)"
+# Схема отклика 70/20/10 — о задаче заказчика / о себе / следующий шаг. Допуски широкие:
+# у короткого отклика доли измеряются грубо; важен порядок частей, а не точное соотношение.
+SCHEME = {"о задаче": (0.55, 0.80), "о себе": (0.10, 0.30), "следующий шаг": (0.05, 0.22)}
+
+
+def _size(text: str) -> int:
+    """Длина текста в знаках без пробелов — так части отклика сравниваются честно."""
+    return len(re.sub(r"\s+", "", text))
+
+
+def scheme_problems(task: str, about: str, closing: str) -> list[str]:
+    """Держится ли отклик на схеме 70/20/10: что именно вышло за свою долю."""
+    total = _size(task) + _size(about) + _size(closing)
+    if not total:
+        return []
+    problems = []
+    for (name, (low, high)), text in zip(SCHEME.items(), (task, about, closing), strict=True):
+        share = _size(text) / total
+        if not low <= share <= high:
+            problems.append(f"«{name}» — {share:.0%} текста, нужно {low:.0%}–{high:.0%}")
+    return problems
+
+
+def about_problems(about: str, persona: str) -> list[str]:
+    """В «о себе» — только анкета: цифр, которых в ней нет, там быть не должно."""
+    invented = sorted(set(re.findall(r"\d+", about)) - set(re.findall(r"\d+", persona)))
+    if not invented:
+        return []
+    return [f"в «о себе» есть цифры, которых нет в анкете: {', '.join(invented)}"]
 
 
 _PRICE = re.compile(r"(\d[\d\s\xa0]*)\s*(?:₽|руб)")
@@ -207,8 +249,17 @@ def price_problems(terms: str, budget_min: float | None, budget_max: float | Non
     return [text.replace("_", " ")]
 
 
-def parse_answer(data: dict, budget_min: float | None = None, budget_max: float | None = None) -> Assessment:
-    """Ответ модели → оценка и текст отклика с перечнем проблем."""
+def parse_answer(
+    data: dict,
+    budget_min: float | None = None,
+    budget_max: float | None = None,
+    persona: str = "",
+) -> Assessment:
+    """Ответ модели → оценка и текст отклика с перечнем проблем.
+
+    persona — текст анкеты, по которой писался отклик: без него «о себе» не проверить,
+    и схема 70/20/10 не проверяется вовсе.
+    """
     base = dict(
         reason=_clean(data.get("reason")),
         clarity=max(0, min(10, int(_number(data.get("clarity")) or 0))),
@@ -221,8 +272,16 @@ def parse_answer(data: dict, budget_min: float | None = None, budget_max: float 
         return Assessment(can_execute=False, **base)  # заказ не берём — черновик не нужен
     proposal, fill_problems = assemble(data)
     if proposal:
+        terms, about = _clean(data.get("terms")), _clean(data.get("about"))
         problems = fill_problems + check_style(proposal)
-        problems += price_problems(_clean(data.get("terms")), budget_min, budget_max)
+        problems += price_problems(terms, budget_min, budget_max)
+        if persona and persona != NO_PERSONA:
+            task = " ".join(
+                filter(None, [_clean(data.get("opening")), _clean(data.get("insight"))])
+            ) + " ".join(_clean(item) for item in data.get("plan") or [])
+            closing = f"{terms} {_clean(data.get('question'))}"
+            problems += scheme_problems(task, about, closing)
+            problems += about_problems(about, persona)
     else:
         problems = ["модель не написала текст"]
     return Assessment(can_execute=True, proposal=proposal, problems=problems, **base)
@@ -266,7 +325,7 @@ async def assess_and_propose(
                 data["can_execute"] = True
         except (ValueError, json.JSONDecodeError):
             continue
-        assessment = parse_answer(data, order.budget_min, order.budget_max)
+        assessment = parse_answer(data, order.budget_min, order.budget_max, persona)
         if not assessment.can_execute:
             return assessment  # заказ не берём — отклик не нужен
         if best is None or len(assessment.problems) < len(best.problems):
