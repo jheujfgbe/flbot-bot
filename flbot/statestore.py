@@ -28,7 +28,10 @@ from pathlib import Path
 from flbot.platforms import vault
 
 ROOT = Path(__file__).resolve().parents[1]
-BRANCH = "state"
+# У каждой копии бота своя ветка состояния (STATE_BRANCH в задаче сервера), иначе копии
+# затирают состояние друг друга. Читается прямо из окружения: восстановление идёт ещё до
+# установки зависимостей, и модуль держится только на стандартной библиотеке.
+BRANCH = os.environ.get("STATE_BRANCH", "").strip() or "state"
 FILE = "state.bin"
 FOLDERS = ("data", "workspace/jobs")  # вторая отпадает, если архив вышел слишком большим
 ALLOWED_TOP = {"data", "workspace"}

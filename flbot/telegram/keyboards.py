@@ -287,9 +287,10 @@ def job_keyboard(key: str, *, finished: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def request_access_keyboard(user_id: int) -> InlineKeyboardMarkup:
+def request_access_keyboard(user_id: int, *, paid: bool = False) -> InlineKeyboardMarkup:
+    label = "💳 Я оплатил — открыть доступ" if paid else "🙋 Запросить доступ"
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="🙋 Запросить доступ", callback_data=f"req:{user_id}")]]
+        inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"req:{user_id}")]]
     )
 
 

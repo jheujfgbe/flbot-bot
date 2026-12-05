@@ -141,4 +141,4 @@ def remove(platform: str, chat_id: int) -> None:
 if __name__ == "__main__":
     from flbot.config import Env
 
-    print(session_keys(Env().telegram_bot_token)[1].hex())
+    print(session_keys(Env().session_key)[1].hex())

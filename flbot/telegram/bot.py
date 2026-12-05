@@ -249,7 +249,7 @@ class BotApp:
         self._tasks: set[asyncio.Task] = set()
         self._filter_edit: tuple[int, str] | None = None  # чат -> редактируемый фильтр
         self._tail: deque[str] = tail if tail is not None else deque(maxlen=800)
-        self.sessions = Sessions(env.telegram_bot_token)
+        self.sessions = Sessions(env.session_key)
         self._pending_send: dict[int, dict] = {}  # чат -> отклик, форму по которому показали и ждут «✅»
         self._alerted: dict[str, str] = {}  # биржа -> ошибка, о которой владельцу уже рассказали
 
@@ -644,6 +644,20 @@ class BotApp:
 
     # --- доступ ---
 
+    def access_offer(self, chat_id: int) -> str:
+        """Текст о платном входе для этого человека; '' — вход бесплатный, по заявке.
+
+        В тексте может быть {chat_id}: человек пишет этот номер в комментарии к переводу,
+        и владельцу проще сверить заявку с поступлением.
+        """
+        text = self.env.payment_text.strip()
+        if not text:
+            return ""
+        try:
+            return text.format(chat_id=chat_id)
+        except (KeyError, IndexError, ValueError):
+            return text
+
     async def access_panel(self) -> tuple[str, InlineKeyboardMarkup]:
         users = await self.db.kv_get(USERS_KEY, {})
         groups: dict[str, list[str]] = {PENDING: [], APPROVED: [], BLOCKED: []}
@@ -656,10 +670,16 @@ class BotApp:
             return f"{title} <b>{len(names)}</b>\n" + ("\n".join(f"• {name}" for name in names) or "—")
 
         link = f"https://t.me/{self.username}" if self.username else "(имя бота недоступно)"
+        how = (
+            "Человек оплачивает вход и нажимает «Я оплатил» — заявка появляется здесь. Сверься "
+            "с поступлением и открой доступ."
+            if self.env.payment_text.strip()
+            else "Человек пишет боту и нажимает «Запросить доступ» — заявка появляется здесь."
+        )
         text = (
             "👥 <b>Доступ к боту</b>\n\n"
             f"🔗 Пригласить: {link}\n"
-            "Человек пишет боту и нажимает «Запросить доступ» — заявка появляется здесь.\n\n"
+            f"{how}\n\n"
             + block("🙋 Ждут решения:", groups[PENDING])
             + "\n\n"
             + block("✅ Доступ открыт:", groups[APPROVED])
@@ -681,7 +701,14 @@ class BotApp:
         if status == APPROVED:
             await self.say(
                 int(user_id),
-                "✅ Владелец открыл вам доступ.\n📝 Заполните анкету — кнопка внизу: без неё "
+                "✅ Доступ открыт — оплата получена.\n\n"
+                "Что дальше:\n"
+                "1. 📝 Анкета — по ней бот пишет отклики.\n"
+                "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу, чтобы бот "
+                "отправлял отклики от твоего имени.\n"
+                "3. Заказы уже собираются — свежие приедут сами."
+                if self.env.payment_text.strip()
+                else "✅ Владелец открыл вам доступ.\n📝 Заполните анкету — кнопка внизу: без неё "
                 "отклики не пишутся.",
                 reply_markup=self.menu(int(user_id)),
             )
@@ -704,17 +731,27 @@ class BotApp:
             await callback.answer()
             return
         created = await request_access(self.db, user.id, user.full_name)
+        paid = bool(self.env.payment_text.strip())
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_text(
-                    "✅ Заявка отправлена — владелец увидит её в панели «👥 Доступ»."
+                    "✅ Заявка принята: владелец проверит оплату и откроет доступ — дождись "
+                    "сообщения, ничего больше нажимать не нужно."
+                    if paid
+                    else "✅ Заявка отправлена — владелец увидит её в панели «👥 Доступ»."
                 )
             except Exception:  # noqa: BLE001
                 log.warning("не обновилось сообщение о заявке", exc_info=True)
         if created and self.owner_id is not None:
+            handle = getattr(user, "username", None)
             await self.say(
                 self.owner_id,
-                f"🙋 <b>{esc(user.full_name)}</b> просит доступ к боту.",
+                (
+                    f"💳 <b>{esc(user.full_name)}</b> ({esc(f'@{handle}' if handle else f'id {user.id}')}) "
+                    "сообщает, что оплатил вход.\nПроверь поступление и нажми «✅ Пустить»."
+                    if paid
+                    else f"🙋 <b>{esc(user.full_name)}</b> просит доступ к боту."
+                ),
                 reply_markup=access_decision_keyboard(str(user.id)),
             )
         await callback.answer("Заявка отправлена" if created else "Заявка уже на рассмотрении")
@@ -1430,7 +1467,7 @@ class BotApp:
             log.warning("не скачался файл сессии", exc_info=True)
             await self.say(chat_id, "❌ Не получилось скачать файл — пришли его ещё раз.")
             return
-        session = session_store.parse(blob, self.env.telegram_bot_token)
+        session = session_store.parse(blob, self.env.session_key)
         if session is None or session["platform"] not in PLATFORMS:
             await self.say(
                 chat_id,

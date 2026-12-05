@@ -52,7 +52,7 @@ async def build(db_path: Path) -> tuple[Env, BotConfig, Database, HttpClient, Pi
         freelancer_pages=config.freelancer_pages,
         mql5_pages=config.mql5_pages,
         workzilla_profile=ROOT / "workspace" / "profiles" / "workzilla",
-        workzilla_token=env.telegram_bot_token,
+        workzilla_token=env.session_key,
     )
     return env, config, db, http, pipeline, registry
 

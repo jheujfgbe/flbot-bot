@@ -15,7 +15,9 @@ PROMPT_COOLDOWN = 60  # секунд между повторными прось�
 
 
 class AccessGuard(BaseMiddleware):
-    """Первый написавший — владелец. Остальные работают только после его одобрения."""
+    """Первый написавший — владелец. Остальные работают только после его одобрения: по заявке
+    или, когда задана цена входа (PAYMENT_TEXT), после оплаты — заявку «Я оплатил» владелец
+    подтверждает сам, сверившись с поступлением."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -51,11 +53,15 @@ class AccessGuard(BaseMiddleware):
         if time.monotonic() - self._prompted.get(chat_id, 0) < PROMPT_COOLDOWN:
             return
         self._prompted[chat_id] = time.monotonic()
+        offer = app.access_offer(chat_id)
         await app.say(
             chat_id,
-            "🔒 Это личный бот: он работает только для тех, кому владелец открыл доступ.\n"
-            "Нажмите кнопку ниже — владельцу придёт заявка.",
-            reply_markup=request_access_keyboard(chat_id),
+            offer
+            or (
+                "🔒 Это личный бот: он работает только для тех, кому владелец открыл доступ.\n"
+                "Нажмите кнопку ниже — владельцу придёт заявка."
+            ),
+            reply_markup=request_access_keyboard(chat_id, paid=bool(offer)),
         )
 
 
