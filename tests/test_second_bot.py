@@ -1,4 +1,4 @@
-"""Вторая копия бота (платная, для пользователей): то же код, другие секреты, платный вход."""
+"""Вторая копия бота (платная, для пользователей): тот же код, другие секреты, доступ по подписке."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from flbot.telegram.keyboards import request_access_keyboard
 from tests.test_sessions_transfer import SETTINGS_PATH, TOKEN, FakeCallback, FakeSender
 
 OFFER = (
-    "💳 <b>Вход — 15 000 ₽</b>, единоразово.\n\n"
+    "💳 <b>Подписка — 15 000 ₽ в месяц</b>\n\n"
     "Переведи на карту Т-Банка по номеру телефона, в комментарии укажи свой ID: <code>{chat_id}</code>.\n"
-    "Нажми кнопку ниже — владелец проверит поступление и откроет доступ."
+    "Нажми кнопку ниже — владелец проверит поступление и включит подписку."
 )
 
 
@@ -86,8 +86,8 @@ async def test_newcomer_of_the_paid_bot_sees_the_price_and_his_own_id(tmp_path):
         guard = AccessGuard(app)
         assert await guard(nothing, event(5), {}) is None  # к боту не прошёл
         chat, text, markup = app.sent_with_keys[-1]
-        assert chat == 5 and "<code>5</code>" in text and "15 000 ₽" in text
-        assert buttons(markup) == ["💳 Я оплатил — открыть доступ"]
+        assert chat == 5 and "<code>5</code>" in text and "15 000 ₽ в месяц" in text
+        assert buttons(markup) == ["💳 Я оплатил"]
         assert markup.inline_keyboard[0][0].callback_data == "req:5"
 
         owner = event(1)
@@ -122,17 +122,20 @@ async def test_payment_claim_reaches_the_owner_and_he_opens_the_door(tmp_path):
         # владельцу — кто заплатил и под каким именем в Telegram: так проще сверить с банковским
         # уведомлением, где указано имя отправителя
         notice = [text for chat, text, _ in app.sent_with_keys if chat == 1][-1]
-        assert "Иван Петров" in notice and "@ivan" in notice and "оплатил вход" in notice
+        assert "Иван Петров" in notice and "@ivan" in notice and "оплатил подписку" in notice
         assert "Проверь поступление" in notice
         panel, keyboard = await app.access_panel()
         assert "Иван Петров" in panel and "«Я оплатил»" in panel
+        assert buttons(keyboard) == ["✅ Пустить", "🚫 Отказать"]
 
         approve = FakeCallback(1, "usr:5:approve")
         approve.message = None
         await app.cb_access(approve)
-        assert (await db.kv_get(USERS_KEY))["5"]["status"] == APPROVED
+        info = (await db.kv_get(USERS_KEY))["5"]
+        assert info["status"] == APPROVED and info["handle"] == "@ivan"
         opened = [text for chat, text, _ in app.sent_with_keys if chat == 5][-1]
-        assert "Доступ открыт — оплата получена" in opened and "Анкета" in opened
+        assert "Подписка открыта до" in opened and "Анкета" in opened
+        assert "до" in approve.answers[-1]  # владелец видит, до какого числа открыл
         # а теперь заявителя пускает сам сторож — без новых сообщений
         passed = await AccessGuard(app)(nothing, event(5), {})
         assert passed == "прошёл к боту"

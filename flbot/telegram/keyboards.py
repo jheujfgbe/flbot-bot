@@ -11,6 +11,7 @@ from aiogram.types import (
 
 from flbot.config import AutoConfig, BotConfig
 from flbot.core.pipeline import Processed
+from flbot.telegram.access import RENEW, subscribed
 
 BTN_SCAN = "🔍 Сканировать"
 BTN_STATUS = "📊 Статус"
@@ -25,6 +26,7 @@ BTN_LOGS = "📋 Логи"
 BTN_HELP = "❓ Помощь"
 BTN_ORDERS = "📚 Заказы"
 BTN_NOTIFY = "🔔 Уведомления"
+BTN_SUBSCRIPTION = "💳 Подписка"
 FILTER_EDIT_KEYS = ("min_budget", "max_budget", "include_any", "exclude")
 FILTER_LABELS = {
     "min_budget": "💰 Бюджет от",
@@ -39,14 +41,22 @@ BTN_CANCEL = "стоп"  # слово-выход из анкеты; кнопко
 PAGE_SIZE = 8  # заказов на странице дайджеста
 
 
-def main_menu(*, is_owner: bool, paused: bool, persona_filled: bool) -> ReplyKeyboardMarkup:
-    """Постоянная панель под полем ввода. Владельцу — управление, остальным — работа."""
+def main_menu(
+    *, is_owner: bool, paused: bool, persona_filled: bool, subscription: bool = False
+) -> ReplyKeyboardMarkup:
+    """Постоянная панель под полем ввода. Владельцу — управление, остальным — работа.
+
+    subscription — в платной копии бота у пользователя есть кнопка «💳 Подписка».
+    """
     persona = KeyboardButton(text=BTN_PERSONA_DONE if persona_filled else BTN_PERSONA)
+    last = [KeyboardButton(text=BTN_NOTIFY)]
+    if subscription and not is_owner:
+        last.append(KeyboardButton(text=BTN_SUBSCRIPTION))
     rows = [
         [KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
         [KeyboardButton(text=BTN_SESSIONS), persona, KeyboardButton(text=BTN_FILTERS)],
-        [KeyboardButton(text=BTN_NOTIFY)],
+        last,
     ]
     if is_owner:
         rows.append(
@@ -288,44 +298,53 @@ def job_keyboard(key: str, *, finished: bool) -> InlineKeyboardMarkup:
 
 
 def request_access_keyboard(user_id: int, *, paid: bool = False) -> InlineKeyboardMarkup:
-    label = "💳 Я оплатил — открыть доступ" if paid else "🙋 Запросить доступ"
+    """Кнопка под текстом о доступе: «Я оплатил» — в платной копии, «Запросить доступ» — в личной."""
+    label = "💳 Я оплатил" if paid else "🙋 Запросить доступ"
     return InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"req:{user_id}")]]
     )
 
 
-def access_decision_keyboard(user_id: str) -> InlineKeyboardMarkup:
+def access_decision_keyboard(user_id: str, *, renew: bool = False) -> InlineKeyboardMarkup:
+    """Решение владельца по заявке: новая оплата — «Пустить», продление — «Продлить на месяц»."""
+    label = "✅ Продлить на месяц" if renew else "✅ Пустить"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Пустить", callback_data=f"usr:{user_id}:approve"),
+                InlineKeyboardButton(text=label, callback_data=f"usr:{user_id}:approve"),
                 InlineKeyboardButton(text="🚫 Отказать", callback_data=f"usr:{user_id}:deny"),
             ]
         ]
     )
 
 
-def access_panel_keyboard(users: dict[str, dict]) -> InlineKeyboardMarkup:
-    """Панель владельца: по строке кнопок на каждого пользователя."""
+def access_panel_keyboard(users: dict[str, dict], now: float | None = None) -> InlineKeyboardMarkup:
+    """Панель владельца: по строке кнопок на каждого пользователя.
+
+    Подписчик, оплативший продление, помечен renew: он подписан, пока владелец не решит.
+    """
     rows = []
     for user_id, info in users.items():
+        name = (info.get("name") or user_id)[:24]
         status = info.get("status")
         if status == "pending":
             rows.append(access_decision_keyboard(user_id).inline_keyboard[0])
-        elif status == "approved":
+        elif status == "approved" and info.get(RENEW):
+            rows.append(access_decision_keyboard(user_id, renew=True).inline_keyboard[0])
+        elif subscribed(info, now):
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🚫 Закрыть доступ — {info.get('name', user_id)[:24]}",
+                        text=f"🚫 Закрыть доступ — {name}",
                         callback_data=f"usr:{user_id}:block",
                     )
                 ]
             )
-        elif status == "blocked":
+        elif status in {"blocked", "approved"}:  # заблокирован или подписка кончилась
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🗑 Убрать из списка — {info.get('name', user_id)[:24]}",
+                        text=f"🗑 Убрать из списка — {name}",
                         callback_data=f"usr:{user_id}:deny",
                     )
                 ]

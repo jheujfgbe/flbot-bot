@@ -30,7 +30,7 @@ class Env(BaseSettings):
     # Вторая копия бота на этом же коде — платная, для пользователей (задача users.yml на сервере).
     state_branch: str = "state"  # STATE_BRANCH — ветка с зашифрованным состоянием
     session_seed: str = ""  # SESSION_SEED — ключ файлов сессий бирж, если он не из токена этого бота
-    payment_text: str = ""  # PAYMENT_TEXT — как оплатить вход; пусто — вход бесплатный, по заявке
+    payment_text: str = ""  # PAYMENT_TEXT — цена подписки и реквизиты; пусто — доступ по заявке
 
     @property
     def session_key(self) -> str:

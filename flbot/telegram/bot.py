@@ -68,11 +68,19 @@ from flbot.telegram.access import (
     BLOCKED,
     OWNER_KEY,
     PENDING,
+    RENEW,
     USERS_KEY,
     AccessGuard,
+    access_info,
     approved_ids,
+    days_left,
     decide_access,
+    due_subscriptions,
+    plural_days,
     request_access,
+    subscribed,
+    until_short,
+    until_text,
 )
 from flbot.telegram.keyboards import (
     BTN_CANCEL,
@@ -90,6 +98,7 @@ from flbot.telegram.keyboards import (
     BTN_SCAN,
     BTN_SESSIONS,
     BTN_STATUS,
+    BTN_SUBSCRIPTION,
     BTN_USERS,
     FILTER_EDIT_KEYS,
     NOTIFY_MODES,
@@ -106,6 +115,7 @@ from flbot.telegram.keyboards import (
     mode_keyboard,
     notify_keyboard,
     order_key,
+    request_access_keyboard,
     sessions_keyboard,
 )
 
@@ -262,11 +272,17 @@ class BotApp:
     def is_owner(self, chat_id: int | None) -> bool:
         return chat_id is not None and chat_id == self.owner_id
 
+    @property
+    def paid(self) -> bool:
+        """Платная копия бота: доступ продаётся по подписке (задан PAYMENT_TEXT)."""
+        return bool(self.env.payment_text.strip())
+
     def menu(self, chat_id: int) -> ReplyKeyboardMarkup:
         return main_menu(
             is_owner=self.is_owner(chat_id),
             paused=self.paused,
             persona_filled=self._personas.get(chat_id, False),
+            subscription=self.paid,
         )
 
     async def persona(self, chat_id: int) -> Persona:
@@ -335,6 +351,7 @@ class BotApp:
             (BTN_HELP, self.cmd_help),
             (BTN_ORDERS, self.cmd_orders),
             (BTN_NOTIFY, self.cmd_notify),
+            (BTN_SUBSCRIPTION, self.cmd_subscription),
             (BTN_PAUSE, self.cmd_pause),
             (BTN_RESUME, self.cmd_resume),
         ):
@@ -390,9 +407,17 @@ class BotApp:
             text += "⏸ Бот на паузе по решению владельца — заказы не собираются."
         elif not persona.filled:
             text += "📝 Анкета пуста: без неё отклики не пишутся — нажми «📝 Анкета»."
+        text += await self.subscription_line(chat_id)
         await message.answer(text, reply_markup=self.menu(chat_id))
         if not self.paused:
             self.spawn(self.run_scan())
+
+    async def subscription_line(self, chat_id: int) -> str:
+        """«💳 Подписка: до 6 января включительно» — строка для состояния; иначе пусто."""
+        if not self.paid or self.is_owner(chat_id):
+            return ""
+        until = (await access_info(self.db, chat_id)).get("until")
+        return f"💳 Подписка: до {until_text(until)} включительно.\n" if until else ""
 
     async def cmd_status(self, message: Message) -> None:
         chat_id = message.chat.id
@@ -413,6 +438,7 @@ class BotApp:
             f"{MODE_ICONS[self.config.mode]} Режим: <b>{MODE_TITLES[self.config.mode]}</b>{auto_line}\n"
             f"👤 Анкета: {esc(persona.short)}\n"
             f"🔔 Уведомления: {NOTIFY_TITLES[await self.user_notify_mode(chat_id)]}\n"
+            f"{await self.subscription_line(chat_id)}"
             f"🧠 Модель: {esc(models)} · вызовов {chain.used} · лимит задаёт тариф Z.ai\n\n"
             f"📥 Вам показано заказов: {await self.db.count_delivered(chat_id)}\n"
             f"✅ Отобрано всего: {counts['passed']} · ⛔ отсеяно: {counts['skipped']} · "
@@ -440,6 +466,11 @@ class BotApp:
             "присылает архив. Ты проверяешь и сдаёшь заказчику.\n"
             "⚙️ <b>Фильтры</b> — бюджет, слова, риск: что показывать, а что нет."
         )
+        if self.paid and not is_owner:
+            text += (
+                "\n💳 <b>Подписка</b> — до какого числа работает бот, цена и как продлить "
+                "(кнопка внизу)."
+            )
         if is_owner:
             text += (
                 "\n\n👑 <b>Только для тебя</b>\n"
@@ -645,7 +676,7 @@ class BotApp:
     # --- доступ ---
 
     def access_offer(self, chat_id: int) -> str:
-        """Текст о платном входе для этого человека; '' — вход бесплатный, по заявке.
+        """Текст о подписке для этого человека: цена и реквизиты; '' — доступ бесплатный, по заявке.
 
         В тексте может быть {chat_id}: человек пишет этот номер в комментарии к переводу,
         и владельцу проще сверить заявку с поступлением.
@@ -660,31 +691,50 @@ class BotApp:
 
     async def access_panel(self) -> tuple[str, InlineKeyboardMarkup]:
         users = await self.db.kv_get(USERS_KEY, {})
-        groups: dict[str, list[str]] = {PENDING: [], APPROVED: [], BLOCKED: []}
+        waiting: list[str] = []
+        active: list[str] = []
+        expired: list[str] = []
+        blocked: list[str] = []
         for info in users.values():
-            status = (info or {}).get("status")
-            if status in groups:
-                groups[status].append(esc((info or {}).get("name") or "без имени"))
+            info = info or {}
+            name = esc(info.get("name") or "без имени")
+            status = info.get("status")
+            until = info.get("until")
+            if status == PENDING:
+                waiting.append(f"{name} — оплатил, ждёт подтверждения" if self.paid else name)
+            elif status == BLOCKED:
+                blocked.append(name)
+            elif status == APPROVED and subscribed(info):
+                if info.get(RENEW):
+                    waiting.append(f"{name} — просит продление (сейчас до {until_short(until)})")
+                active.append(f"{name} — до {until_short(until)}" if until else name)
+            elif status == APPROVED:
+                expired.append(f"{name} (кончилась {until_short(until)})")
 
         def block(title: str, names: list[str]) -> str:
             return f"{title} <b>{len(names)}</b>\n" + ("\n".join(f"• {name}" for name in names) or "—")
 
         link = f"https://t.me/{self.username}" if self.username else "(имя бота недоступно)"
         how = (
-            "Человек оплачивает вход и нажимает «Я оплатил» — заявка появляется здесь. Сверься "
-            "с поступлением и открой доступ."
-            if self.env.payment_text.strip()
+            "Человек оплачивает месяц и нажимает «Я оплатил» — заявка появляется здесь. Сверься "
+            "с поступлением и нажми «✅»: подписка откроется или продлится на месяц. За три дня "
+            "до конца бот напомнит ему сам."
+            if self.paid
             else "Человек пишет боту и нажимает «Запросить доступ» — заявка появляется здесь."
         )
         text = (
             "👥 <b>Доступ к боту</b>\n\n"
             f"🔗 Пригласить: {link}\n"
             f"{how}\n\n"
-            + block("🙋 Ждут решения:", groups[PENDING])
+            + block("🙋 Ждут решения:", waiting)
             + "\n\n"
-            + block("✅ Доступ открыт:", groups[APPROVED])
+            + (
+                block("💳 Подписка действует:", active) + "\n\n" + block("⏳ Подписка кончилась:", expired)
+                if self.paid
+                else block("✅ Доступ открыт:", active)
+            )
             + "\n\n"
-            + block("🚫 Доступ закрыт:", groups[BLOCKED])
+            + block("🚫 Доступ закрыт:", blocked)
         )
         return text, access_panel_keyboard(users)
 
@@ -697,32 +747,56 @@ class BotApp:
         if not self.is_owner(callback.from_user.id):
             await callback.answer("Кому открыть доступ, решает владелец", show_alert=True)
             return
-        status = await decide_access(self.db, user_id, action)
-        if status == APPROVED:
-            await self.say(
-                int(user_id),
-                "✅ Доступ открыт — оплата получена.\n\n"
-                "Что дальше:\n"
-                "1. 📝 Анкета — по ней бот пишет отклики.\n"
-                "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу, чтобы бот "
-                "отправлял отклики от твоего имени.\n"
-                "3. Заказы уже собираются — свежие приедут сами."
-                if self.env.payment_text.strip()
-                else "✅ Владелец открыл вам доступ.\n📝 Заполните анкету — кнопка внизу: без неё "
-                "отклики не пишутся.",
-                reply_markup=self.menu(int(user_id)),
+        before = await access_info(self.db, user_id)
+        info = await decide_access(self.db, user_id, action, paid=self.paid)
+        if info is None:  # кнопка из старого сообщения, человека уже нет в списке
+            await callback.answer("Этого человека уже нет в списке доступа", show_alert=True)
+            return
+        target = int(user_id)
+        note = "Готово"
+        if action == "approve" and info.get("status") == APPROVED:
+            until = until_text(info["until"]) if info.get("until") else ""
+            if not self.paid:
+                text = (
+                    "✅ Владелец открыл вам доступ.\n📝 Заполните анкету — кнопка внизу: без неё "
+                    "отклики не пишутся."
+                )
+                note = "Доступ открыт"
+            elif before.get("status") == APPROVED:  # продление: человек уже всё настроил
+                text = f"✅ Подписка продлена до {until} включительно. Бот работает дальше."
+                note = f"Подписка до {until}"
+            else:
+                text = (
+                    f"✅ Подписка открыта до {until} включительно.\n\n"
+                    "Что дальше:\n"
+                    "1. 📝 Анкета — по ней бот пишет отклики.\n"
+                    "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу, чтобы бот "
+                    "отправлял отклики от твоего имени.\n"
+                    "3. Заказы уже собираются — свежие приедут сами."
+                )
+                note = f"Подписка до {until}"
+            await self.say(target, text, reply_markup=self.menu(target))
+        elif info.get("status") == BLOCKED:
+            await self.say(target, "🚫 Владелец закрыл вам доступ к боту.")
+            note = "Доступ закрыт"
+        elif before.get(RENEW):  # продление не подтверждено — оплаченное раньше остаётся
+            still = (
+                f" Подписка остаётся до {until_text(before['until'])} включительно."
+                if subscribed(before)
+                else ""
             )
-        elif status == BLOCKED:
-            await self.say(int(user_id), "🚫 Владелец закрыл вам доступ к боту.")
-        elif status is None and action == "deny":
-            await self.say(int(user_id), "В доступе отказано.")
+            await self.say(target, "Продление не подтверждено владельцем." + still)
+            note = "Продление не подтверждено"
+        elif before.get("status") == PENDING:
+            await self.say(target, "В доступе отказано.")
+            note = "Отказано"
         if isinstance(callback.message, Message):
             text, keyboard = await self.access_panel()
             try:
                 await callback.message.edit_text(text, reply_markup=keyboard)
             except Exception:  # noqa: BLE001 — панель могла быть открыта из уведомления о заявке
                 await self.cmd_users_like(callback.from_user.id)
-        await callback.answer("Готово")
+        await callback.answer(note)
 
     async def _request_access(self, callback: CallbackQuery) -> None:
         user = callback.from_user
@@ -730,31 +804,111 @@ class BotApp:
         if user.id != requested:
             await callback.answer()
             return
-        created = await request_access(self.db, user.id, user.full_name)
-        paid = bool(self.env.payment_text.strip())
+        handle = getattr(user, "username", None)
+        kind = await request_access(self.db, user.id, user.full_name, f"@{handle}" if handle else "")
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_text(
-                    "✅ Заявка принята: владелец проверит оплату и откроет доступ — дождись "
+                    "✅ Заявка принята: владелец проверит оплату и продлит подписку — дождись "
                     "сообщения, ничего больше нажимать не нужно."
-                    if paid
+                    if self.paid
                     else "✅ Заявка отправлена — владелец увидит её в панели «👥 Доступ»."
                 )
             except Exception:  # noqa: BLE001
                 log.warning("не обновилось сообщение о заявке", exc_info=True)
-        if created and self.owner_id is not None:
-            handle = getattr(user, "username", None)
+        if kind and self.owner_id is not None:
+            who = esc(f"@{handle}" if handle else f"id {user.id}")
+            if kind == "renew":
+                info = await access_info(self.db, user.id)
+                state = ""
+                if info.get("until"):
+                    state = (
+                        f"Сейчас действует до {until_short(info['until'])}."
+                        if subscribed(info)
+                        else f"Подписка кончилась {until_short(info['until'])}."
+                    )
+                text = (
+                    f"💳 <b>{esc(user.full_name)}</b> ({who}) оплатил продление подписки. {state}\n"
+                    "Проверь поступление и нажми «✅ Продлить на месяц»."
+                )
+            elif self.paid:
+                text = (
+                    f"💳 <b>{esc(user.full_name)}</b> ({who}) сообщает, что оплатил подписку.\n"
+                    "Проверь поступление и нажми «✅ Пустить»."
+                )
+            else:
+                text = f"🙋 <b>{esc(user.full_name)}</b> ({who}) просит доступ к боту."
             await self.say(
                 self.owner_id,
-                (
-                    f"💳 <b>{esc(user.full_name)}</b> ({esc(f'@{handle}' if handle else f'id {user.id}')}) "
-                    "сообщает, что оплатил вход.\nПроверь поступление и нажми «✅ Пустить»."
-                    if paid
-                    else f"🙋 <b>{esc(user.full_name)}</b> просит доступ к боту."
-                ),
-                reply_markup=access_decision_keyboard(str(user.id)),
+                text,
+                reply_markup=access_decision_keyboard(str(user.id), renew=kind == "renew"),
             )
-        await callback.answer("Заявка отправлена" if created else "Заявка уже на рассмотрении")
+        await callback.answer("Заявка отправлена" if kind else "Заявка уже на рассмотрении")
+
+    async def cmd_subscription(self, message: Message) -> None:
+        """«💳 Подписка»: до какого числа работает бот и как продлить."""
+        chat_id = message.chat.id
+        if self.is_owner(chat_id) or not self.paid:
+            await message.answer(
+                "💳 Для владельца бот работает без срока. Кто из пользователей платит — панель "
+                "«👥 Доступ».",
+                reply_markup=self.menu(chat_id),
+            )
+            return
+        info = await access_info(self.db, chat_id)
+        until = info.get("until")
+        if info.get(RENEW):
+            head = "⏳ Продление на проверке у владельца — дождись сообщения."
+            markup = None
+        else:
+            head = (
+                f"💳 <b>Подписка до {until_text(until)} включительно</b> — это последний день."
+                if until
+                else "💳 Подписка: без срока."
+            )
+            markup = request_access_keyboard(chat_id, paid=True)
+        await message.answer(f"{head}\n\n{self.access_offer(chat_id)}", reply_markup=markup)
+
+    async def check_subscriptions(self, now: float | None = None) -> int:
+        """Кончается подписка — напомнить, как продлить; кончилась — сказать обеим сторонам."""
+        if not self.paid:
+            return 0
+        due = await due_subscriptions(self.db, time.time() if now is None else now)
+        for chat_id, kind, info in due:
+            if kind == "expire":
+                name, who = esc(info.get("name") or str(chat_id)), esc(info.get("handle") or f"id {chat_id}")
+                if info.get(RENEW):  # продление уже на проверке — платить второй раз не нужно
+                    await self.say(
+                        chat_id,
+                        "⏳ <b>Подписка закончилась</b>, но твоё продление уже у владельца на "
+                        "проверке — дождись сообщения, ничего нажимать не нужно.",
+                    )
+                    tail = " От него уже есть заявка на продление — проверь поступление."
+                else:
+                    await self.say(
+                        chat_id,
+                        "⏳ <b>Подписка закончилась</b> — новые заказы и отклики приостановлены.\n\n"
+                        "Чтобы продолжить, продли её:\n\n" + self.access_offer(chat_id),
+                        reply_markup=request_access_keyboard(chat_id, paid=True),
+                    )
+                    tail = " Оплатит продление — заявка придёт сюда."
+                if self.owner_id is not None and chat_id != self.owner_id:
+                    await self.say(
+                        self.owner_id,
+                        f"⏳ У <b>{name}</b> ({who}) кончилась подписка — бот его больше не "
+                        f"обслуживает.{tail}",
+                    )
+                continue
+            left = days_left(info["until"], now)
+            await self.say(
+                chat_id,
+                f"🔔 <b>Подписка заканчивается</b> — {until_text(info['until'])} включительно, "
+                f"осталось {left} {plural_days(left)}.\n\n"
+                "Можно продлить заранее: оплаченные дни не сгорят, месяц добавится к текущему "
+                "сроку.\n\n" + self.access_offer(chat_id),
+                reply_markup=request_access_keyboard(chat_id, paid=True),
+            )
+        return len(due)
 
     async def cmd_users_like(self, chat_id: int) -> None:
         text, keyboard = await self.access_panel()
@@ -1962,10 +2116,11 @@ class BotApp:
     async def _poll(self, interval: int, jitter: int) -> None:
         await asyncio.sleep(3)
         while True:
-            try:
-                await self.run_scan()
-            except Exception:  # noqa: BLE001 — цикл не должен останавливаться
-                log.exception("ошибка в цикле сканирования")
+            for step in (self.check_subscriptions, self.run_scan):
+                try:
+                    await step()
+                except Exception:  # noqa: BLE001 — цикл не должен останавливаться
+                    log.exception("ошибка в цикле: %s", step.__name__)
             await asyncio.sleep(interval + random.uniform(0, jitter))
 
     async def _watch_updates(self, interval: int) -> None:
