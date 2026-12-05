@@ -110,6 +110,12 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _decode_job(row: aiosqlite.Row) -> dict:
+    job = dict(row)
+    job["review"] = json.loads(job["review"] or "{}")
+    return job
+
+
 class Database:
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
@@ -338,15 +344,16 @@ class Database:
             (platform, external_id),
         )
         row = await cursor.fetchone()
-        if row is None:
-            return None
-        job = dict(row)
-        job["review"] = json.loads(job["review"] or "{}")
-        return job
+        return _decode_job(row) if row is not None else None
 
     async def job_count(self, status: str) -> int:
         cursor = await self.conn.execute("SELECT COUNT(*) FROM jobs WHERE status = ?", (status,))
         return int((await cursor.fetchone())[0])
+
+    async def jobs_with_status(self, status: str) -> list[dict]:
+        """Работы в заданном состоянии — например, ждущие модель после перезапуска бота."""
+        cursor = await self.conn.execute("SELECT * FROM jobs WHERE status = ?", (status,))
+        return [_decode_job(row) for row in await cursor.fetchall()]
 
     async def jobs_recent(self, limit: int = 8) -> list[dict]:
         """Последние работы с названиями заказов — для списка «🛠 Работы»."""
@@ -356,12 +363,7 @@ class Database:
             "ORDER BY j.updated_at DESC LIMIT ?",
             (limit,),
         )
-        jobs = []
-        for row in await cursor.fetchall():
-            job = dict(row)
-            job["review"] = json.loads(job["review"] or "{}")
-            jobs.append(job)
-        return jobs
+        return [_decode_job(row) for row in await cursor.fetchall()]
 
     async def jobs_started_today(self) -> int:
         """Сколько работ взято в работу за сутки — автоматический режим не превышает это."""

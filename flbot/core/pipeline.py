@@ -10,7 +10,7 @@ from datetime import datetime
 from flbot.core.filters import FilterEngine, Verdict
 from flbot.core.persona import Persona
 from flbot.db import Database, order_from_row
-from flbot.engine.base import EngineError
+from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import Assessment, assess_and_propose
 from flbot.models import Order
@@ -32,6 +32,7 @@ class Processed:
     assessment: Assessment | None = None
     note: str | None = None  # почему карточка пришла без черновика
     declined: str | None = None  # почему заказ не берём
+    busy: bool = False  # модель была перегружена: заказ вернётся в следующем круге
 
     @property
     def has_draft(self) -> bool:
@@ -212,7 +213,7 @@ class Pipeline:
         try:
             assessment = await assess_and_propose(self.chain, order, persona.as_text(), previous_replies)
         except EngineError as exc:
-            return Processed(order, verdict, note=str(exc))
+            return Processed(order, verdict, note=humanize(exc), busy=isinstance(exc, EngineBusy))
         if assessment is None:
             return Processed(order, verdict, note="модель ответила не по формату")
         declined = assessment.declined
@@ -240,5 +241,7 @@ class Pipeline:
         if not self.chain.ready:
             return "не задан ключ модели (LLM_API_KEY в .env)"
         if self.chain.down_for is not None:
+            if self.chain.busy:
+                return "модель перегружена — отклик напишет кнопка «✍️» чуть позже"
             return "модель недоступна, попробуй позже"
         return None

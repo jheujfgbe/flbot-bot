@@ -3,29 +3,62 @@
 Моделей может быть несколько: они пробуются по порядку. У бесплатных моделей Z.ai лимит
 запросов отдельный на каждую, поэтому когда одна упирается в лимит, она «отдыхает», а
 запросы уходят следующей.
+
+Бесплатный сервис то и дело отвечает «429 — перегружен». Это не поломка: такой сбой
+уходит наружу как EngineBusy словами для человека, а вызвавший ждёт и повторяет.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
 
 from openai import AsyncOpenAI
 
-from flbot.engine.base import Engine, EngineError
+from flbot.engine.base import Engine, EngineBusy, EngineError, humanize
 
-# Перегрузка на стороне API и обрывы связи лечатся повтором; прочие ошибки — нет.
-_TRANSIENT_STATUS = {408, 409, 429, 500, 502, 503, 504}
-_RATE_LIMITED = "rate limit reached"  # код 1302: лимит запросов именно на эту модель
-COOLDOWN_SEC = 90  # сколько отдыхает модель после лимита
-ATTEMPTS = 3
+log = logging.getLogger(__name__)
+
+_TRANSIENT_STATUS = {408, 409, 500, 502, 503, 504}  # обрыв на стороне API: лечится повтором
+_RATE_LIMITED = ("rate limit reached", "rate limit has been reached", "concurrency")  # код 1302/1305
+_STATUS = re.compile(r"Error code:\s*(\d+)")
+COOLDOWN_SEC = 90  # сколько отдыхает модель после лимита запросов
+ATTEMPTS = 3  # попыток при обрыве связи или 5xx, с короткими паузами
+_sleep = asyncio.sleep  # паузы между повторами; тесты подменяют
 
 
-def _transient(exc: Exception) -> bool:
-    if getattr(exc, "status_code", None) in _TRANSIENT_STATUS:
-        return True
-    return isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError))
+def _kind(exc: Exception) -> str:
+    """Сбой API: busy — переждать (перегрузка, лимит), transient — повторить сразу (5xx, обрыв
+    связи), permanent — повторять незачем (ключ, имя модели, сам запрос)."""
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        found = _STATUS.search(str(exc))
+        code = int(found.group(1)) if found else None
+    text = str(exc).lower()
+    if code == 429 or "overload" in text or any(mark in text for mark in _RATE_LIMITED):
+        return "busy"
+    if (
+        code in _TRANSIENT_STATUS
+        or "timed out" in text
+        or "timeout" in text
+        or "connection" in text
+        or isinstance(exc, (TimeoutError, ConnectionError))
+    ):
+        return "transient"
+    return "permanent"
+
+
+def _limited(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(mark in text for mark in _RATE_LIMITED)
+
+
+def _unique(reasons: list[tuple[str, str]]) -> str:
+    """Причины без повторов: обе модели чаще всего падают одинаково."""
+    return "; ".join(dict.fromkeys(reason for _, reason in reasons))
 
 
 class OpenAICompatEngine(Engine):
@@ -61,19 +94,31 @@ class OpenAICompatEngine(Engine):
         return message.content
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None, *, timeout_sec: int = 90):
-        """Полный запрос; возвращает сообщение модели: текст и/или вызовы инструментов."""
-        errors: list[str] = []
+        """Полный запрос; возвращает сообщение модели: текст и/или вызовы инструментов.
+
+        Перегрузка или лимит у всех моделей — EngineBusy: это пройдёт. Ошибка, которую
+        повтором не исправить (ключ, имя модели), — EngineError, тоже словами.
+        """
+        faults: list[tuple[str, str]] = []  # модель → причина, которую не исправить ожиданием
+        busy: list[tuple[str, str]] = []  # модель → временная причина
         for model in self.models:
             if self.resting(model):
-                errors.append(f"{model}: лимит запросов")
+                busy.append((model, "лимит запросов к модели"))
                 continue
             try:
                 return await self._request(model, messages, tools, timeout_sec)
+            except EngineBusy as exc:
+                busy.append((model, str(exc)))
             except EngineError as exc:
-                errors.append(f"{model}: {exc}")
-        raise EngineError("; ".join(errors))
+                faults.append((model, str(exc)))
+        for model, reason in faults + busy:
+            log.warning("модель %s не ответила: %s", model, reason)
+        if not busy:
+            raise EngineError(_unique(faults))
+        raise EngineBusy(_unique(busy))
 
     async def _request(self, model: str, messages: list[dict], tools: list[dict] | None, timeout_sec: int):
+        """Одна модель; при обрыве связи или 5xx — ещё до ATTEMPTS раз с короткими паузами."""
         for attempt in range(ATTEMPTS):
             try:
                 response = await asyncio.wait_for(
@@ -88,13 +133,18 @@ class OpenAICompatEngine(Engine):
                     timeout=timeout_sec,
                 )
             except Exception as exc:  # noqa: BLE001 — SDK кидает много своих исключений
-                text = f"{exc.__class__.__name__}: {str(exc)[:200]}"
-                if _RATE_LIMITED in str(exc).lower():
-                    self._cooldown[model] = time.monotonic() + COOLDOWN_SEC
-                    raise EngineError("лимит запросов") from exc
-                if not _transient(exc) or attempt == ATTEMPTS - 1:
-                    raise EngineError(text) from exc
-                await asyncio.sleep(2 * (attempt + 1))
+                log.info("модель %s, попытка %d: %s", model, attempt + 1, exc)
+                kind = _kind(exc)
+                if kind == "busy":
+                    if _limited(exc):
+                        self._cooldown[model] = time.monotonic() + COOLDOWN_SEC
+                        raise EngineBusy("лимит запросов к модели") from exc
+                    raise EngineBusy("сервис модели перегружен") from exc
+                if kind == "permanent":
+                    raise EngineError(humanize(exc)) from exc
+                if attempt == ATTEMPTS - 1:
+                    raise EngineBusy(humanize(exc)) from exc
+                await _sleep(2 * (attempt + 1))
                 continue
             if not response.choices:
                 raise EngineError("модель вернула пустой список вариантов")

@@ -48,7 +48,7 @@ from flbot.core.pipeline import (
     split_pages,
 )
 from flbot.db import Database
-from flbot.engine.base import EngineError
+from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.proposal import Assessment, assess_and_propose
 from flbot.executor.runner import JobRunner, brief_file
 from flbot.platforms import session_store
@@ -109,6 +109,7 @@ from flbot.telegram.keyboards import (
 )
 
 log = logging.getLogger(__name__)
+_sleep = asyncio.sleep  # паузы очереди работ; тесты подменяют
 
 MODE_KV = "mode"  # сохранённый режим
 AUTO_KV = "auto_config"  # сохранённые переключатели автоматики
@@ -116,6 +117,7 @@ SESSIONS_KV = "sessions"  # статусы входа на биржи
 FILTERS_KV = "filters"  # настройки фильтров, изменённые в боте
 USER_MODE_KV = "user_mode"  # персональный режим уведомлений
 REPLIED_KV = "replied"  # заказы, на которые этот пользователь уже отправил отклик
+JOBWAIT_KV = "jobwait"  # работы, ждущие перегруженную модель: для кого работать и сколько раз ждали
 NOTIFY_TITLES = {"all": "все заказы", "best": "только лучшие", "muted": "пауза"}
 LOG_FILE = ROOT / "workspace" / "bot.log"  # сюда пишет shell при запуске бота
 LOG_LINES = 60  # строк журнала в сообщении Telegram
@@ -139,14 +141,33 @@ KEEP_DIGESTS = 30  # сколько списков заказов помнят �
 
 MODE_TITLES = {"off": "пауза", "manual": "ручной", "auto": "автоматический"}
 MODE_ICONS = {"manual": "✋", "auto": "🤖", "off": "⏸"}
-JOB_ICONS = {"running": "⏳", "ready": "✅", "review": "⚠️", "failed": "❌", "done": "📦"}
+JOB_ICONS = {
+    "running": "⏳",
+    "waiting": "⏸",
+    "ready": "✅",
+    "review": "⚠️",
+    "failed": "❌",
+    "done": "📦",
+}
 JOB_STATE = {
     "running": "в работе",
+    "waiting": "ждёт модель, продолжит сама",
     "ready": "готова, ждёт проверки",
     "review": "с замечаниями проверяющего",
     "failed": "не удалась",
     "done": "сдана заказчику",
 }
+JOB_RETRY_STEPS = (120, 300, 600, 900, 900)  # паузы перед автоповторами работы, сек
+JOB_RESUME_DELAY = 45  # после перезапуска бота ждущие работы продолжаются через столько секунд
+
+
+def _minutes(seconds: float) -> str:
+    left = max(1, round(seconds / 60))
+    return f"{left} мин"
+
+
+def job_wait_key(key: str) -> str:
+    return f"{JOBWAIT_KV}:{key}"
 
 
 def esc(text: object) -> str:
@@ -795,7 +816,10 @@ class BotApp:
             recent = await self.db.recent_proposals()
             drafts_left = self.config.engine.max_drafts_per_scan
             passed: list[Processed] = []
+            holding = False  # модель перегрузилась посреди круга: остаток заказов подождёт до следующего
             for order in pending:
+                if holding:
+                    continue  # не раздавать без черновиков то, что через круг может уйти с черновиком
                 try:
                     item = await self.pipeline.process_one(
                         order, owner_persona, recent, allow_draft=drafts_left > 0
@@ -803,6 +827,9 @@ class BotApp:
                 except Exception:  # noqa: BLE001 — баг не должен зациклить заказ
                     log.exception("не обработался заказ %s", order.key)
                     await self.db.save_decision(order.platform, order.external_id, passed=False)
+                    continue
+                if item.busy:
+                    holding = True
                     continue
                 if not item.verdict.ok or item.declined:
                     await self.db.save_decision(order.platform, order.external_id, passed=False)
@@ -1078,8 +1105,13 @@ class BotApp:
             assessment = await assess_and_propose(
                 self.pipeline.chain, order, persona.as_text(), previous, insist=True
             )
+        except EngineBusy:
+            return (
+                "Модель сейчас перегружена — отклик написать не получилось. Нажми «✍️» ещё раз "
+                "через пару минут."
+            )
         except EngineError as exc:
-            return f"Не получилось написать отклик: {esc(exc)}"
+            return f"Не получилось написать отклик: {esc(humanize(exc))}."
         if assessment is None:
             return "Модель ответила не по формату. Нажми ещё раз."
         if assessment.declined:
@@ -1209,6 +1241,11 @@ class BotApp:
             )
             if summary:
                 text += f"\n📋 {esc(summary[:300])}"
+            if job["status"] == "waiting":
+                record = await self.db.kv_get(job_wait_key(key), {})
+                left = record.get("at", 0) - time.time()
+                if left > 0:
+                    text += f" · примерно через {_minutes(left)}"
             await message.answer(text, reply_markup=job_keyboard(key, finished=job["status"] == "done"))
 
     async def cb_run(self, callback: CallbackQuery) -> None:
@@ -1245,14 +1282,20 @@ class BotApp:
         key = (order.platform, order.external_id)
         for chat_id in await self.audience():
             await self.db.mark_delivered(chat_id, [key])
-        targets = await self.audience() if auto else sorted({self.owner_id, requester} - {None})
+        targets = await self.job_audience(requester, auto)
         for chat_id in targets:
             await self.say(
                 chat_id,
-                f"{'🤖 Авто-режим взял' if auto else '🛠 Взят'} заказ в работу: «{esc(order.title[:80])}»\n"
+                f"{'🤖 Авто-режим взял' if auto else '🛠 Взял'} заказ в работу: «{esc(order.title[:80])}»\n"
                 "⏳ Обычно занимает несколько минут — результат придёт архивом.",
             )
         self.spawn(self._run_job(order, folder, requester, issues or [], auto))
+
+    async def job_audience(self, requester: int | None, auto: bool) -> list[int]:
+        """Кому сообщать о работе: в авто-режиме — всем, иначе — владельцу и заказчику работы."""
+        if auto:
+            return await self.audience()
+        return sorted({self.owner_id, requester} - {None})
 
     # --- биржи: вход и отправка откликов ---
 
@@ -1596,8 +1639,12 @@ class BotApp:
         persona = await self.persona(requester)
         started = time.monotonic()
         try:
-            runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text())
+            notify = self._job_wait_notifier(order, requester, auto)
+            runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text(), notify)
             report, review = await runner.execute(issues)
+        except EngineBusy as exc:
+            await self.job_waits_for_model(order, requester, issues, auto, exc)
+            return
         except EngineError as exc:
             await self.db.job_upsert(order.platform, order.external_id, status="failed")
             await self.announce_job(
@@ -1605,7 +1652,7 @@ class BotApp:
                 auto,
                 "❌ <b>Работа не удалась</b> — «"
                 + esc(order.title[:70])
-                + f"»\nМодель недоступна: {esc(exc)}\nВернись к ней позже кнопкой «🔧 Доработать» "
+                + f"»\nМодель: {esc(humanize(exc))}.\nВернись к ней позже кнопкой «🔧 Доработать» "
                 "в «🛠 Работы».",
             )
             return
@@ -1620,6 +1667,7 @@ class BotApp:
                 + "»\nОшибка внутри исполнителя — подробности в журнале бота.",
             )
             return
+        await self.db.kv_delete(job_wait_key(key))
         accepted = review["ok"]
         await self.db.job_upsert(
             order.platform,
@@ -1645,6 +1693,102 @@ class BotApp:
         )
         await self.announce_job(key, auto, text, folder=folder, requester=requester, title=order.title)
 
+    def _job_wait_notifier(self, order, requester: int, auto: bool):
+        """Работа начала ждать перегруженную модель — сказать тем, кто её ждёт, а не молчать."""
+
+        async def notify() -> None:
+            for chat_id in await self.job_audience(requester, auto):
+                await self.say(
+                    chat_id,
+                    "⏳ <b>Модель перегружена</b> — работа над «"
+                    + esc(order.title[:70])
+                    + "» ждёт её и продолжится сама (до 10 минут).",
+                )
+
+        return notify
+
+    async def job_waits_for_model(self, order, requester: int, issues: list[str], auto: bool, exc) -> None:
+        """Модель молчит дольше, чем работа ждала: работа встаёт в очередь и продолжится сама.
+
+        Запись в kv переживает перезапуск бота: после него ждущие работы поднимаются снова.
+        """
+        key = f"{order.platform}:{order.external_id}"
+        record = await self.db.kv_get(job_wait_key(key), {})
+        tries = int(record.get("tries", 0))
+        title = esc(order.title[:70])
+        reason = esc(humanize(exc))
+        if tries >= len(JOB_RETRY_STEPS):
+            await self.db.job_upsert(order.platform, order.external_id, status="failed")
+            await self.db.kv_delete(job_wait_key(key))
+            await self.announce_job(
+                key,
+                auto,
+                "❌ <b>Работа не удалась</b> — «"
+                + title
+                + f"»\nМодель больше часа была недоступна ({reason}). Нажми «🔧 Доработать» "
+                "в «🛠 Работы», когда она оживёт.",
+                requester=requester,
+            )
+            return
+        delay = JOB_RETRY_STEPS[tries]
+        await self.db.kv_set(
+            job_wait_key(key),
+            {
+                "requester": requester,
+                "auto": auto,
+                "issues": issues,
+                "tries": tries + 1,
+                "at": time.time() + delay,
+            },
+        )
+        await self.db.job_upsert(order.platform, order.external_id, status="waiting")
+        for chat_id in await self.job_audience(requester, auto):
+            await self.say(
+                chat_id,
+                "⏳ <b>Модель перегружена</b> — работу над «"
+                + title
+                + "» не бросаю.\n"
+                f"Модель сейчас не успевает отвечать ({reason}) — это на её стороне, работа не "
+                f"пострадала. Продолжу сам примерно через {_minutes(delay)}, нажимать ничего не "
+                f"нужно (попытка {tries + 2} из {len(JOB_RETRY_STEPS) + 1}).",
+            )
+        self.spawn(self._retry_job_later(key, delay))
+
+    async def _retry_job_later(self, key: str, delay: float) -> None:
+        await _sleep(delay)
+        await self.resume_waiting_job(key, announce=True)
+
+    async def resume_waiting_job(self, key: str, *, announce: bool) -> None:
+        """Продолжить работу, ждавшую модель. Запущенную кнопкой или сданную — не трогать."""
+        platform, external_id = key.split(":", 1)
+        job = await self.db.job_get(platform, external_id)
+        order = await self.db.get_order(platform, external_id)
+        while job is not None and order is not None and job["status"] == "waiting" and job["folder"]:
+            if await self.db.job_count("running") < self.config.auto.max_jobs:
+                break
+            await _sleep(30)  # слоты заняты другими работами: подождать освобождения
+            job = await self.db.job_get(platform, external_id)
+        if job is None or order is None or job["status"] != "waiting" or not job["folder"]:
+            return
+        record = await self.db.kv_get(job_wait_key(key), {})
+        requester = record.get("requester", self.owner_id)
+        if requester is None:
+            return
+        auto = bool(record.get("auto", False))
+        issues = record.get("issues", job["review"].get("issues") or [])
+        await self.db.job_upsert(platform, external_id, status="running")
+        if announce:
+            for chat_id in await self.job_audience(requester, auto):
+                await self.say(chat_id, "▶️ Продолжаю работу: «" + esc(order.title[:70]) + "»")
+        self.spawn(self._run_job(order, Path(job["folder"]), requester, issues, auto))
+
+    async def resume_waiting_jobs(self) -> None:
+        """После перезапуска вернуть в очередь работы, которые ждали модель."""
+        for job in await self.db.jobs_with_status("waiting"):
+            key = f"{job['platform']}:{job['external_id']}"
+            log.info("работа %s ждала модель до перезапуска — продолжаю", key)
+            self.spawn(self._retry_job_later(key, JOB_RESUME_DELAY))
+
     async def announce_job(
         self,
         key: str,
@@ -1656,8 +1800,7 @@ class BotApp:
         title: str = "",
     ) -> None:
         """Итог работы: текст, архив с файлами и кнопки. В авто-режиме — всем, иначе — заказчику работы."""
-        targets = await self.audience() if auto else sorted({self.owner_id, requester} - {None})
-        for chat_id in targets:
+        for chat_id in await self.job_audience(requester, auto):
             await self.say(chat_id, text)
             if folder is not None:
                 await self.send_archive(chat_id, folder, title or key)
@@ -1698,6 +1841,7 @@ class BotApp:
             return
         if action == "done":
             await self.db.job_upsert(platform, external_id, status="done")
+            await self.db.kv_delete(job_wait_key(f"{platform}:{external_id}"))
             await self.db.set_order_status(platform, external_id, "done", taken=True)
             if isinstance(callback.message, Message):
                 try:
@@ -1709,6 +1853,9 @@ class BotApp:
             await callback.answer("Отмечено сданным")
             return
         # fix: ещё круг агента с замечаниями проверяющего
+        if job["status"] == "running":
+            await callback.answer("Этот заказ уже в работе", show_alert=True)
+            return
         if await self.db.job_count("running") >= self.config.auto.max_jobs:
             await callback.answer("Слоты работ заняты — подожди", show_alert=True)
             return
@@ -1748,6 +1895,7 @@ class BotApp:
             )
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))
+        await self.resume_waiting_jobs()
         try:
             await self.dp.start_polling(self.bot)
         except TelegramConflictError:

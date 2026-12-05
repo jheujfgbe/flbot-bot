@@ -9,17 +9,24 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+from flbot.engine.base import EngineBusy
 from flbot.engine.chain import Chain
 from flbot.engine.openai_compat import tool_arguments
 from flbot.executor.tools import TOOLS_SPEC, Tools
 from flbot.models import Order
 
 MAX_STEPS = 40  # вызовов инструментов за один круг агента
-AGENT_TIMEOUT = 25 * 60  # секунд на один круг
+AGENT_TIMEOUT = 25 * 60  # секунд чистой работы на один круг: ожидание модели не считается
+JOB_WAIT_SEC = 10 * 60  # сколько круг пережидает перегруженную модель, не теряя разговор
+WAIT_STEP = 30.0  # пауза между попытками, пока модель перегружена
+_sleep = asyncio.sleep  # тесты подменяют
 
 AGENT_SYSTEM = """Ты — опытный фрилансер-разработчик, выполняющий заказ. Ты работаешь в папке \
 заказа, и всё, что сдаёшь заказчику, должно лежать там.
@@ -124,7 +131,14 @@ def parse_review(text: str) -> dict:
 class JobRunner:
     """Папка заказа + агент + проверяющий."""
 
-    def __init__(self, chain: Chain, order: Order, folder: Path, persona_text: str = "") -> None:
+    def __init__(
+        self,
+        chain: Chain,
+        order: Order,
+        folder: Path,
+        persona_text: str = "",
+        notify: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self.chain = chain
         self.order = order
         self.persona_text = persona_text
@@ -132,14 +146,40 @@ class JobRunner:
         self.folder = self.tools.workdir
         self.steps = 0  # вызовов инструментов за всё время
         self.rounds = 0
+        self.waited = 0.0  # сколько секунд работа прождала перегруженную модель
+        self.on_wait = notify  # сказать людям, что работа ждёт модель, — один раз
+        self._announced = False
+
+    async def _endure(self, ask: Callable[[], Awaitable[Any]]) -> Any:
+        """Запрос к модели, который пережидает перегрузку: разговор агента не теряется."""
+        waited = 0.0
+        while True:
+            try:
+                return await ask()
+            except EngineBusy:
+                if waited >= JOB_WAIT_SEC:
+                    raise
+                if not waited and self.on_wait is not None and not self._announced:
+                    self._announced = True
+                    await self.on_wait()
+                nap = min(WAIT_STEP, JOB_WAIT_SEC - waited)
+                await _sleep(nap)
+                waited += nap
+                self.waited += nap
 
     async def _agent_round(self, issues: list[str] | None = None) -> str:
         messages: list[dict] = [
             {"role": "system", "content": AGENT_SYSTEM},
             {"role": "user", "content": brief_text(self.order, self.persona_text, issues)},
         ]
+        spent = 0.0  # секунд чистой работы: ожидание перегруженной модели не считается
         for _ in range(MAX_STEPS):
-            message = await self.chain.chat(messages, tools=TOOLS_SPEC)
+            if spent > AGENT_TIMEOUT:
+                return "ОСТАНОВЛЕН: истекло время на круг, работа не завершена"
+            waited_before = self.waited
+            started = time.monotonic()
+            message = await self._endure(lambda: self.chain.chat(messages, tools=TOOLS_SPEC))
+            spent += time.monotonic() - started - (self.waited - waited_before)
             if not getattr(message, "tool_calls", None):
                 return (message.content or "работа окончена").strip()
             messages.append(assistant_message(message))
@@ -152,10 +192,8 @@ class JobRunner:
 
     async def review(self, report: str) -> dict:
         listing = self.tools.list_files()
-        answer = await self.chain.complete(
-            REVIEW_SYSTEM,
-            f"{brief_text(self.order)}\n\nФАЙЛЫ В ПАПКЕ:\n{listing}\n\nОТЧЁТ ИСПОЛНИТЕЛЯ:\n{report[:4000]}",
-        )
+        user = f"{brief_text(self.order)}\n\nФАЙЛЫ В ПАПКЕ:\n{listing}\n\nОТЧЁТ ИСПОЛНИТЕЛЯ:\n{report[:4000]}"
+        answer = await self._endure(lambda: self.chain.complete(REVIEW_SYSTEM, user))
         return parse_review(answer)
 
     async def execute(self, issues: list[str] | None = None, max_rounds: int = 2) -> tuple[str, dict]:
@@ -165,7 +203,7 @@ class JobRunner:
         outstanding = issues or []
         for _ in range(max_rounds):
             self.rounds += 1
-            report = await asyncio.wait_for(self._agent_round(outstanding), AGENT_TIMEOUT)
+            report = await self._agent_round(outstanding)
             review = await self.review(report)
             if review["ok"] or not review["issues"]:
                 review["ok"] = True
