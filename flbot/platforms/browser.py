@@ -312,6 +312,10 @@ class SendResult:
     text: str  # что случилось — для пользователя
     screenshot: Path | None = None  # снимок страницы: до подтверждения и при любой неудаче
     needs_confirm: bool = False  # форма заполнена и ждёт «✅ Подтвердить»
+    unconfirmed: bool = False  # кнопку нажали, а ответ биржи не распознан — решает человек
+    # Текст страницы после нажатия: если человек скажет «отклик ушёл», бот выучит по нему надпись,
+    # которой Kwork подтверждает отправку.
+    after_text: str = ""
 
 
 class OrderClosed(Exception):
@@ -366,6 +370,32 @@ FORM_VIEWPORT = {"width": 1280, "height": 2100}  # форма целиком в�
 # слова «успешно» в тексте заказа недостаточно — иначе отметим неотправленное как отправленное.
 SUCCESS_TEXT = "предложение отправлено"
 SUCCESS_URL_PARTS = ("/manage-orders", "/offers", "sent=")
+# Надпись, которой Kwork подтверждает отправку, известна только после первой настоящей
+# отправки: её сообщает владелец кнопкой «Да, ушло», и дальше бот узнаёт её сам.
+_learned = {"phrase": ""}
+_SUCCESS_PHRASE = re.compile(r"[^.!?\n]{0,40}(?:предложени\w*|отклик\w*)[^.!?\n]{0,40}отправлен\w*")
+
+
+def learn_success(text: str) -> str:
+    """Запомнить надпись, которой биржа подтвердила отправку. Что понял — текстом, иначе ''.
+
+    Если после нажатия страница ушла с формы, распознавание и так работает — учиться нечему.
+    """
+    found = _SUCCESS_PHRASE.search(text or "")
+    if not found:
+        return ""
+    _learned["phrase"] = re.sub(r"\s+", " ", found.group(0)).strip()[:120]
+    return _learned["phrase"]
+
+
+def learned_success() -> str:
+    return _learned["phrase"]
+
+
+def restore_success(phrase: str) -> None:
+    _learned["phrase"] = (phrase or "").strip()[:120]
+
+
 NO_OFFER_BUTTON = (
     "Kwork не открыл страницу заказа: скорее всего, заказ уже закрыт или снят, отклики не "
     "принимаются. Снимок прилагаю."
@@ -536,6 +566,8 @@ def _sent(page) -> bool:
     """Kwork подтвердил отправку: ушёл с формы в личный кабинет или написал об этом прямо."""
     if any(part in page.url for part in SUCCESS_URL_PARTS) or _visible_text(page, SUCCESS_TEXT):
         return True
+    if _learned["phrase"] and _visible_text(page, _learned["phrase"]):
+        return True
     left_form = FORM_URL_PART not in page.url and page.locator(PRICE_FIELD).count() == 0
     return left_form and not any(part in page.url for part in ("/login", "/register"))
 
@@ -641,7 +673,17 @@ def _run_offer_page(
             problems = _form_errors(page)
             if problems:
                 text += f"\nПодписи биржи под полями: {problems}"
-            return SendResult(False, text, _form_screenshot(page, f"kwork-{order_id}-after"))
+            try:
+                after = re.sub(r"\s+", " ", page.evaluate("() => document.body.innerText"))
+            except Exception:  # noqa: BLE001 — страница могла уже уйти
+                after = ""
+            return SendResult(
+                False,
+                text,
+                _form_screenshot(page, f"kwork-{order_id}-after"),
+                unconfirmed=True,
+                after_text=after[:8000],
+            )
         except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
             return SendResult(
                 False,

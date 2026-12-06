@@ -120,17 +120,25 @@ def parse_card(row: dict, category: int | None = None) -> Order | None:
 class KworkAdapter(PlatformAdapter):
     id: ClassVar[str] = "kwork"
     title: ClassVar[str] = "Kwork"
+    quick: ClassVar[bool] = True  # первые страницы каталога — для быстрого обхода
 
     def __init__(
-        self, http: HttpClient, catalog: dict[int, int] | None = None, headless: bool = True
+        self,
+        http: HttpClient,
+        catalog: dict[int, int] | None = None,
+        headless: bool = True,
+        quick: list[int] | None = None,
     ) -> None:
         super().__init__(http)
         self.headless = headless
         # id категории → сколько страниц каталога читать за один опрос
         self.catalog = catalog if catalog is not None else {11: 1}
+        # Категории быстрого обхода; пусто — первые страницы всех категорий каталога.
+        self.quick = quick or []
 
-    async def fetch_orders(self) -> list[Order]:
-        pages = await asyncio.to_thread(self._fetch_pages)
+    async def fetch_orders(self, quick: bool = False) -> list[Order]:
+        """quick=True — быстрый обход: только первые страницы, самое новое."""
+        pages = await asyncio.to_thread(self._fetch_pages, quick)
         orders = []
         for category, cards in pages:
             orders.extend(
@@ -138,7 +146,18 @@ class KworkAdapter(PlatformAdapter):
             )
         return orders
 
-    def _fetch_pages(self) -> list[tuple[int, list[dict]]]:
+    def plan(self, quick: bool = False) -> list[tuple[int, int]]:
+        """Какие страницы каталога грузить: (категория, номер)."""
+        plan = []
+        for category, depth in self.catalog.items():
+            if quick:
+                if not self.quick or category in self.quick:
+                    plan.append((category, 1))
+            else:
+                plan.extend((category, number) for number in range(1, depth + 1))
+        return plan
+
+    def _fetch_pages(self, quick: bool = False) -> list[tuple[int, list[dict]]]:
         """Синхронная часть: у Playwright свой цикл событий, ей нужен отдельный поток.
 
         Не загрузившаяся категория пропускается: одна не должна глушить остальные.
@@ -146,21 +165,27 @@ class KworkAdapter(PlatformAdapter):
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
 
+        plan = self.plan(quick)
         pages: list[tuple[int, list[dict]]] = []
         failures: list[str] = []
+        # Категория, у которой не загрузилась страница: остальные её страницы пропускаем.
+        broken: set[int] = set()
+        if not plan:
+            return pages
         with sync_playwright() as p:
             browser = launch_browser(p, headless=self.headless)
             page = browser.new_page(locale="ru-RU", viewport={"width": 1366, "height": 900})
-            for category, depth in self.catalog.items():
-                for number in range(1, depth + 1):
-                    try:
-                        pages.append(self._load(page, category, number))
-                    except PlaywrightError as exc:
-                        failures.append(f"категория {category}, стр. {number}: {exc.__class__.__name__}")  # noqa: E501 — длинная регулярка/формула
-                        break  # следующие страницы той же категории тоже не загрузятся
-                    time.sleep(PAGE_PAUSE)
+            for category, number in plan:
+                if category in broken:
+                    continue
+                try:
+                    pages.append(self._load(page, category, number))
+                except PlaywrightError as exc:
+                    failures.append(f"категория {category}, стр. {number}: {exc.__class__.__name__}")
+                    broken.add(category)
+                time.sleep(PAGE_PAUSE // 2 if quick else PAGE_PAUSE)
             browser.close()
-        if failures and len(failures) == len(self.catalog):
+        if failures and len(broken) == len({category for category, _ in plan}):
             raise PlatformError(f"Kwork: каталог не загрузился ({failures[0]})")
         return pages
 

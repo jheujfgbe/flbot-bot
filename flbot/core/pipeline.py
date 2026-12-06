@@ -24,6 +24,8 @@ PLATFORM_TITLES = {
 DRAFT_PREVIEW = 1500  # знаков черновика в карточке: длиннее Telegram не примет
 DESCRIPTION_PREVIEW = 1200  # знаков текста заказа в полной карточке
 OVERLOAD_NOTE = "модель перегружена — отклик напишет кнопка «✍️» чуть позже"
+LATE_OFFERS = 30  # столько откликов у заказа — прибыть поздно: помечаем, чтобы не тратить время
+OVERDUE = "⏰ уже поздно"
 
 
 @dataclass
@@ -106,6 +108,8 @@ def order_card(processed: Processed, markup: bool = False, gone: bool = False) -
     offers = order.raw.get("offers")
     if offers is not None:
         head.append(f"👥 откл. {offers}")
+        if offers >= LATE_OFFERS:
+            head.append(OVERDUE)
     when = _left_text(order)
     if when:
         head.append(f"⏳ {when}")
@@ -159,6 +163,8 @@ def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
     offers = order.raw.get("offers")
     if offers is not None:
         head.append(f"👥 {offers}")
+        if offers >= LATE_OFFERS:
+            head.append(OVERDUE)  # конкурентов уже полно: шанс низкий
     minutes_left = order.raw.get("minutes_left")
     if minutes_left is not None:
         head.append(f"⏳ ~{max(1, round(minutes_left / 60))} ч")
@@ -231,19 +237,17 @@ class Pipeline:
         published = published if published.tzinfo else published.replace(tzinfo=UTC)
         return (datetime.now(UTC) - published).total_seconds() > hours * 3600
 
-    async def pending(self, registry, limit: int = 60) -> list[Order]:
+    async def pending(self, registry, limit: int = 60, quick: bool = False) -> list[Order]:
         """Свежие заказы с бирж плюс те, что не успели обработать в прошлый круг.
 
         Первыми идут заказы Kwork с меньшим числом откликов: там отклик бесплатный,
-        а шансы выше там, где конкуренция меньше.
+        а шансы выше там, где конкуренция меньше. quick=True — быстрый обход: только самое
+        новое с бирж, которые это умеют.
         """
-        await self.db.add_orders(await registry.fetch_orders())
-        # Не прочитавшаяся биржа время не обновляет: у её заказов «давно не видели» ничего не значит.
-        self.seen_ok = {
-            platform: datetime.now(UTC)
-            for platform, status in getattr(registry, "statuses", {}).items()
-            if status.error is None
-        }
+        await self.db.add_orders(await registry.fetch_orders(quick=quick))
+        # Прочитана только та биржа, что обновила время: у прочих «давно не видели» ничего не значит.
+        now = datetime.now(UTC)
+        self.seen_ok = {platform: now for platform in getattr(registry, "fetched", ())}
         pending = await self.db.pending_orders(limit)
         pending.sort(key=priority)
         return pending

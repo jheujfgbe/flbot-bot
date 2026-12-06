@@ -13,6 +13,7 @@ from flbot.config import AutoConfig, BotConfig
 from flbot.core.pipeline import Processed
 from flbot.telegram.access import RENEW, subscribed
 
+BTN_HOME = "🏠 Главное"
 BTN_SCAN = "🔍 Сканировать"
 BTN_STATUS = "📊 Статус"
 BTN_PERSONA = "📝 Анкета"
@@ -53,7 +54,7 @@ def main_menu(
     if subscription and not is_owner:
         last.append(KeyboardButton(text=BTN_SUBSCRIPTION))
     rows = [
-        [KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
+        [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
         [KeyboardButton(text=BTN_SESSIONS), persona, KeyboardButton(text=BTN_FILTERS)],
         last,
@@ -83,32 +84,41 @@ def _on_off(value: bool) -> str:
     return "вкл ✅" if value else "выкл"
 
 
-def mode_keyboard(config: BotConfig) -> InlineKeyboardMarkup:
+def mode_keyboard(config: BotConfig, *, lightning: bool = True) -> InlineKeyboardMarkup:
+    """Панель режима. lightning=False — «Молнию» не показываем: в платном боте она не работает,
+    чтобы два бота не отправляли отклики с одного аккаунта Kwork."""
     auto: AutoConfig = config.auto
     current = config.mode
     marks = {"manual": "▪ ", "auto": "▪ ", "off": "▪ "}
     marks[current] = "● "
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=f"{marks['manual']}✋ Ручной", callback_data="mode:manual"),
-                InlineKeyboardButton(text=f"{marks['auto']}🤖 Авто", callback_data="mode:auto"),
-                InlineKeyboardButton(text=f"{marks['off']}⏸ Пауза", callback_data="mode:off"),
-            ],
+    rows = [
+        [
+            InlineKeyboardButton(text=f"{marks['manual']}✋ Ручной", callback_data="mode:manual"),
+            InlineKeyboardButton(text=f"{marks['auto']}🤖 Авто", callback_data="mode:auto"),
+            InlineKeyboardButton(text=f"{marks['off']}⏸ Пауза", callback_data="mode:off"),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
+                callback_data="cfg:auto_replies",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🛠 Авто-выполнение ТЗ: {_on_off(auto.auto_jobs)}",
+                callback_data="cfg:auto_jobs",
+            )
+        ],
+    ]
+    if lightning:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
-                    callback_data="cfg:auto_replies",
+                    text=f"⚡ Молния: {_on_off(auto.lightning)}", callback_data="cfg:lightning"
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"🛠 Авто-выполнение ТЗ: {_on_off(auto.auto_jobs)}",
-                    callback_data="cfg:auto_jobs",
-                )
-            ],
-        ]
-    )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def digest_keyboard(
@@ -118,10 +128,12 @@ def digest_keyboard(
     items: list[Processed],
     start: int,
     ready_keys: set[str] = frozenset(),
+    sendable_keys: set[str] = frozenset(),
 ) -> InlineKeyboardMarkup:
-    """Кнопки страницы: листание и по строке на заказ — отклик и ссылка.
+    """Кнопки страницы: листание и по строке на заказ — отклик, ссылка и отправка.
 
     ready_keys — заказы, чей черновик уже написан для этого пользователя (📝 вместо ✍️).
+    sendable_keys — заказы, которые можно отправить на биржу прямо отсюда (кнопка 📤).
     """
     rows = []
     if pages > 1:
@@ -142,8 +154,11 @@ def digest_keyboard(
         ]
         if item.order.url:
             number = start + offset
-            title = item.order.title[:30] + ("…" if len(item.order.title) > 30 else "")
+            width = 22 if key in sendable_keys else 30  # рядом кнопка 📤 — названию места меньше
+            title = item.order.title[:width] + ("…" if len(item.order.title) > width else "")
             row.append(InlineKeyboardButton(text=f"{number}. 🔗 {title}", url=item.order.url))
+        if key in sendable_keys:
+            row.append(InlineKeyboardButton(text="📤", callback_data=f"send:{key}"))
         rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -190,8 +205,10 @@ def card_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def sessions_keyboard(platforms: dict[str, dict], open_windows: set[str]) -> InlineKeyboardMarkup:
-    """Панель биржевых сессий: по строке на биржу — войти и проверить."""
+def sessions_keyboard(
+    platforms: dict[str, dict], open_windows: set[str], *, oneshot: bool = False
+) -> InlineKeyboardMarkup:
+    """Панель биржевых сессий: по строке на биржу — войти и проверить; внизу — отправка без подтверждения."""
     rows = []
     for platform, info in platforms.items():
         window = " 🖥открыто" if platform in open_windows else ""
@@ -207,7 +224,34 @@ def sessions_keyboard(platforms: dict[str, dict], open_windows: set[str]) -> Inl
         )
     rows.append([InlineKeyboardButton(text="💻 Установить на компьютер", callback_data="ses:setup")])
     rows.append([InlineKeyboardButton(text="🔄 Проверить все", callback_data="ses:check:all")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"📤 Отправка без подтверждения: {'вкл ✅' if oneshot else 'выкл'}",
+                callback_data="ses:oneshot",
+            )
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def home_keyboard(notify_paused: bool) -> InlineKeyboardMarkup:
+    """Кнопки экрана «🏠 Главное»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📚 Заказы", callback_data="home:orders"),
+                InlineKeyboardButton(text="✍️ К отклику", callback_data="home:reply"),
+                InlineKeyboardButton(text="🛠 Работы", callback_data="home:jobs"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
+                    callback_data="home:notify",
+                )
+            ],
+        ]
+    )
 
 
 def filters_keyboard(rules) -> InlineKeyboardMarkup:
@@ -283,6 +327,18 @@ def confirm_send_keyboard(key: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="✅ Подтвердить отправку", callback_data=f"sendgo:{key}"),
                 InlineKeyboardButton(text="❌ Отмена", callback_data="noop"),
+            ]
+        ]
+    )
+
+
+def sent_answer_keyboard(key: str) -> InlineKeyboardMarkup:
+    """Биржа не подтвердила отправку: «ушёл ли отклик?» — решает человек."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Да, отклик ушёл", callback_data=f"sentok:{key}"),
+                InlineKeyboardButton(text="❌ Нет, не ушёл", callback_data=f"sentno:{key}"),
             ]
         ]
     )

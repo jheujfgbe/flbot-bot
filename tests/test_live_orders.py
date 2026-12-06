@@ -126,12 +126,15 @@ async def test_scan_remembers_when_each_exchange_was_last_read(tmp_path):
                 "kwork": SimpleNamespace(error=None),
                 "flru": SimpleNamespace(error="сеть недоступна"),
             }
+            fetched = {"kwork"}  # Kwork прочитан, FL.ru — нет
 
-            async def fetch_orders(self):
+            async def fetch_orders(self, quick=False):
                 return [kwork("1", "Парсер")]
 
         await pipeline.pending(Registry())
         assert set(pipeline.seen_ok) == {"kwork"}  # упавшая биржа время не обновляет
+        await pipeline.pending(Registry(), quick=True)  # быстрый обход — то же самое
+        assert set(pipeline.seen_ok) == {"kwork"}
         old = kwork("2", "Старый")
         old.seen_at = datetime.now(UTC) - timedelta(hours=3)
         assert pipeline.gone(old) is True

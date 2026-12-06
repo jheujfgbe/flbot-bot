@@ -467,7 +467,7 @@ async def test_bot_hands_out_the_setup_file(tmp_path, monkeypatch):
     try:
         app = make_app(db)
         data = callbacks(keyboards.sessions_keyboard(PLATFORMS, set()))
-        assert "ses:setup" in data and data[-1] == "ses:check:all"
+        assert "ses:setup" in data and data[-2] == "ses:check:all"
 
         def no_window(platform: str, chat_id: int) -> str:
             raise SessionError("🖥 Вход — с твоего компьютера: на сервере окно не открыть")

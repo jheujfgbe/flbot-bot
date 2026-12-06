@@ -467,10 +467,10 @@ async def test_scan_gives_an_overloaded_order_one_more_round(tmp_path):
         await save_persona(db, 1, PERSONA)
         await db.add_orders([_order(title="Первый"), _order(title="Второй", external_id="2")])
 
-        async def nothing() -> list:
+        async def nothing(quick=False) -> list:
             return []
 
-        app.registry = SimpleNamespace(statuses={}, fetch_orders=nothing)
+        app.registry = SimpleNamespace(statuses={}, fetched=set(), fetch_orders=nothing)
         await app.run_scan()
         assert engine.calls == 1  # дальше перегруженную модель не дёргают
         held = [tuple(key) for key in await db.kv_get(bot_module.HELD_KV, [])]

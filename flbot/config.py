@@ -49,7 +49,7 @@ class EngineConfig(BaseModel):
 
 
 class AutoConfig(BaseModel):
-    """Что бот делает сам, без кнопки владельца. Оба переключателя по умолчанию выключены."""
+    """Что бот делает сам, без кнопки владельца. Переключатели по умолчанию выключены."""
 
     auto_replies: bool = False  # сам присылает готовые отклики на лучшие заказы
     auto_jobs: bool = False  # сам берёт посильные заказы в работу
@@ -59,18 +59,29 @@ class AutoConfig(BaseModel):
     max_daily_replies: int = 20  # авто-откликов в сутки
     max_daily_jobs: int = 3  # работ, взятых автоматически, в сутки
     max_jobs: int = 2  # работ выполняется одновременно
+    # «Молния»: бот сам отправляет отклик через 2–3 минуты после появления заказа — только
+    # на лучшие. Работает в любом режиме; заработает после первой подтверждённой отправки руками.
+    lightning: bool = False
+    lightning_min_fit: int = 7  # соответствие анкете не ниже
+    lightning_max_offers: int = 10  # у заказа уже столько откликов — опаздывать поздно
+    lightning_min_budget: float = 2000  # дешевле — отклик не окупится
 
 
 class KworkConfig(BaseModel):
     """Какие категории каталога Kwork читать: id категории → сколько страниц за один опрос."""
 
     categories: dict[int, int] = {11: 2}
+    # Категории быстрого обхода (первые страницы каждые пару минут); пусто — все категории.
+    quick: list[int] = []
 
 
 class BotConfig(BaseModel):
     mode: Literal["off", "manual", "auto"] = "manual"
     poll_interval_sec: int = 240
     poll_jitter_sec: int = 60
+    quick_interval_sec: int = 90  # пауза между быстрыми проверками Kwork; 0 — выключены
+    digest_flush_sec: float = 90  # присылать готовые заказы, не дожидаясь конца обхода
+    summary_hour: int = 21  # час сводки за сутки по Москве; вне 0–23 — сводки выключены
     deliver_hours: float = 6  # заказы, отобранные раньше, новым пользователям не шлём
     engine: EngineConfig = EngineConfig()
     auto: AutoConfig = AutoConfig()

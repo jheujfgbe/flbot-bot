@@ -21,6 +21,9 @@ class PlatformAdapter(ABC):
     id: ClassVar[str]
     title: ClassVar[str]
     can_reply: ClassVar[bool] = False
+    # Биржа умеет быстрый обход: только самое новое — чтобы замечать заказы через минуту-две,
+    # а не ждать полного обхода. Остальные биржи читаются только полным обходом.
+    quick: ClassVar[bool] = False
 
     def __init__(self, http: HttpClient) -> None:
         self.http = http

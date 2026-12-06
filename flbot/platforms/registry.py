@@ -28,6 +28,8 @@ class PlatformStatus:
     retry_at: datetime | None = None
     error: str | None = None
     last_count: int | None = None
+    last_ok: datetime | None = None  # когда биржу в последний раз удалось прочитать
+    prev_ok: datetime | None = None  # когда — в предыдущий раз: заказ, замеченный сейчас, не старше
 
     def available(self, now: datetime) -> bool:
         return self.retry_at is None or now >= self.retry_at
@@ -51,6 +53,7 @@ class Registry:
         channels: list[str] | None = None,
         kwork_catalog: dict[int, int] | None = None,
         *,
+        kwork_quick: list[int] | None = None,
         freelancer_pages: int = 3,
         mql5_pages: int = 2,
         workzilla_profile: Path | None = None,
@@ -59,6 +62,8 @@ class Registry:
     ) -> None:
         self.http = http
         self.statuses = {}
+        # Биржи, прочитанные в последнем обходе: по ним видно, что заказ ещё показывают.
+        self.fetched: set[str] = set()
         workzilla = (
             [WorkzillaAdapter(http, workzilla_profile, workzilla_token)]
             if workzilla_profile is not None
@@ -66,7 +71,7 @@ class Registry:
         )
         for adapter in (
             FlruAdapter(http),
-            KworkAdapter(http, kwork_catalog),
+            KworkAdapter(http, kwork_catalog, quick=kwork_quick),
             TelegramChannelsAdapter(http, channels or []),
             Mql5Adapter(http, pages=mql5_pages),
             FreelancerAdapter(http, pages=freelancer_pages),
@@ -75,14 +80,27 @@ class Registry:
         ):
             self.statuses[adapter.id] = PlatformStatus(adapter)
 
-    async def fetch_orders(self) -> list[Order]:
-        """Заказы со всех бирж, которые сейчас в строю. Упавшая биржа получает паузу."""
+    async def fetch_orders(self, quick: bool = False) -> list[Order]:
+        """Заказы со всех бирж, которые сейчас в строю. Упавшая биржа получает паузу.
+
+        quick=True — быстрый обход: читаются только биржи, умеющие отдавать самое новое
+        (первые страницы каталога); остальные ждут полного обхода.
+        """
         now = datetime.now(UTC)
-        active = [status for status in self.statuses.values() if status.available(now)]
-        results = await asyncio.gather(
-            *(status.adapter.fetch_orders() for status in active), return_exceptions=True
-        )
+        active = [
+            status
+            for status in self.statuses.values()
+            if status.available(now) and (not quick or status.adapter.quick)
+        ]
+        calls = [
+            status.adapter.fetch_orders(quick=True)
+            if quick and status.adapter.quick
+            else status.adapter.fetch_orders()
+            for status in active
+        ]
+        results = await asyncio.gather(*calls, return_exceptions=True)
         orders: list[Order] = []
+        self.fetched = set()
         for status, result in zip(active, results, strict=True):
             if isinstance(result, BaseException):
                 status.failures += 1
@@ -93,8 +111,18 @@ class Registry:
                 status.retry_at = None
                 status.error = None
                 status.last_count = len(result)
+                status.prev_ok, status.last_ok = status.last_ok, now
+                self.fetched.add(status.adapter.id)
                 orders.extend(result)
         return orders
+
+    def fresh_window(self, platform: str) -> float | None:
+        """Сколько секунд прошло между двумя последними удачными чтениями биржи: заказ, замеченный
+        в последнем из них, появился не раньше. None — биржа прочитана впервые или с перебоем."""
+        status = self.statuses.get(platform)
+        if status is None or status.prev_ok is None or status.last_ok is None:
+            return None
+        return (status.last_ok - status.prev_ok).total_seconds()
 
     def report(self) -> str:
         now = datetime.now(UTC)

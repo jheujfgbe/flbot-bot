@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 
 from flbot.engine.chain import Chain
 from flbot.engine.style import check_style
-from flbot.models import Order
+from flbot.models import CURRENCY_SYMBOLS, Order
 
 SYSTEM = """Ты — фрилансер, который откликается на заказ на бирже. Оцени заказ и заполни части \
 отклика так, чтобы заказчик не отличил его от письма живого человека и захотел ответить.
@@ -46,14 +47,17 @@ SYSTEM = """Ты — фрилансер, который откликается �
 и «меня заинтересовало».
 - insight: одна неочевидная деталь, риск или развилка в задаче — видно, что ты вчитался. Не \
 выдумывай технических фактов: не уверен в детали — назови простой риск (объём, сроки, доступы).
-- plan: 2–4 шага работы, коротко.
+- plan: 2–4 шага работы, коротко. Если бюджет заказа крупный (от 30 000 ₽, от 300 $ или €), это \
+набросок решения: из каких частей состоит работа и как они связаны.
 - about: один короткий абзац о себе — только то из анкеты, что относится к этой задаче: умения, \
 инструменты, описанные в анкете работы. Для каждого заказа бери из анкеты разное — что ближе \
 к его задаче. Пересказывай своими словами и без слов «кейс», «портфолио», «проект»; без лет, \
 цифр, клиентов и работ, которых нет в анкете. Если в анкете нет ничего подходящего — одно \
 предложение о том, какие умения из анкеты здесь пригодятся.
-- terms: срок и цена одной фразой, с обоснованием. Цена — в бюджете заказа или честно рядом. \
-Никаких других условий: без оплат по результату, гарантий и бесплатных проверок.
+- terms: срок и цена одной фразой, с обоснованием. Цена — ровно та, что указана для отклика; если \
+её нет — в бюджете заказа. Срок — короткий, но реальный: не меньше оценки часов при шести \
+рабочих часах в день; назови его одним из чисел 1, 2, 3, 5, 7, 10, 14 дней и продублируй в поле \
+days. Никаких других условий: без оплат по результату, гарантий и бесплатных проверок.
 - question: один точный вопрос по задаче.
 
 Жёсткие запреты для всех частей:
@@ -75,6 +79,7 @@ SYSTEM = """Ты — фрилансер, который откликается �
  "clarity": <0-10>, "hours": <число>, "fit": <0-10>,
  "risk": <"low", "medium" или "high">,
  "flags": [] или ["..."],
+ "days": <срок из списка: 1, 2, 3, 5, 7, 10 или 14>,
  "opening": "...", "insight": "...", "plan": ["...", "..."], \
  "about": "...", "terms": "...", "question": "..."}"""
 
@@ -83,11 +88,13 @@ USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ:
 
 ЗАКАЗ ({platform}):
 Категория: {category}
-Бюджет: {budget}
+Бюджет: {budget}{price}
 Заголовок: {title}
 
 Описание:
 {description}"""
+
+PRICE_LINE = "\nЦена для отклика: {amount} — назови в terms ровно её"
 
 RETRY_NOTE = """
 
@@ -113,6 +120,7 @@ class Assessment:
     flags: list[str] = field(default_factory=list)
     proposal: str = ""
     problems: list[str] = field(default_factory=list)
+    days: int | None = None  # срок, названный в отклике: его же поставим в форму на бирже
 
     @property
     def declined(self) -> str | None:
@@ -136,6 +144,7 @@ class Assessment:
             "flags": list(self.flags),
             "proposal": self.proposal,
             "problems": list(self.problems),
+            "days": self.days,
         }
 
     @classmethod
@@ -150,6 +159,7 @@ class Assessment:
             flags=[str(flag) for flag in data.get("flags") or []],
             proposal=str(data.get("proposal") or ""),
             problems=[str(problem) for problem in data.get("problems") or []],
+            days=_whole(data.get("days")),
         )
 
 
@@ -234,12 +244,24 @@ def about_problems(about: str, persona: str) -> list[str]:
 _PRICE = re.compile(r"(\d[\d\s\xa0]*)\s*(?:₽|руб)")
 
 
-def price_problems(terms: str, budget_min: float | None, budget_max: float | None) -> list[str]:
-    """Цена из черновика должна укладываться в бюджет заказа — не завышать и не демпинговать."""
+def price_problems(
+    terms: str,
+    budget_min: float | None,
+    budget_max: float | None,
+    wanted: float | None = None,
+) -> list[str]:
+    """Цена из черновика должна укладываться в бюджет заказа — не завышать и не демпинговать.
+
+    wanted — цена, которую задали для отклика: в тексте должна быть ровно она, потому что
+    ту же цифру бот поставит в форму на бирже.
+    """
     found = _PRICE.search(terms)
     if not found:
         return []
     price = float(found.group(1).replace("\xa0", "").replace(" ", ""))
+    if wanted is not None and abs(price - wanted) >= 1:
+        same, written = f"{wanted:_.0f}".replace("_", " "), f"{price:_.0f}".replace("_", " ")
+        return [f"в terms цена должна быть ровно {same} ₽, а написано {written} ₽"]
     if budget_max and price > budget_max * 1.25:
         text = f"цена {price:_.0f} ₽ выше бюджета заказа ({budget_max:_.0f} ₽)"
     elif budget_min and budget_min >= 1000 and price < budget_min * 0.5:
@@ -249,24 +271,57 @@ def price_problems(terms: str, budget_min: float | None, budget_max: float | Non
     return [text.replace("_", " ")]
 
 
+# Сроки, которые можно назвать в отклике, — те же, что предлагает форма Kwork (platforms/browser.py).
+DEADLINE_CHOICES = (1, 2, 3, 5, 7, 10, 14)
+WORK_HOURS_PER_DAY = 6  # столько часов в день исполнитель реально занят заказом
+
+
+def _whole(value) -> int | None:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def suggest_days(hours: float | None) -> int:
+    """Срок для формы отклика, если модель его не назвала: двойной запас к оценке часов."""
+    need = math.ceil((hours or 3) * 2 / WORK_HOURS_PER_DAY)
+    return next((days for days in DEADLINE_CHOICES if days >= need), DEADLINE_CHOICES[-1])
+
+
+def days_problem(value, hours: float | None) -> str | None:
+    """Срок, названный моделью, — из списка биржи и не короче оценки часов; иначе замечание."""
+    if value is None:
+        return None  # срок не назван — код поставит свой
+    days = _whole(value)
+    if days is None or days not in DEADLINE_CHOICES:
+        return f"срок «{str(value)[:20]}» не из списка {', '.join(map(str, DEADLINE_CHOICES))}"
+    if hours and days * WORK_HOURS_PER_DAY < hours:
+        return f"срок {days} дн. нереален при оценке {hours:g} ч — назови дольше"
+    return None
+
+
 def parse_answer(
     data: dict,
     budget_min: float | None = None,
     budget_max: float | None = None,
     persona: str = "",
+    price: float | None = None,
 ) -> Assessment:
     """Ответ модели → оценка и текст отклика с перечнем проблем.
 
     persona — текст анкеты, по которой писался отклик: без него «о себе» не проверить,
-    и схема 70/20/10 не проверяется вовсе.
+    и схема 70/20/10 не проверяется вовсе. price — цена, которую задали для отклика.
     """
+    hours = _number(data.get("hours"))
     base = dict(
         reason=_clean(data.get("reason")),
         clarity=max(0, min(10, int(_number(data.get("clarity")) or 0))),
         fit=max(0, min(10, int(_number(data.get("fit")) or 0))),
-        hours=_number(data.get("hours")),
+        hours=hours,
         risk=str(data.get("risk") or "medium"),
         flags=[str(flag) for flag in data.get("flags") or []],
+        days=_whole(data.get("days")),
     )
     if not data.get("can_execute"):
         return Assessment(can_execute=False, **base)  # заказ не берём — черновик не нужен
@@ -274,7 +329,9 @@ def parse_answer(
     if proposal:
         terms, about = _clean(data.get("terms")), _clean(data.get("about"))
         problems = fill_problems + check_style(proposal)
-        problems += price_problems(terms, budget_min, budget_max)
+        problems += price_problems(terms, budget_min, budget_max, price)
+        if problem := days_problem(data.get("days"), hours):
+            problems.append(problem)
         if persona and persona != NO_PERSONA:
             task = " ".join(
                 filter(None, [_clean(data.get("opening")), _clean(data.get("insight"))])
@@ -301,11 +358,19 @@ async def assess_and_propose(
     insist=True — владелец решил откликнуться сам, отказ модели не учитывается.
     Бросает EngineError, если модель не ответила; None — если ответила не JSON.
     """
+    price = order.offer_price
+    price_line = ""
+    if price is not None:
+        # Число с разделителем тысяч — как бот пишет суммы везде; модель назовёт его тем же видом.
+        symbol = CURRENCY_SYMBOLS.get(order.currency or "", "")
+        amount = f"{price:_.0f}".replace("_", "\u00a0") + (f" {symbol}" if symbol else "")
+        price_line = PRICE_LINE.format(amount=amount)
     user = USER_TEMPLATE.format(
         persona=persona or "(анкета не заполнена)",
         platform=order.platform,
         category=order.category or "—",
         budget=order.budget_text,
+        price=price_line,
         title=order.title,
         description=order.description[:4000],
     )
@@ -325,7 +390,7 @@ async def assess_and_propose(
                 data["can_execute"] = True
         except (ValueError, json.JSONDecodeError):
             continue
-        assessment = parse_answer(data, order.budget_min, order.budget_max, persona)
+        assessment = parse_answer(data, order.budget_min, order.budget_max, persona, price)
         if not assessment.can_execute:
             return assessment  # заказ не берём — отклик не нужен
         if best is None or len(assessment.problems) < len(best.problems):

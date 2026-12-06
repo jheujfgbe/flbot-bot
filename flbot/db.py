@@ -252,6 +252,16 @@ class Database:
         cursor = await self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE chat_id = ?", (chat_id,))
         return int((await cursor.fetchone())[0])
 
+    async def count_new_orders(self, since: str, until: str | None = None) -> int:
+        """Сколько заказов впервые увидели за период — для сводки за сутки."""
+        if until is None:
+            cursor = await self.conn.execute("SELECT COUNT(*) FROM orders WHERE fetched_at >= ?", (since,))
+        else:
+            cursor = await self.conn.execute(
+                "SELECT COUNT(*) FROM orders WHERE fetched_at >= ? AND fetched_at < ?", (since, until)
+            )
+        return int((await cursor.fetchone())[0])
+
     async def current_orders(self, chat_id: int, limit: int = 200) -> list[dict]:
         """Отобранные за последние трое суток заказы — живые среди них отберёт бот по выдаче биржи.
 

@@ -76,7 +76,8 @@ def test_sessions_keyboard_lists_every_platform_with_login_and_check():
     rows = [[b.callback_data for b in row] for row in board.inline_keyboard]
     assert ["ses:login:kwork", "ses:check:kwork"] in rows
     assert ["ses:login:flru", "ses:check:flru"] in rows
-    assert ["ses:check:all"] == rows[-1]
+    assert ["ses:check:all"] == rows[-2]  # в самом низу — переключатель отправки без подтверждения
+    assert rows[-1] == ["ses:oneshot"]
 
 
 def test_login_detection_by_redirect_to_login_form():

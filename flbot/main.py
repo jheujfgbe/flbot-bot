@@ -49,6 +49,7 @@ async def build(db_path: Path) -> tuple[Env, BotConfig, Database, HttpClient, Pi
         http,
         config.telegram_channels,
         config.kwork.categories,
+        kwork_quick=config.kwork.quick,
         freelancer_pages=config.freelancer_pages,
         mql5_pages=config.mql5_pages,
         workzilla_profile=ROOT / "workspace" / "profiles" / "workzilla",
