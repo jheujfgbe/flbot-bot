@@ -539,7 +539,7 @@ async def test_replied_orders_stay_visible_to_other_accounts(tmp_path):
         await db.mark_replied("kwork", "1")
         assert [row["external_id"] for row in await db.undelivered(2, 6)] == ["1"]
         await db.mark_delivered(2, [("kwork", "1")])
-        assert [row["external_id"] for row in await db.delivered_orders(2)] == ["1"]
+        assert [row["external_id"] for row in await db.current_orders(2)] == ["1"]
         assert await db.undelivered(2, 6) == []
     finally:
         await db.close()

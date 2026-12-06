@@ -1,0 +1,348 @@
+"""Живость заказов: список «📚 Заказы» и дайджесты — только то, что биржи показывают сейчас."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+from flbot.config import load_config
+from flbot.core.filters import FilterEngine, Verdict
+from flbot.core.pipeline import GONE_NOTE, Pipeline, Processed, digest_page, order_card
+from flbot.db import Database
+from flbot.engine.proposal import Assessment
+from flbot.models import Order
+from flbot.platforms.freelancercom import parse_page
+from flbot.telegram.bot import ScanStats
+from flbot.telegram.keyboards import card_keyboard
+from tests.test_bot_parts import _order
+from tests.test_sessions_transfer import SETTINGS_PATH, FakeCallback, callbacks, make_app
+
+PAUSED_NOTE = "🔕 Уведомления на паузе"
+
+
+class Sender:
+    """Бот без сети: запоминает, что и с какими кнопками должно было уйти."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[int, str, object]] = []
+
+    async def send_message(self, chat_id: int, text: str, reply_markup=None) -> None:
+        self.messages.append((chat_id, text, reply_markup))
+
+    def texts(self, chat_id: int) -> list[str]:
+        return [text for chat, text, _ in self.messages if chat == chat_id]
+
+
+def message(chat_id: int):
+    """Сообщение пользователя: команда «📚 Заказы»."""
+    shown: list[tuple[str, object]] = []
+
+    async def answer(text: str, reply_markup=None) -> None:
+        shown.append((text, reply_markup))
+
+    return SimpleNamespace(chat=SimpleNamespace(id=chat_id), answer=answer), shown
+
+
+async def keep(db, order: Order, seen: datetime, *, status: str = "passed") -> None:
+    """Заказ в базе: в выдаче биржи его видели в последний раз в момент seen."""
+    await db.add_orders([order])
+    await db.conn.execute(
+        "UPDATE orders SET fetched_at = ?, seen_at = ? WHERE platform = ? AND external_id = ?",
+        (
+            (seen - timedelta(minutes=5)).isoformat(timespec="seconds"),
+            seen.isoformat(timespec="seconds"),
+            order.platform,
+            order.external_id,
+        ),
+    )
+    if status == "passed":
+        await db.save_decision(
+            order.platform, order.external_id, passed=True, decision=Processed(order, Verdict(True)).to_dict()
+        )
+    else:
+        await db.save_decision(order.platform, order.external_id, passed=False)
+    await db.conn.commit()
+
+
+def kwork(key: str, title: str) -> Order:
+    return _order(external_id=key, title=title, url=f"https://kwork.ru/projects/{key}")
+
+
+# --- признак живости ---
+
+def test_order_is_gone_only_after_the_exchange_stopped_showing_it():
+    now = datetime.now(UTC)
+    fresh = Order(platform="kwork", external_id="1", title="Живой", seen_at=now - timedelta(minutes=5))
+    old = Order(platform="kwork", external_id="2", title="Мёртвый", seen_at=now - timedelta(hours=3))
+    assert fresh.gone(now) is False and old.gone(now) is True
+    assert old.gone(None) is False  # биржу не читали — «давно не видели» ничего не значит
+    assert Order(platform="kwork", external_id="3", title="Без истории").gone(now) is False
+    naive = Order(
+        platform="kwork",
+        external_id="4",
+        title="Время без зоны",
+        seen_at=(now - timedelta(hours=3)).replace(tzinfo=None),
+    )
+    assert naive.gone(now) is True
+
+
+async def test_first_seen_stays_and_last_seen_is_refreshed(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        await db.add_orders([kwork("1", "Парсер")])
+        first = await db.get_order_full("kwork", "1")
+        await db.conn.execute("UPDATE orders SET seen_at = '2026-01-01T00:00:00+00:00'")
+        await db.conn.commit()
+        await db.add_orders([kwork("1", "Парсер")])
+        again = await db.get_order_full("kwork", "1")
+        assert again["fetched_at"] == first["fetched_at"]  # первое знакомство не меняется
+        assert again["seen_at"] >= first["fetched_at"]  # а «видели только что» — обновилось
+    finally:
+        await db.close()
+
+
+async def test_orders_from_before_this_change_count_as_last_seen_at_first_sight(tmp_path):
+    path = tmp_path / "bot.db"
+    db = await Database.open(path)
+    await db.add_orders([kwork("1", "Парсер")])
+    await db.conn.execute("UPDATE orders SET seen_at = ''")
+    await db.conn.commit()
+    await db.close()
+    db = await Database.open(path)  # при следующем запуске база дополняется сама
+    try:
+        row = await db.get_order_full("kwork", "1")
+        assert row["seen_at"] == row["fetched_at"]
+    finally:
+        await db.close()
+
+
+async def test_scan_remembers_when_each_exchange_was_last_read(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        pipeline = Pipeline(db, FilterEngine(load_config(SETTINGS_PATH).filters), object())
+
+        class Registry:
+            statuses = {
+                "kwork": SimpleNamespace(error=None),
+                "flru": SimpleNamespace(error="сеть недоступна"),
+            }
+
+            async def fetch_orders(self):
+                return [kwork("1", "Парсер")]
+
+        await pipeline.pending(Registry())
+        assert set(pipeline.seen_ok) == {"kwork"}  # упавшая биржа время не обновляет
+        old = kwork("2", "Старый")
+        old.seen_at = datetime.now(UTC) - timedelta(hours=3)
+        assert pipeline.gone(old) is True
+        assert pipeline.gone(kwork("3", "Только что увиденный")) is False
+        old.platform = "flru"
+        assert pipeline.gone(old) is False  # FL.ru не читалась — заказ не считаем закрытым
+    finally:
+        await db.close()
+
+
+# --- «📚 Заказы» ---
+
+async def test_orders_list_shows_only_what_exchanges_list_now(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        now = datetime.now(UTC)
+        await keep(db, kwork("1", "Свежий, ещё не показанный"), now)
+        await keep(db, kwork("2", "Закрытый"), now - timedelta(hours=3))
+        await db.mark_delivered(1, [("kwork", "2")])
+        await keep(db, kwork("3", "Отсеянный фильтрами"), now, status="skipped")
+        await keep(db, kwork("4", "Скрытый владельцем"), now)
+        await db.kv_set("hidden:1", [["kwork", "4"]])
+        flru_old = _order(platform="flru", external_id="5", title="FL.ru давно не читалась", url="https://www.fl.ru/projects/5/")
+        await keep(db, flru_old, now - timedelta(hours=3))
+        await db.mark_delivered(1, [("flru", "5")])
+
+        ask, shown = message(1)
+        await app.cmd_orders(ask)
+        assert len(app.bot.messages) == 1  # список ушёл, а не «заказов нет»
+        chat, text, _ = app.bot.messages[0]
+        assert chat == 1 and "Заказы — открыты сейчас" in text and "стр. 1/1" in text
+        assert "Свежий, ещё не показанный" in text and "FL.ru давно не читалась" in text
+        assert "Закрытый" not in text and "Отсеянный" not in text and "Скрытый" not in text
+        assert shown == []
+        # список послали — заказ показан, дайджестом его повторять не нужно; скрытый тоже не приедет
+        assert await app.deliver() == 0
+        assert len(app.bot.messages) == 1 and await db.undelivered(1, 6) == []
+    finally:
+        await db.close()
+
+
+async def test_feed_orders_older_than_a_day_are_not_listed(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        now = datetime.now(UTC)
+        app.pipeline.seen_ok = {"flru": now}
+        today = _order(platform="flru", external_id="7", title="Сегодняшний", url="https://www.fl.ru/projects/7/")
+        today.published_at = now - timedelta(hours=5)
+        old = _order(platform="flru", external_id="8", title="Вчерашний", url="https://www.fl.ru/projects/8/")
+        old.published_at = now - timedelta(hours=30)
+        await keep(db, today, now)
+        await keep(db, old, now)  # лента держит и закрытые: в выдаче он ещё есть
+        await app.cmd_orders(message(1)[0])
+        text = app.bot.texts(1)[-1]
+        assert "Сегодняшний" in text and "Вчерашний" not in text
+    finally:
+        await db.close()
+
+
+async def test_paused_notifications_are_explained_in_the_orders_list(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        now = datetime.now(UTC)
+        await keep(db, kwork("1", "Первый"), now)
+        await keep(db, kwork("2", "Второй"), now)
+        await app.cmd_orders(message(1)[0])
+        assert PAUSED_NOTE not in app.bot.texts(1)[-1]
+        await db.kv_set("user_mode:1", "muted")
+        await app.cmd_orders(message(1)[0])
+        assert PAUSED_NOTE in app.bot.texts(1)[-1]
+    finally:
+        await db.close()
+
+
+async def test_scan_button_shows_the_list_to_a_paused_user(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        now = datetime.now(UTC)
+        await keep(db, kwork("1", "Первый"), now)
+        await keep(db, kwork("2", "Второй"), now)
+        await db.kv_set("user_mode:1", "muted")
+        answers: list[str] = []
+
+        class Notice:
+            async def edit_text(self, text: str, reply_markup=None) -> None:
+                answers.append(text)
+
+        async def answer(text: str, reply_markup=None) -> Notice:
+            answers.append(text)
+            return Notice()
+
+        async def scan() -> ScanStats:
+            return ScanStats()
+
+        app.run_scan = scan
+        await app.cmd_scan(SimpleNamespace(chat=SimpleNamespace(id=1), answer=answer))
+        assert "Готово" in answers[-1]
+        # дайджест на паузе не приходит — открытые заказы показываем сразу списком
+        _, text, _ = app.bot.messages[-1]
+        assert "Заказы — открыты сейчас" in text and "Первый" in text and PAUSED_NOTE in text
+    finally:
+        await db.close()
+
+
+async def test_no_live_orders_is_said_plainly(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        await keep(db, kwork("1", "Вчера закрылся"), datetime.now(UTC) - timedelta(hours=25))
+        ask, shown = message(1)
+        await app.cmd_orders(ask)
+        assert "Открытых заказов сейчас нет" in shown[-1][0]
+    finally:
+        await db.close()
+
+
+# --- дайджесты и карточки ---
+
+async def test_digest_does_not_deliver_closed_orders(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        now = datetime.now(UTC)
+        await keep(db, kwork("1", "Ещё открыт"), now)
+        await keep(db, kwork("2", "Уже закрыт"), now - timedelta(hours=3))
+        assert await app.deliver() == 1
+        assert "Ещё открыт" in app.bot.texts(1)[-1] and "Уже закрыт" not in app.bot.texts(1)[-1]
+        assert await db.undelivered(1, 6) == []  # закрытый больше не ждёт своей очереди
+    finally:
+        await db.close()
+
+
+async def test_closed_order_card_warns_and_refuses_a_new_reply(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        order = kwork("1", "ТГ бот")
+        order.description = "Нужен бот, который присылает прогноз погоды."
+        await keep(db, order, datetime.now(UTC) - timedelta(hours=3))
+        await db.save_proposal("kwork", "1", "Готовый отклик", persona_key="1")
+
+        click = FakeCallback(1, "draft:kwork:1")
+        await app.cb_draft(click)
+        assert "закрыт" in click.answers[-1]  # модель не звали, отклик не пишется
+        click = FakeCallback(1, "card:kwork:1")
+        await app.cb_card(click)
+        _, text, markup = app.bot.messages[-1]
+        assert GONE_NOTE in text and "прогноз погоды" in text and "Готовый отклик" not in text
+        pressed = [data for data in callbacks(markup) if data]
+        assert "run:kwork:1" in pressed and "hide:kwork:1" in pressed  # работу ещё могут взять
+        assert not any(data.startswith(("draft:", "send:", "text:", "redo:")) for data in pressed)
+    finally:
+        await db.close()
+
+
+def test_closed_card_keeps_the_task_text_and_the_job_button():
+    item = Processed(_order(title="Парсер"), Verdict(True), Assessment(can_execute=True, proposal="Черновик"))
+    text = order_card(item, markup=True, gone=True)
+    assert GONE_NOTE in text and "Нужен парсинг каталога" in text and "Черновик" not in text
+    pressed = [
+        data
+        for data in callbacks(card_keyboard(item, drafted=True, can_send=True, gone=True))
+        if data  # у кнопки-ссылки на заказ данных нет
+    ]
+    assert pressed == ["noop", "run:kwork:1", "hide:kwork:1"]
+
+
+def test_list_header_takes_its_own_title_and_note():
+    item = Processed(_order(title="Парсер"), Verdict(True))
+    text = digest_page([item], 0, 1, title="📚 <b>Заказы — открыты сейчас</b>", note=PAUSED_NOTE)
+    assert "Заказы — открыты сейчас" in text and PAUSED_NOTE in text and "стр. 1/1" in text
+    assert "📡" not in text
+    assert "📡" in digest_page([item], 0, 1)  # обычный дайджест скана — как раньше
+
+
+# --- Freelancer.com ---
+
+FREELANCER_CARD = """
+<div class="JobSearchCard-item "><div class="JobSearchCard-item-inner" data-project-card="true">
+<a href="/projects/python/build-a-telegram-bot" class="JobSearchCard-primary-heading-link">
+Build a Telegram bot </a>
+<span class="JobSearchCard-primary-heading-days">7 days left</span>
+<p class="JobSearchCard-primary-description">I need a bot that pings me daily about the weather.</p>
+<div class="JobSearchCard-primary-price">$ 150 </div>
+<div class="JobSearchCard-primary-footer-day">12 bids</div>
+</div></div>
+<div id="project-list-bottom"></div>
+"""
+
+
+def test_freelancer_days_left_is_not_mistaken_for_the_age_of_the_order():
+    (order,) = parse_page(FREELANCER_CARD)
+    assert order.title == "Build a Telegram bot" and order.budget_min == 150
+    assert order.published_at is None  # «осталось 7 дней» — не «опубликовано 7 дней назад»
+    assert order.raw == {"days_left": 7, "offers": 12}
+    verdict = FilterEngine(load_config(SETTINGS_PATH).filters).check(order)
+    assert "старше" not in verdict.reason  # по возрасту больше не отсекается

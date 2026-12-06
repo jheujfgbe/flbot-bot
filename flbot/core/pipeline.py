@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from flbot.core.filters import FilterEngine, Verdict
 from flbot.core.persona import Persona
@@ -50,12 +50,15 @@ class Processed:
         }
 
     @classmethod
-    def from_row(cls, row: dict) -> Processed:
-        """Восстанавливает решение по строке базы: для показа другому пользователю."""
+    def from_row(cls, row: dict, order: Order | None = None) -> Processed:
+        """Восстанавливает решение по строке базы: для показа другому пользователю.
+
+        order — уже собранный из этой же строки заказ, если он есть под рукой.
+        """
         data = json.loads(row["decision"] or "{}")
         verdict = Verdict(True, "", data.get("rule_risk") or "medium", (), data.get("in_scope", True))
         return cls(
-            order=order_from_row(row),
+            order=order or order_from_row(row),
             verdict=verdict,
             assessment=Assessment.from_dict(data["assessment"]) if data.get("assessment") else None,
             note=data.get("note"),
@@ -69,17 +72,30 @@ def platform_title(order: Order) -> str:
     return PLATFORM_TITLES.get(order.platform, order.platform)
 
 
-def _when_text(order: Order) -> str:
-    """Сколько заказ ещё висит; у Kwork это пишут прямо в карточке."""
+def _left_text(order: Order) -> str:
+    """Сколько заказ ещё висит; у Kwork и Freelancer это пишут прямо в карточке."""
     minutes_left = order.raw.get("minutes_left")
     if minutes_left is not None:
         return f"ещё ~{max(1, round(minutes_left / 60))} ч"
+    days_left = order.raw.get("days_left")
+    if days_left is not None:
+        return f"ещё {days_left} дн."
     moment = order.published_at
     return f"{moment.astimezone():%d.%m %H:%M}" if moment else ""
 
 
-def order_card(processed: Processed, markup: bool = False) -> str:
-    """Карточка заказа. markup=True — HTML для Telegram, иначе чистый текст."""
+GONE_NOTE = (
+    "⛔ Заказ пропал из выдачи биржи — закрыт или исполнителя нашли. Новый отклик уже поздно; "
+    "если заказчик выбрал тебя — «🛠 Выполнить ТЗ» работает."
+)
+
+
+def order_card(processed: Processed, markup: bool = False, gone: bool = False) -> str:
+    """Карточка заказа. markup=True — HTML для Telegram, иначе чистый текст.
+
+    gone — биржа больше не показывает заказ: говорим об этом сразу, а ТЗ оставляем —
+    по нему ещё могут работать.
+    """
     order, assessment = processed.order, processed.assessment
     esc = html.escape if markup else (lambda text: text)
     title = esc(order.title)
@@ -90,7 +106,7 @@ def order_card(processed: Processed, markup: bool = False) -> str:
     offers = order.raw.get("offers")
     if offers is not None:
         head.append(f"👥 откл. {offers}")
-    when = _when_text(order)
+    when = _left_text(order)
     if when:
         head.append(f"⏳ {when}")
     lines = [title, " · ".join(head)]
@@ -98,6 +114,8 @@ def order_card(processed: Processed, markup: bool = False) -> str:
         lines.append(f"🏷 {esc(order.category)}")
     if not markup and order.url:
         lines.append(order.url)
+    if gone:
+        lines.append(esc(GONE_NOTE))
     if order.description:
         # Текст заказа: по нему решают, браться ли. Длинное обрезаем — карточка должна влезть.
         text = esc(order.description[:DESCRIPTION_PREVIEW])
@@ -105,6 +123,8 @@ def order_card(processed: Processed, markup: bool = False) -> str:
             f"\n📄 <b>ТЗ</b>\n<blockquote expandable>{text}</blockquote>" if markup else f"\nТЗ:\n{text}"
         )  # noqa: E501
 
+    if gone:
+        return "\n".join(lines)
     if not processed.verdict.ok:
         return "\n".join([*lines, f"\n⛔ {esc(processed.verdict.reason)}"])
     if processed.declined:
@@ -142,6 +162,9 @@ def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
     minutes_left = order.raw.get("minutes_left")
     if minutes_left is not None:
         head.append(f"⏳ ~{max(1, round(minutes_left / 60))} ч")
+    days_left = order.raw.get("days_left")
+    if days_left is not None:
+        head.append(f"⏳ {days_left} дн.")
     line = f"{number}. <b>{esc(order.title[:80])}</b>\n   {' · '.join(head)}"
     if assessment is not None:
         line += (
@@ -158,12 +181,19 @@ def split_pages(items: list[Processed], page_size: int = 8) -> list[list[Process
     return pages
 
 
-def digest_page(items: list[Processed], page: int, pages: int, start: int = 1) -> str:
-    """Текст одной страницы дайджеста: заголовок со счётчиком и строки заказов."""
+def digest_page(
+    items: list[Processed], page: int, pages: int, start: int = 1, title: str = "", note: str = ""
+) -> str:
+    """Текст одной страницы: заголовок со счётчиком и строки заказов.
+
+    title — свой заголовок вместо «📡 Заказы — время» (у «📚 Заказы» — «открыты сейчас»);
+    note — строка под заголовком, например про паузу уведомлений.
+    """
     now = datetime.now().astimezone()
     header = (
-        f"📡 <b>Заказы — {now:%d.%m %H:%M}</b> · стр. {page + 1}/{pages}\n"
-        "👇 «✍️ N» — отклик на заказ N · «🔗» — открыть на бирже\n\n"
+        f"{title or f'📡 <b>Заказы — {now:%d.%m %H:%M}</b>'} · стр. {page + 1}/{pages}\n"
+        + (f"{note}\n" if note else "")
+        + "👇 «✍️ N» — отклик на заказ N · «🔗» — открыть на бирже\n\n"
     )
     body = "\n\n".join(digest_line(item, start + offset, markup=True) for offset, item in enumerate(items))
     return header + body
@@ -182,6 +212,24 @@ class Pipeline:
         self.db = db
         self.filters = filters
         self.chain = chain
+        self.seen_ok: dict[str, datetime] = {}  # биржа → когда её в последний раз удалось прочитать
+
+    def gone(self, order: Order) -> bool:
+        """Заказ пропал из выдачи биржи: закрыт или исполнителя нашли — откликываться поздно."""
+        return order.gone(self.seen_ok.get(order.platform))
+
+    def outdated(self, order: Order) -> bool:
+        """Заказ старше суток с даты публикации — тот же предел, что действует при отборе.
+
+        Лента FL.ru держит заказ и после того, как он закрылся, поэтому для бирж с датой
+        публикации свежесть считают по дате, а не только по присутствию в ленте.
+        """
+        hours = self.filters.rules.max_age_hours
+        if not order.published_at or not hours:
+            return False
+        published = order.published_at
+        published = published if published.tzinfo else published.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - published).total_seconds() > hours * 3600
 
     async def pending(self, registry, limit: int = 60) -> list[Order]:
         """Свежие заказы с бирж плюс те, что не успели обработать в прошлый круг.
@@ -190,6 +238,12 @@ class Pipeline:
         а шансы выше там, где конкуренция меньше.
         """
         await self.db.add_orders(await registry.fetch_orders())
+        # Не прочитавшаяся биржа время не обновляет: у её заказов «давно не видели» ничего не значит.
+        self.seen_ok = {
+            platform: datetime.now(UTC)
+            for platform, status in getattr(registry, "statuses", {}).items()
+            if status.error is None
+        }
         pending = await self.db.pending_orders(limit)
         pending.sort(key=priority)
         return pending

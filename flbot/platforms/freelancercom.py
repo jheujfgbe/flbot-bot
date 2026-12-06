@@ -1,15 +1,15 @@
 """Freelancer.com: мировая биржа, читается без входа.
 
 Карточки — .JobSearchCard-item: заголовок-ссылка /projects/<категория>/<slug>,
-описание, бюджет в USD, число заявок и «N days left». Заказы на английском;
-отклик пишется на языке заказа. Отправка — только руками, поэтому бот лишь готовит текст.
+описание, бюджет в USD, число заявок и «N days left» (сколько ещё принимаются заявки).
+Заказы на английском; отклик пишется на языке заказа. Отправка — только руками,
+поэтому бот лишь готовит текст.
 """
 
 from __future__ import annotations
 
 import html as html_mod
 import re
-from datetime import UTC, datetime, timedelta
 
 from flbot.models import Order
 from flbot.platforms.base import PlatformAdapter
@@ -40,7 +40,6 @@ def _money(raw: str) -> float | None:
 
 def parse_page(page: str) -> list[Order]:
     orders: list[Order] = []
-    now = datetime.now(UTC)
     for match in _BLOCK.finditer(page):
         block = match.group(0)
         link = _LINK.search(block)
@@ -50,26 +49,27 @@ def parse_page(page: str) -> list[Order]:
         budget = _BUDGET.search(block)
         low = _money(budget.group("lo")) if budget else None
         high = _money(budget.group("hi")) if budget and budget.group("hi") else low
-        offers = _OFFERS.search(block)
-        left = _LEFT.search(block)
-        published = now - timedelta(days=int(left.group("n"))) if left else None
-        orders.append(
-            Order(
-                platform=FreelancerAdapter.id,
-                external_id=link.group(2),
-                title=_strip(link.group(3))[:200],
-                description=_strip(description.group(1)) if description else "",
-                url=f"https://www.freelancer.com{link.group(1)}",
-                budget_min=low,
-                budget_max=high,
-                currency="USD" if low is not None else None,
-                category=link.group(1).split("/")[2],
-                client_name="",
-                published_at=published,
-                free_to_reply=True,
-                raw={"offers": int(offers.group("n"))} if offers else {},
-            )
+    offers = _OFFERS.search(block)
+    left = _LEFT.search(block)
+    # «N days left» — сколько ещё принимаются заявки, а не возраст заказа: новый проект открыт
+    # семь дней. Даты публикации в списке нет — живость заказа покажет его присутствие в выдаче.
+    meta = {key: int(found.group("n")) for key, found in (("offers", offers), ("days_left", left)) if found}
+    orders.append(
+        Order(
+            platform=FreelancerAdapter.id,
+            external_id=link.group(2),
+            title=_strip(link.group(3))[:200],
+            description=_strip(description.group(1)) if description else "",
+            url=f"https://www.freelancer.com{link.group(1)}",
+            budget_min=low,
+            budget_max=high,
+            currency="USD" if low is not None else None,
+            category=link.group(1).split("/")[2],
+            client_name="",
+            free_to_reply=True,
+            raw=meta,
         )
+    )
     return orders
 
 

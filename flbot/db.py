@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS orders (
     client_name    TEXT NOT NULL DEFAULT '',
     published_at   TEXT,
     fetched_at     TEXT NOT NULL,
+    seen_at        TEXT NOT NULL DEFAULT '',
     is_vacancy     INTEGER NOT NULL DEFAULT 0,
     free_to_reply  INTEGER,
     status         TEXT NOT NULL DEFAULT 'new',
@@ -76,19 +77,22 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("orders", "decision", "TEXT NOT NULL DEFAULT ''"),  # JSON: оценка модели, причина отказа
     ("orders", "decided_at", "TEXT NOT NULL DEFAULT ''"),  # когда модель решила показывать
     ("orders", "taken_at", "TEXT NOT NULL DEFAULT ''"),  # заказ взят в работу
+    ("orders", "seen_at", "TEXT NOT NULL DEFAULT ''"),  # когда биржа показывала заказ в последний раз
     ("proposals", "persona_key", "TEXT NOT NULL DEFAULT ''"),  # для чьей анкеты написан черновик
     ("jobs", "started_at", "TEXT NOT NULL DEFAULT ''"),
 )
 
 ORDER_COLUMNS = (
     "platform, external_id, url, title, description, budget_min, budget_max, currency, "
-    "category, tags, client_name, published_at, fetched_at, is_vacancy, free_to_reply, status, raw"
+    "category, tags, client_name, published_at, fetched_at, seen_at, is_vacancy, free_to_reply, "
+    "status, raw"
 )
 
 # Уже знакомый заказ обновляется свежими данными (категория, число откликов), но его статус
-# остаётся прежним: решённое не решается повторно.
+# остаётся прежним: решённое не решается повторно. fetched_at — первое знакомство — не меняется,
+# seen_at — «биржа показывает заказ прямо сейчас» — обновляется каждым кругом.
 UPSERT_ORDER = f"""
-INSERT INTO orders ({ORDER_COLUMNS}) VALUES ({", ".join("?" * 17)})
+INSERT INTO orders ({ORDER_COLUMNS}) VALUES ({", ".join("?" * 18)})
 ON CONFLICT(platform, external_id) DO UPDATE SET
     url = excluded.url,
     title = excluded.title,
@@ -100,6 +104,7 @@ ON CONFLICT(platform, external_id) DO UPDATE SET
     tags = excluded.tags,
     client_name = excluded.client_name,
     published_at = excluded.published_at,
+    seen_at = excluded.seen_at,
     is_vacancy = excluded.is_vacancy,
     free_to_reply = excluded.free_to_reply,
     raw = excluded.raw
@@ -137,6 +142,9 @@ class Database:
             info = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
             if column not in {row["name"] for row in info}:
                 await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # Заказы, заведённые до появления seen_at, видели в последний раз при первом знакомстве:
+        # так закрытые сразу считаются пропавшими, а живые обновятся первым же кругом скана.
+        await conn.execute("UPDATE orders SET seen_at = fetched_at WHERE seen_at = ''")
 
     async def close(self) -> None:
         await self.conn.close()
@@ -145,9 +153,11 @@ class Database:
 
     async def add_orders(self, orders: list[Order]) -> list[Order]:
         """Сохраняет заказы. Знакомые обновляет свежими данными, статус не трогает."""
+        now = datetime.now(UTC)
         for order in orders:
             if order.fetched_at is None:
-                order.fetched_at = datetime.now(UTC)
+                order.fetched_at = now
+            order.seen_at = now  # биржа показывает заказ прямо сейчас
             await self.conn.execute(UPSERT_ORDER, _order_row(order))
         await self.conn.commit()
         return orders
@@ -242,15 +252,18 @@ class Database:
         cursor = await self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE chat_id = ?", (chat_id,))
         return int((await cursor.fetchone())[0])
 
-    async def delivered_orders(self, chat_id: int, limit: int = 60) -> list[dict]:
-        """Заказы, уже показанные этому пользователю, свежие вперёд — для «📚 Заказы»."""
+    async def current_orders(self, chat_id: int, limit: int = 200) -> list[dict]:
+        """Отобранные за последние трое суток заказы — живые среди них отберёт бот по выдаче биржи.
+
+        Вместе с заказом — пометка delivered: показывали ли его этому пользователю раньше.
+        """
+        since = datetime.now(UTC) - timedelta(hours=72)
         cursor = await self.conn.execute(
-            "SELECT o.* FROM orders o "
-            "JOIN deliveries d ON d.platform = o.platform AND d.external_id = o.external_id "
-            "AND d.chat_id = ? "
-            "WHERE o.status IN ('passed', 'sent', 'replied') "
+            "SELECT o.*, EXISTS(SELECT 1 FROM deliveries d WHERE d.platform = o.platform "
+            "AND d.external_id = o.external_id AND d.chat_id = ?) AS delivered "
+            "FROM orders o WHERE o.status IN ('passed', 'sent', 'replied') AND o.decided_at >= ? "
             "ORDER BY o.decided_at DESC LIMIT ?",
-            (chat_id, limit),
+            (chat_id, since.isoformat(timespec="seconds"), limit),
         )
         return [dict(row) for row in await cursor.fetchall()]
 
@@ -407,6 +420,7 @@ def _order_row(order: Order) -> tuple:
         order.client_name,
         order.published_at.isoformat() if order.published_at else None,
         (order.fetched_at or datetime.now(UTC)).isoformat(timespec="seconds"),
+        (order.seen_at or datetime.now(UTC)).isoformat(timespec="seconds"),
         int(order.is_vacancy),
         None if order.free_to_reply is None else int(order.free_to_reply),
         "new",
@@ -430,6 +444,7 @@ def order_from_row(row: aiosqlite.Row | dict) -> Order:
         client_name=row["client_name"],
         published_at=datetime.fromisoformat(row["published_at"]) if row["published_at"] else None,
         fetched_at=datetime.fromisoformat(row["fetched_at"]) if row["fetched_at"] else None,
+        seen_at=datetime.fromisoformat(row["seen_at"]) if row["seen_at"] else None,
         is_vacancy=bool(row["is_vacancy"]),
         free_to_reply=None if row["free_to_reply"] is None else bool(row["free_to_reply"]),
         raw=json.loads(row["raw"] or "{}"),

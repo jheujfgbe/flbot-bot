@@ -48,7 +48,7 @@ from flbot.core.pipeline import (
     priority,
     split_pages,
 )
-from flbot.db import Database
+from flbot.db import Database, order_from_row
 from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.proposal import Assessment, assess_and_propose
 from flbot.executor.runner import JobRunner, brief_file
@@ -148,6 +148,7 @@ HANDOUT_CAPTION = (
     "бота. Пароль от биржи знает только биржа, бот его не видит."
 )
 MAX_DELIVERY_FAILS = 3  # неудач подряд, после которых заказы чату помечают отправленными
+CLOSED_ANSWER = "Заказ уже закрыт на бирже — откликываться поздно"
 MAX_ARCHIVE_MB = 45  # лимит Telegram на документ — 50 МБ
 KEEP_DIGESTS = 30  # сколько списков заказов помнят страницы для листания
 
@@ -456,6 +457,8 @@ class BotApp:
             "❓ <b>Как пользоваться</b>\n\n"
             "🔍 <b>Сканировать</b> — собрать заказы со всех бирж прямо сейчас. Дальше бот "
             "ходит по биржам сам каждые 4–5 минут.\n"
+            "📚 <b>Заказы</b> — что открыто на биржах прямо сейчас: закрытые и старше суток "
+            "бот убирает из списка сам.\n"
             "📊 <b>Статус</b> — режим, модель, сколько заказов показано, живы ли биржи.\n"
             "🌐 <b>Биржи</b> — вход на биржи от твоего имени. Бот пришлёт установщик для "
             "компьютера: запусти его, войди в открывшемся окне браузера, полученный файл "
@@ -990,6 +993,9 @@ class BotApp:
         except Exception:  # noqa: BLE001 — не редактируем, а шлём итог новым сообщением
             log.warning("не обновилось сообщение о сканировании — шлю итог отдельно")
             await message.answer(text, reply_markup=self.menu(chat_id))
+        if await self.user_notify_mode(chat_id) == "muted":
+            # На паузе дайджест не придёт — открытые заказы показываем сразу списком.
+            await self.show_live_orders(chat_id, message.answer)
 
     async def run_scan(self) -> ScanStats:
         """Один круг: биржи → отбор → авто-режим → раздача списков пользователям."""
@@ -1165,8 +1171,8 @@ class BotApp:
             "📥 <b>Все заказы</b> — дайджест по каждому кругу скана.\n"
             "⭐ <b>Только лучшие</b> — заказы, к которым уже есть отклик (⭐ от 6, "
             "ясное ТЗ).\n"
-            "🔕 <b>Пауза</b> — ничего не присылать; свежие заказы накопятся и приедут, "
-            "когда вернёшь «Все» или «Лучшие».",
+            "🔕 <b>Пауза</b> — ничего не присылать. Открытые заказы — по кнопке «📚 Заказы»; "
+            "в дайджест они вернутся, когда включишь «Все» или «Лучшие».",
             reply_markup=notify_keyboard(mode),
         )
 
@@ -1193,6 +1199,23 @@ class BotApp:
             if await self.user_notify_mode(chat_id) == "muted":
                 continue  # личная пауза: заказы остаются копиться
             rows = await self.db.undelivered(chat_id, self.config.deliver_hours)
+            if not rows:
+                continue
+            # За время паузы или перегрузки модели заказ мог закрыться, а пользователь мог его
+            # скрыть: мёртвые ссылки не шлём, а помечаем как показанные — иначе они будут ждать
+            # в очереди до конца окна выдачи.
+            hidden = {tuple(key) for key in await self.db.kv_get(f"hidden:{chat_id}", [])}
+            alive, skipped = [], []
+            for row in rows:
+                order = order_from_row(row)
+                key = (order.platform, order.external_id)
+                stale = key in hidden or self.pipeline.gone(order) or self.pipeline.outdated(order)
+                (skipped if stale else alive).append(row)
+            if skipped:
+                await self.db.mark_delivered(
+                    chat_id, [(row["platform"], row["external_id"]) for row in skipped]
+                )
+            rows = alive
             if not rows:
                 continue
             keys = [(row["platform"], row["external_id"]) for row in rows]
@@ -1226,8 +1249,14 @@ class BotApp:
             keys.add(f"{platform}:{external_id}")
         return keys
 
-    async def send_digest(self, chat_id: int, items: list[Processed]) -> None:
-        """Один заказ — полной карточкой, несколько — списком со страницами."""
+    async def send_digest(
+        self, chat_id: int, items: list[Processed], title: str = "", note: str = ""
+    ) -> None:
+        """Один заказ — полной карточкой, несколько — списком со страницами.
+
+        title и note — свой заголовок и строка под ним (у «📚 Заказы» — «открыты сейчас» и
+        напоминание про паузу уведомлений); по умолчанию — «📡 Заказы — время».
+        """
         items = sorted(items, key=lambda item: priority(item.order))
         if len(items) == 1:
             item = items[0]
@@ -1238,7 +1267,12 @@ class BotApp:
             )
             return
         digest_id = uuid.uuid4().hex[:8]
-        self._pages[digest_id] = {"chat": chat_id, "pages": split_pages(items, PAGE_SIZE)}
+        self._pages[digest_id] = {
+            "chat": chat_id,
+            "pages": split_pages(items, PAGE_SIZE),
+            "title": title,
+            "note": note,
+        }
         while len(self._pages) > KEEP_DIGESTS:
             self._pages.pop(next(iter(self._pages)))
         await self._send_page(digest_id, 0)
@@ -1251,7 +1285,14 @@ class BotApp:
         items = pages[page]
         start = sum(len(chunk) for chunk in pages[:page])
         return (
-            digest_page(items, page, len(pages), start),
+            digest_page(
+                items,
+                page,
+                len(pages),
+                start,
+                title=digest.get("title", ""),
+                note=digest.get("note", ""),
+            ),
             digest_keyboard(
                 digest_id,
                 page,
@@ -1277,7 +1318,7 @@ class BotApp:
             return
         digest = self._pages.get(parts[1])
         if parts[2] == "stay" or digest is None:
-            await callback.answer("Список устарел — нажмите «🔍 Сканировать»" if digest is None else "")
+            await callback.answer("Список устарел — открой «📚 Заказы»" if digest is None else "")
             return
         rendered = await self.render_page(parts[1], int(parts[2]))
         if (
@@ -1341,7 +1382,7 @@ class BotApp:
         await callback.answer()
         await self.bot.send_message(
             chat_id,
-            order_card(item, markup=True),
+            order_card(item, markup=True, gone=self.pipeline.gone(item.order)),
             reply_markup=await self.card_buttons(item, chat_id),
         )
 
@@ -1371,23 +1412,54 @@ class BotApp:
         await callback.answer()
         await self.bot.send_message(chat_id, stored["text"])
 
-    async def cmd_orders(self, message: Message) -> None:
-        """📚 Заказы: все показанные заказы списком со страницами — без листания чата."""
-        chat_id = message.chat.id
+    async def live_orders(self, chat_id: int, limit: int = 60) -> list[Processed]:
+        """Отобранные заказы, которые биржи показывают прямо сейчас, — свежие вперёд.
+
+        Мёртвые — закрытые или с найденным исполнителем — и старше суток с даты публикации
+        в список не попадают: иначе половина ссылок ведёт в никуда. Скрытые тоже не попадают.
+        """
         hidden = {tuple(key) for key in await self.db.kv_get(f"hidden:{chat_id}", [])}
-        rows = [
-            row
-            for row in await self.db.delivered_orders(chat_id, limit=60)
-            if (row["platform"], row["external_id"]) not in hidden
-        ]
-        if not rows:
-            await message.answer(
-                "📚 Заказов пока нет. Нажми «🔍 Сканировать» — соберу свежие.",
+        items: list[Processed] = []
+        for row in await self.db.current_orders(chat_id, limit=limit * 4):
+            order = order_from_row(row)
+            key = (order.platform, order.external_id)
+            if key in hidden or self.pipeline.gone(order) or self.pipeline.outdated(order):
+                continue
+            items.append(Processed.from_row(row, order=order))
+            if len(items) >= limit:
+                break
+        return items
+
+    async def show_live_orders(self, chat_id: int, answer) -> None:
+        """Прислать список открытых сейчас заказов; если таких нет — сказать об этом коротко."""
+        items = await self.live_orders(chat_id)
+        if not items:
+            await answer(
+                "📚 Открытых заказов сейчас нет. Бот смотрит биржи каждые 4–5 минут — нажми "
+                "«🔍 Сканировать» или загляни чуть позже.",
                 reply_markup=self.menu(chat_id),
             )
             return
-        items = [Processed.from_row(row) for row in rows]
-        await self.send_digest(chat_id, items)
+        muted = await self.user_notify_mode(chat_id) == "muted"
+        await self.send_digest(
+            chat_id,
+            items,
+            title="📚 <b>Заказы — открыты сейчас</b>",
+            note=(
+                "🔕 Уведомления на паузе: заказы приходят только сюда, по кнопке. "
+                "Вернуть — 🔔 Уведомления."
+                if muted
+                else ""
+            ),
+        )
+        # Список послали — заказы показаны: те же самые не должны приехать ещё и дайджестом.
+        await self.db.mark_delivered(
+            chat_id, [(item.order.platform, item.order.external_id) for item in items]
+        )
+
+    async def cmd_orders(self, message: Message) -> None:
+        """📚 Заказы: что открыто на биржах прямо сейчас — списком со страницами."""
+        await self.show_live_orders(message.chat.id, message.answer)
 
     async def cb_draft(self, callback: CallbackQuery) -> None:
         """Кнопка «отклик»: задание, готовый текст и кнопки «выполнить» и «открыть»."""
@@ -1396,6 +1468,9 @@ class BotApp:
         order = await self.db.get_order(platform, external_id)
         if order is None:
             await callback.answer("Заказ уже не найден", show_alert=True)
+            return
+        if self.pipeline.gone(order):
+            await callback.answer(CLOSED_ANSWER, show_alert=True)
             return
         persona = await self.persona(chat_id)
         if not persona.filled:
@@ -1426,6 +1501,7 @@ class BotApp:
             drafted=drafted,
             can_send=await self.can_send(item.order.platform, chat_id),
             already_sent=already_sent,
+            gone=self.pipeline.gone(item.order),
         )
 
     # --- работы (выполнение ТЗ) ---
@@ -1701,6 +1777,9 @@ class BotApp:
         order = await self.db.get_order(platform, external_id)
         if order is None:
             await callback.answer("Заказ уже не найден", show_alert=True)
+            return
+        if self.pipeline.gone(order):
+            await callback.answer(CLOSED_ANSWER, show_alert=True)
             return
         if (platform, external_id) in await self.replied_keys(chat_id):
             await callback.answer("Отклик по этому заказу уже отправлен", show_alert=True)

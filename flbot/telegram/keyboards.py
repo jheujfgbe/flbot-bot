@@ -154,11 +154,15 @@ def card_keyboard(
     drafted: bool,
     can_send: bool = False,
     already_sent: bool = False,
+    gone: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Кнопки полной карточки заказа."""
+    """Кнопки полной карточки заказа. gone — биржа заказ больше не показывает: новый отклик поздно,
+    а «Выполнить ТЗ» остаётся: заказ закрывается и тогда, когда заказчик выбрал этого исполнителя."""
     key = order_key(item)
     rows = []
-    if already_sent:
+    if gone:
+        rows.append([InlineKeyboardButton(text="⛔ Отклик уже поздно — заказ закрыт", callback_data="noop")])
+    elif already_sent:
         rows.append([InlineKeyboardButton(text="✅ Отклик уже отправлен", callback_data="noop")])
     else:
         if not drafted:

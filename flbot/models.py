@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 CURRENCY_SYMBOLS = {"RUB": "₽", "USD": "$", "EUR": "€", "BYN": "Br", "KZT": "₸"}
+
+# Сколько времени заказ считается живым после того, как биржа показывала его в последний раз.
+# Биржи убирают из выдачи закрытые заказы и те, где нашли исполнителя; круг скана идёт 4–5 минут,
+# часа хватает с запасом на перезапуск бота и одну-две неудачные загрузки каталога.
+LIVE_WINDOW_SEC = 60 * 60
 
 
 class Order(BaseModel):
@@ -27,10 +32,24 @@ class Order(BaseModel):
     published_at: datetime | None = None
     # Когда заказ впервые увидели: у Kwork нет даты публикации, сортируем по этому времени.
     fetched_at: datetime | None = None
+    # Когда заказ в последний раз видели в выдаче биржи. fetched_at — первое знакомство, это —
+    # свежесть: заказ пропал из выдачи — значит, закрыт или исполнителя нашли.
+    seen_at: datetime | None = None
     is_vacancy: bool = False
     # None — адаптер не знает; иначе — бесплатен ли отклик для аккаунта без платного статуса.
     free_to_reply: bool | None = None
     raw: dict[str, Any] = Field(default_factory=dict, repr=False)
+
+    def gone(self, seen_ok: datetime | None) -> bool:
+        """Биржа перестала показывать заказ — откликаться поздно.
+
+        seen_ok — когда биржу в последний раз удалось прочитать; None — не читалась, и тогда
+        «давно не видели» ничего не значит.
+        """
+        if self.seen_at is None or seen_ok is None:
+            return False
+        last = self.seen_at if self.seen_at.tzinfo else self.seen_at.replace(tzinfo=UTC)
+        return (seen_ok - last).total_seconds() > LIVE_WINDOW_SEC
 
     @property
     def key(self) -> str:
