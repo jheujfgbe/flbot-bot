@@ -233,16 +233,35 @@ def form_page() -> FakePage:
             browser.TITLE_EDITOR: [element()],
             browser.PRICE_FIELD: [element(placeholder="2 000 - 30 000")],
             browser.DEADLINE_TOGGLE: [element("")],
-            browser.DEADLINE_OPTION: [element(label) for label in browser.DEADLINES.values()],
+            browser.DEADLINE_OPTION: [element(label, visible=False) for label in browser.DEADLINES.values()],
             CHOSEN: [element(value="")],
             "button": [element("Предложить услугу"), element("Окей!"), element("Предложить")],
         },
     )
 
 
+# Что Kwork кладёт в поле срока, когда в списке выбрано «2 недели» и т. п.
+STORED_AS = {"2 недели": "14 дней", "3 недели": "21 день", "1 месяц": "30 дней", "2 месяца": "60 дней"}
+
+
 def kwork_shows_the_choice(page: FakePage) -> None:
-    # выбранный срок Kwork кладёт в отдельное поле внутри списка — текстом его не прочесть
-    page.hooks[browser.DEADLINE_OPTION] = lambda text: page.elements[CHOSEN][0].update(value=text)
+    """Список срока закрыт; клик по нему открывает варианты, клик по открытому — закрывает.
+    Выбранный срок Kwork кладёт в отдельное поле — текстом списка его не прочесть."""
+
+    def toggle(text):
+        if page.elements.get(browser.DEADLINE_OPEN):  # открыт → закрыть
+            page.elements[browser.DEADLINE_OPEN] = []
+            for option in page.elements[browser.DEADLINE_OPTION]:
+                option["visible"] = False
+            return
+        page.elements[browser.DEADLINE_OPEN] = [element()]
+        for option in page.elements[browser.DEADLINE_OPTION]:
+            option["visible"] = True
+
+    page.hooks[browser.DEADLINE_TOGGLE] = toggle
+    page.hooks[browser.DEADLINE_OPTION] = lambda text: page.elements[CHOSEN][0].update(
+        value=STORED_AS.get(text, text)
+    )
 
 
 def test_deadline_choice_is_verified_by_the_field_kwork_shows_it_in():
@@ -254,6 +273,54 @@ def test_deadline_choice_is_verified_by_the_field_kwork_shows_it_in():
     assert browser._pick_deadline(page, None) == ""
     page.elements[browser.DEADLINE_TOGGLE] = []  # списка нет вовсе
     assert browser._pick_deadline(page, None) == ""
+
+
+def test_deadline_list_left_open_by_the_price_field_is_closed_before_opening():
+    """Настоящий сбой 2026-12-07: у заказов подороже Tab из цены сам уводит курсор в список срока —
+    он «открыт», но вариантов в нём нет, и клик бота его просто закрывал."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    page.elements[browser.DEADLINE_OPEN] = [element()]
+    assert browser._pick_deadline(page, 2) == "2 дня"
+    clicks = [action for action in page.actions if action[:2] == ("click", browser.DEADLINE_TOGGLE)]
+    assert len(clicks) == 2  # закрыть, затем открыть
+
+
+def test_two_weeks_are_recognised_by_what_kwork_stores_in_the_field():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    assert browser._pick_deadline(page, 14) == "2 недели"
+    assert page.elements[CHOSEN][0]["value"] == "14 дней"  # в списке «2 недели», в поле — «14 дней»
+    assert browser._same_deadline("1 месяц", "30 дней")
+    assert not browser._same_deadline("2 недели", "21 день") and not browser._same_deadline("3 дня", "")
+
+
+def test_deadline_list_that_did_not_open_is_tried_again():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    steady = page.hooks[browser.DEADLINE_TOGGLE]
+    swallowed = [1]
+
+    def flaky(text):  # первый клик страница проглотила — форма перестраивалась
+        if swallowed[0]:
+            swallowed[0] -= 1
+            return
+        steady(text)
+
+    page.hooks[browser.DEADLINE_TOGGLE] = flaky
+    assert browser._pick_deadline(page, 5) == "5 дней"
+
+
+def test_pricier_orders_have_no_title_field_and_that_is_fine():
+    """У дорогих заказов в форме нет «Названия заказа» (там блок оплаты и портфолио) — поле
+    необязательное, пропускать его нельзя считать неудачей."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    page.elements[browser.TITLE_EDITOR] = [element(visible=False)]
+    missing, _ = browser._fill_form(page, "Текст отклика", 9000, 5, "Название")
+    assert missing == ""
+    page.elements[browser.TITLE_EDITOR] = []  # или его нет вовсе
+    assert browser._fill_form(page, "Текст отклика", 9000, 5, "Название")[0] == ""
 
 
 def test_form_is_filled_the_way_kwork_expects():

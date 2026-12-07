@@ -342,6 +342,7 @@ TITLE_EDITOR = '.trumbowyg-editor[placeholder="Введите название �
 PRICE_FIELD = "#offer-custom-price"
 DEADLINE_SELECT = ".duration-select"  # список срока; открытые варианты живут отдельным слоем
 DEADLINE_TOGGLE = ".duration-select .vs__dropdown-toggle"
+DEADLINE_OPEN = ".duration-select.vs--open"  # список срока в открытом виде
 DEADLINE_OPTION = ".vs__dropdown-option"
 DEADLINE_CHOSEN = ".duration-select__selected-option"  # поле, где Kwork показывает выбранный срок
 DESCRIPTION_MAX = 2000  # знаков описания — столько разрешает Kwork
@@ -512,19 +513,57 @@ def _deadline(days: int | None) -> tuple[int, str]:
 
 
 def _pick_deadline(page, days: int | None) -> str:
-    """Выбирает срок в списке. Возвращает подпись выбранного срока или '' — не получилось."""
+    """Выбирает срок в выпадающем списке. Возвращает подпись выбранного срока или '' — не вышло.
+
+    Список может уже быть открыт до нас: на заказах подороже Tab из поля цены переносит курсор
+    прямо в него, и тогда клик по списку его закрывает, а не открывает. Поэтому список сначала
+    приводится к закрытому виду, а выбор проверяется по полю, куда Kwork кладёт результат.
+    """
     _, label = _deadline(days)
     try:
-        toggle = page.locator(DEADLINE_TOGGLE).first
-        toggle.click(timeout=10_000)
-        page.wait_for_timeout(700)
-        option = page.locator(DEADLINE_OPTION).filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$"))
-        option.first.click(timeout=10_000)
-        page.wait_for_timeout(800)
-        chosen = page.locator(f"{DEADLINE_SELECT} {DEADLINE_CHOSEN}:visible").first.input_value(timeout=3_000)
-    except Exception:  # noqa: BLE001 — список не открылся или вариант не нашёлся
+        for _ in range(3):
+            toggle = page.locator(DEADLINE_TOGGLE).first
+            if page.locator(DEADLINE_OPEN).count():
+                toggle.click(timeout=5_000)  # закрыть: клик по открытому списку не открывает его
+            toggle.click(timeout=5_000)
+            try:
+                page.locator(f"{DEADLINE_OPTION}:visible").first.wait_for(state="visible", timeout=3_000)
+            except Exception:  # noqa: BLE001 — не открылся: попробуем ещё раз
+                continue
+            wanted = page.locator(DEADLINE_OPTION).filter(
+                has_text=re.compile(rf"^\s*{re.escape(label)}\s*$")
+            )
+            wanted.first.click(timeout=5_000)
+            page.wait_for_timeout(600)
+            chosen = page.locator(f"{DEADLINE_SELECT} {DEADLINE_CHOSEN}:visible").first
+            if _same_deadline(label, chosen.input_value(timeout=3_000)):
+                return label
+    except Exception:  # noqa: BLE001 — списка нет на странице или он не отвечает
         return ""
-    return label if label in chosen else ""
+    return ""
+
+
+def _days(text: str) -> int | None:
+    """Срок в днях из надписи Kwork: «2 недели» → 14, «14 дней» → 14, «1 месяц» → 30."""
+    found = re.match(r"\s*(\d+)\s*(дн|недел|месяц)", text.lower())
+    if not found:
+        return None
+    return int(found.group(1)) * {"дн": 1, "недел": 7, "месяц": 30}[found.group(2)]
+
+
+def _same_deadline(label: str, chosen: str) -> bool:
+    """Выбран тот срок, что нужен: в списке написано «2 недели», а в поле Kwork кладёт «14 дней»."""
+    return label.strip() == chosen.strip() or _days(label) == _days(chosen)
+
+
+def _title_field(page, wait_ms: int = 2_000) -> bool:
+    """Есть ли в этом оформлении формы поле «Название заказа»: оно есть только у дешёвых заказов
+    и появляется после выбора срока."""
+    try:
+        page.locator(TITLE_EDITOR).first.wait_for(state="visible", timeout=wait_ms)
+    except Exception:  # noqa: BLE001 — поля нет: оно необязательное
+        return False
+    return True
 
 
 def _fill_form(page, comment: str, price: float | None, days: int | None, title: str = "") -> tuple[str, str]:
@@ -548,7 +587,7 @@ def _fill_form(page, comment: str, price: float | None, days: int | None, title:
             missing.append("поле цены")
     if not _pick_deadline(page, days):
         missing.append("срок выполнения (список на странице)")
-    if not _type_text(page, TITLE_EDITOR, title[:TITLE_MAX]):
+    if _title_field(page) and not _type_text(page, TITLE_EDITOR, title[:TITLE_MAX]):
         missing.append("название заказа")
     return "; ".join(missing), "; ".join(notes)
 
