@@ -134,6 +134,41 @@ def test_orders_to_bypass_site_protection_are_stopped():
     assert not verdict.ok and "стоп-лист" in verdict.reason
 
 
+@pytest.mark.parametrize(
+    ("title", "description"),
+    [
+        # Настоящий заказ 2026-12-07, на который бот успел написать черновик.
+        (
+            "Бот для ловли слотов VFS Франция",
+            "Нужен бот, который ловит слоты записи, при бане — смена прокси и новый IP.",
+        ),
+        ("Мониторинг слотов записи в консульство", "Уведомления о свободных слотах в telegram."),
+        ("Парсер с ротацией прокси", "Сайт банит по IP — нужна ротация прокси."),
+        ("Автозапись на визу", "Автоматическая запись на визы в посольство, бот ловит слоты."),
+    ],
+)
+def test_slot_hunting_orders_are_stopped(title, description):
+    """Ловля слотов записи — обход бана сайта сменой прокси: такие заказы бот не берёт."""
+    order = Order(platform="kwork", external_id="4", title=title, description=description)
+    verdict = FilterEngine(FilterRules()).check(order)
+    assert not verdict.ok and "стоп-лист" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("title", "description"),
+    [
+        ("Парсер товаров каталога", "Собрать цены и наличие в Excel, выгрузка раз в сутки."),
+        ("Бот для записи клиентов", "Клиенты записываются кнопками, заявка приходит в чат."),
+        ("Мониторинг цен конкурентов", "Следить за ценами на витрине магазина раз в день."),
+        ("Онлайн-запись в салоне", "Запись на стрижку: выбор мастера и времени."),
+    ],
+)
+def test_usual_parsing_and_booking_orders_pass(title, description):
+    """Обычные парсеры и запись своих клиентов — не «ловля слотов»: должны проходить."""
+    order = Order(platform="kwork", external_id="5", title=title, description=description)
+    assert FilterEngine(FilterRules()).check(order).ok
+
+
 def test_similarity_separates_texts():
     assert similarity("сделаю сайт на тильде", "сделаю сайт на тильде") == 1.0
     assert similarity("сделаю сайт на тильде", "напишу парсер цен на python") == 0.0
