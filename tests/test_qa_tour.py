@@ -10,13 +10,15 @@ from flbot.platforms import browser
 from probes import check_offer_form, qa
 
 
-async def test_click_tour_finds_no_bugs_in_both_copies_of_the_bot():
+def test_click_tour_finds_no_bugs_in_both_copies_of_the_bot():
+    """Синхронный: каждый сценарий тура идёт в своём событийном цикле, как в `probes.qa`."""
     with tempfile.TemporaryDirectory(prefix="flbot-qa-test-") as folder:
-        for scenario in qa.SCENARIOS:
-            report = await qa.tour(scenario, Path(folder))
-            assert [bug.line() for bug in report.bugs] == []
-            if scenario.inside:
-                assert report.pressed >= 20, f"{scenario.name}: тур нажал слишком мало — {report.pressed}"
+        reports = qa.run_tours(Path(folder))
+    assert len(reports) == len(qa.SCENARIOS)
+    for report in reports:
+        assert [bug.line() for bug in report.bugs] == []
+        if report.scenario.inside:
+            assert report.pressed >= 20, f"{report.scenario.name}: тур нажал слишком мало — {report.pressed}"
 
 
 def test_qa_checks_catch_what_is_broken():

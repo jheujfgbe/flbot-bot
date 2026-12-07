@@ -55,10 +55,19 @@ class FakeBot:
         self.sent: list[str] = []
         self.markups: list = []
         self.files: dict[str, bytes] = {}
+        self.photos: list = []  # подписи к отправленным фото
+        self.documents: list = []
 
     async def send_message(self, chat_id: int, text: str, reply_markup=None) -> None:
         self.sent.append(text)
         self.markups.append(reply_markup)
+
+    async def send_photo(self, chat_id: int, photo, caption=None, reply_markup=None) -> None:
+        self.photos.append(caption)
+        self.markups.append(reply_markup)
+
+    async def send_document(self, chat_id: int, document, caption=None) -> None:
+        self.documents.append(caption)
 
     async def get_file(self, file_id: str):
         if file_id not in self.files:

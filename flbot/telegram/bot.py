@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import time
 import uuid
 import zipfile
@@ -66,6 +67,16 @@ from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.proposal import Assessment, assess_and_propose, suggest_days
 from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
+from flbot.market import art, covers
+from flbot.market.drafts import DAYS_ASKED, PRICE_MAX_ASKED, PRICES, TOOLS, KworkDraft, draft_kwork
+from flbot.market.portfolio import prepare_sample, save_sample
+from flbot.market.publisher import (
+    learn_kwork_success,
+    prepare_kwork,
+    publish_kwork,
+    restore_kwork_success,
+)
+from flbot.market.samples import SampleWork, draft_sample
 from flbot.models import Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
@@ -107,6 +118,7 @@ from flbot.telegram.keyboards import (
     BTN_HELP,
     BTN_HOME,
     BTN_JOBS,
+    BTN_KWORKS,
     BTN_LOGS,
     BTN_MODE,
     BTN_NOTIFY,
@@ -128,18 +140,25 @@ from flbot.telegram.keyboards import (
     attach_keyboard,
     card_keyboard,
     case_keyboard,
+    confirm_kwork_keyboard,
+    confirm_sample_keyboard,
     confirm_send_keyboard,
     digest_keyboard,
     filters_keyboard,
     home_keyboard,
     job_keyboard,
+    kwork_keyboard,
     logs_keyboard,
     main_menu,
+    market_keyboard,
     mode_keyboard,
+    money,
     notify_keyboard,
     order_key,
     persona_keyboard,
+    placed_answer_keyboard,
     request_access_keyboard,
+    sample_keyboard,
     sent_answer_keyboard,
     sessions_keyboard,
     story_keyboard,
@@ -190,6 +209,38 @@ SUMMARY_KV = "summary_day"  # день, за который сводка уже 
 WEEKDAYS = "понедельник вторник среда четверг пятница суббота воскресенье".split()
 MAX_ARCHIVE_MB = 45  # лимит Telegram на документ — 50 МБ
 KEEP_DIGESTS = 30  # сколько списков заказов помнят страницы для листания
+KW_DRAFTS_KV = "kwork_drafts"  # чат → придуманные кворки, ждущие «✅ Готово»
+PF_DRAFTS_KV = "pf_drafts"  # чат → придуманные примеры работ, ждущие «✅ Сохранить»
+KW_SUCCESS_KV = "kwork_success"  # надпись, которой Kwork подтверждает создание кворка (учится на первой)
+MARKET_LIMIT = 12  # сколько придуманных кворков и примеров хранится на человека
+KIND_TITLES = {
+    "bot": "переписка с ботом",
+    "landing": "сайт",
+    "script": "код",
+    "table": "таблица",
+    "dashboard": "панель показателей",
+    "doc": "документ",
+}
+
+
+@dataclass(frozen=True)
+class MarketKind:
+    """Что бот выставляет на Kwork: услугу (кворк) или пример работы в портфолио."""
+
+    key: str  # "kwork" или "sample"
+    kv: str  # где хранятся придуманные
+    prefix: str  # с чего начинаются кнопки
+    icon: str
+    name: str  # «кворк» / «пример»
+    field: str  # под каким ключом лежит само придуманное
+
+
+KW = MarketKind("kwork", KW_DRAFTS_KV, "kw", "🛒", "кворк", "draft")
+PF = MarketKind("sample", PF_DRAFTS_KV, "pf", "🖼", "пример", "work")
+MARKET_KINDS = {kind.prefix: kind for kind in (KW, PF)}
+MARKET_ACTIONS = frozenset(  # что умеют кнопки кворков и примеров
+    ("new", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no")
+)
 
 MODE_TITLES = {"off": "пауза", "manual": "ручной", "auto": "автоматический"}
 MODE_ICONS = {"manual": "✋", "auto": "🤖", "off": "⏸"}
@@ -358,6 +409,10 @@ class BotApp:
         self._last_order: dict[int, tuple[str, str]] = {}  # чат → заказ, чью карточку открыли последней
         self._story: dict[int, float] = {}  # чат → когда начал рассказ о себе одним сообщением
         self._story_draft: dict[int, Persona] = {}  # чат → анкета из рассказа, ждёт «✅ Всё верно»
+        self._market_hint: dict[int, tuple[str, float]] = {}  # чат → (вид, когда задал тему) текстом
+        self._market_busy: set[int] = set()  # чаты, у которых сейчас заполняется форма на Kwork
+        # чат → (вид, id, чем ответила биржа): публикацию биржа не подтвердила — ждём ответа человека
+        self._market_unconfirmed: dict[int, tuple[str, str, str]] = {}
 
     # --- базовые вещи ---
 
@@ -444,6 +499,7 @@ class BotApp:
             (("filters",), self.cmd_filters),
             (("users",), self.cmd_users),
             (("jobs",), self.cmd_jobs),
+            (("kworks",), self.cmd_kworks),
             (("sessions",), self.cmd_sessions),
             (("logs",), self.cmd_logs),
             (("help", "pomosh"), self.cmd_help),
@@ -459,6 +515,7 @@ class BotApp:
             (BTN_MODE, self.cmd_mode),
             (BTN_USERS, self.cmd_users),
             (BTN_JOBS, self.cmd_jobs),
+            (BTN_KWORKS, self.cmd_kworks),
             (BTN_SESSIONS, self.cmd_sessions),
             (BTN_LOGS, self.cmd_logs),
             (BTN_HELP, self.cmd_help),
@@ -490,6 +547,7 @@ class BotApp:
         dp.callback_query(F.data.startswith("flt:"))(self.cb_filter)
         dp.callback_query(F.data.startswith("ntf:"))(self.cb_notify)
         dp.callback_query(F.data.startswith("log:"))(self.cb_logs)
+        dp.callback_query(F.data.startswith(("kw:", "pf:")))(self.cb_market)
         dp.callback_query(F.data == "noop")(self.noop_callback)
         # Последние три — общий приём: любой файл, любое фото или видео, любой текст. Они должны
         # стоять в конце, иначе заберут сообщения себе раньше кнопок панели и команд.
@@ -600,7 +658,10 @@ class BotApp:
             "✏️ <b>ТЗ и файлы</b> — кнопка на карточке заказа: пришли задание своими словами и "
             "файлы заказчика (документы, таблицы, PDF, архивы), если текст с биржи неполный или "
             "ты хочешь сузить задачу. Отклик и работа пойдут по твоему тексту.\n"
-            "⚙️ <b>Фильтры</b> — бюджет, слова, риск: что показывать, а что нет."
+            "⚙️ <b>Фильтры</b> — бюджет, слова, риск: что показывать, а что нет.\n"
+            "🛒 <b>Кворки</b> — свои услуги на Kwork: бот придумает кворк по анкете (или на твою "
+            "тему), нарисует обложку и заполнит форму на бирже твоим входом; там же — примеры "
+            "работ для портфолио. На биржу уходит только после твоего «✅»."
         )
         if self.paid and not is_owner:
             text += (
@@ -1270,6 +1331,10 @@ class BotApp:
             return
         if entry is None and self.story_active(chat_id):
             await self.take_story(message)
+            return
+        market = self.market_hint(chat_id) if entry is None else None
+        if market is not None:
+            await self.take_market_hint(message, market)
             return
         if entry is None:
             await message.answer("Не понял. Воспользуйся кнопками панели.", reply_markup=self.menu(chat_id))
@@ -2963,6 +3028,403 @@ class BotApp:
                 log.warning("не обновились кнопки подтверждения", exc_info=True)
         await self.report_send(chat_id, order, result)
 
+    # --- кворки и примеры работ ---
+
+    @property
+    def market_folder(self) -> Path:
+        """Обложки и кадры для показа в чате: рисуются, отправляются и сразу убираются."""
+        return ROOT / "workspace" / "market"
+
+    def known_tools(self, chat_id: int) -> frozenset:
+        """Чем исполнитель умеет пользоваться и без анкеты: владелец — это сам бот, он делает
+        заказы на этом стеке. У остальных кворк обещает только то, что сказано в анкете."""
+        return TOOLS if self.is_owner(chat_id) else frozenset()
+
+    async def market_items(self, kind: MarketKind, chat_id: int) -> dict[str, dict]:
+        """Придуманные кворки или примеры этого человека: id → что придумано и поставлено ли уже."""
+        stored = await self.db.kv_get(f"{kind.kv}:{chat_id}", {})
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    async def market_save(self, kind: MarketKind, chat_id: int, items: dict[str, dict]) -> None:
+        await self.db.kv_set(f"{kind.kv}:{chat_id}", items)
+
+    @staticmethod
+    def market_object(kind: MarketKind, item: dict) -> KworkDraft | SampleWork:
+        if kind is KW:
+            return KworkDraft.from_dict(item.get(kind.field) or {})
+        return SampleWork.from_dict(item.get(kind.field) or {})
+
+    async def market_waiting(self, kind: MarketKind, chat_id: int) -> list[tuple[str, dict]]:
+        """Что ещё ждёт решения человека — в порядке придумывания."""
+        items = await self.market_items(kind, chat_id)
+        fresh = [(key, item) for key, item in items.items() if not item.get("sent")]
+        return sorted(fresh, key=lambda pair: pair[1].get("created", 0))
+
+    async def cmd_kworks(self, message: Message) -> None:
+        chat_id = message.chat.id
+        kworks, samples = await self.market_waiting(KW, chat_id), await self.market_waiting(PF, chat_id)
+        text = [
+            "🛒 <b>Кворки и примеры работ</b>",
+            "",
+            "Бот придумает услугу по твоей анкете, нарисует обложку или картинки и заполнит форму "
+            "на Kwork твоим входом. На биржу всё уходит только после твоей кнопки «✅».",
+            "",
+            f"🛒 Кворков ждут решения: {len(kworks)}",
+        ]
+        text += [
+            f"· «{esc(self.market_object(KW, item).title[:50])}» — "
+            f"{money(self.market_object(KW, item).price)}"
+            for _, item in kworks[:6]
+        ]
+        text.append(f"🖼 Примеров ждут решения: {len(samples)}")
+        text += [f"· «{esc(self.market_object(PF, item).title[:50])}»" for _, item in samples[:6]]
+        text += [
+            "",
+            "Кворки пока ставятся в рубрику «Разработка и IT → Скрипты, боты и mini apps», примеры — "
+            "в рубрики, которые бот умеет рисовать кодом.",
+        ]
+        rows = [
+            (
+                f"{'🛒' if kind is KW else '🖼'} «{self.market_object(kind, item).title[:30]}»",
+                f"{kind.prefix}:show:{key}",
+            )
+            for kind, waiting in ((KW, kworks), (PF, samples))
+            for key, item in waiting[:6]
+        ]
+        await message.answer("\n".join(text), reply_markup=market_keyboard(rows))
+
+    async def make_market(
+        self, kind: MarketKind, chat_id: int, *, replace: str = "", hint: str = ""
+    ) -> None:
+        """Придумать кворк или пример по анкете и показать карточку; ошибка — сообщением в чат."""
+        persona = await self.persona(chat_id)
+        if not persona.filled:
+            await self.say(
+                chat_id,
+                f"Сначала заполни анкету — кнопка «📝 Анкета»: {kind.name} придумывается только по "
+                "тому, что ты умеешь.",
+            )
+            return
+        items = await self.market_items(kind, chat_id)
+        # новый должен заметно отличаться от уже придуманных — в том числе от того, кого он заменяет
+        titles = [self.market_object(kind, item).title for item in items.values()]
+        maker = draft_kwork if kind is KW else draft_sample
+        try:
+            made, problems = await maker(
+                self.pipeline.chain, persona.as_text(), titles, hint, self.known_tools(chat_id)
+            )
+        except EngineBusy:
+            await self.say(
+                chat_id,
+                f"Модель сейчас перегружена — {kind.name} придумать не получилось. Нажми ещё раз "
+                "через пару минут.",
+            )
+            return
+        except EngineError as exc:
+            await self.say(chat_id, f"Не получилось придумать {kind.name}: {esc(humanize(exc))}.")
+            return
+        if made is None:
+            await self.say(chat_id, "Модель ответила не по формату — нажми ещё раз.")
+            return
+        items.pop(replace, None)
+        if len(items) >= MARKET_LIMIT:  # самое старое уступает место новому
+            for key, item in sorted(items.items(), key=lambda pair: pair[1].get("created", 0)):
+                if not item.get("sent"):
+                    items.pop(key)
+                    break
+        item_id = uuid.uuid4().hex[:8]
+        items[item_id] = {kind.field: made.to_dict(), "hint": hint, "created": time.time()}
+        await self.market_save(kind, chat_id, items)
+        await self.show_market(kind, chat_id, item_id, made, problems)
+
+    def market_caption(self, kind: MarketKind, made) -> str:
+        if kind is PF:
+            return (
+                "🖼 <b>Пример работы</b>\n"
+                f"«{esc(made.title)}»\n\n"
+                + f"Рубрика портфолио: {esc(made.category)} → {esc(made.section)} → "
+                f"{esc(made.attribute)}\n"
+                f"Кадров: {len(made.screens)}"
+            )
+        return (
+            "🛒 <b>Кворк</b>\n"
+            f"«{esc(made.title)}»\n\n"
+            f"Тип: {esc(made.type)} · {esc(made.kind)}\n"
+            f"Объём: {esc(made.volume or '—')} · срок: {made.days} {plural_days(made.days)}\n"
+            f"💰 Заказчику {money(made.price)} → тебе {money(made.seller_price)}"
+        )
+
+    def market_details(self, kind: MarketKind, made, problems=()) -> str:
+        """Полный текст придуманного — под карточкой."""
+        if kind is PF:
+            lines = ["🎬 <b>Кадры примера</b>"]
+            for index, screen in enumerate(made.screens, start=1):
+                lines.append(f"{index}. {KIND_TITLES.get(screen.kind, 'кадр')}: {esc(screen.heading)}")
+                if screen.subheading:
+                    lines.append(f"    {esc(screen.subheading)}")
+        else:
+            lines = [
+                "📝 <b>Описание</b>",
+                esc(made.description),
+                "",
+                "📋 <b>Что нужно от заказчика</b>",
+                esc(made.instruction),
+            ]
+        if problems:
+            lines += [
+                "",
+                "⚠️ Модель не исправила с трёх раз — проверь глазами: "
+                + "; ".join(esc(problem) for problem in problems[:4]),
+            ]
+        return "\n".join(lines)
+
+    async def show_market(
+        self, kind: MarketKind, chat_id: int, item_id: str, made, problems=()
+    ) -> None:
+        """Карточка придуманного: картинка с кнопками, под ней — полный текст."""
+        caption = self.market_caption(kind, made)
+        can_form = await self.can_send("kwork", chat_id)
+        markup = (
+            kwork_keyboard(item_id, can_form=can_form, price=made.price, days=made.days)
+            if kind is KW
+            else sample_keyboard(item_id, can_form=can_form)
+        )
+        folder = self.market_folder / f"{chat_id}-{item_id}"
+        try:
+            if kind is KW:
+                path = await asyncio.to_thread(covers.render_cover_sync, made, folder / "cover.png")
+                await self.bot.send_photo(chat_id, FSInputFile(path), caption=caption, reply_markup=markup)
+            else:
+                paths = await asyncio.to_thread(art.render_work_sync, made, folder)
+                if not paths:
+                    raise RuntimeError("кадров не вышло")
+                for index, path in enumerate(paths):
+                    await self.bot.send_photo(
+                        chat_id,
+                        FSInputFile(path),
+                        caption=caption if index == 0 else None,
+                        reply_markup=markup if index == 0 else None,
+                    )
+        except Exception:  # noqa: BLE001 — без картинки кворк тоже видно
+            log.warning("картинка не отправилась, показываю текстом", exc_info=True)
+            await self.bot.send_message(chat_id, caption, reply_markup=markup)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        await self.bot.send_message(chat_id, self.market_details(kind, made, problems))
+
+    async def send_shots(self, chat_id: int, result) -> None:
+        """Снимки заполненной формы по очереди; не принял фото — уходит файлом."""
+        for shot in (result.screenshot, *getattr(result, "extra_shots", ())):
+            if shot is None:
+                continue
+            try:
+                await self.bot.send_photo(chat_id, FSInputFile(shot))
+            except Exception:  # noqa: BLE001 — снимок не критичен, но полезен
+                log.warning("снимок формы не ушёл фото, шлю файлом", exc_info=True)
+                try:
+                    await self.bot.send_document(chat_id, FSInputFile(shot))
+                except Exception:  # noqa: BLE001
+                    log.warning("снимок формы не ушёл в чат", exc_info=True)
+
+    async def cb_market(self, callback: CallbackQuery) -> None:
+        """Кнопки кворков и примеров: придумать, поправить, заполнить форму, поставить на биржу."""
+        chat_id = callback.from_user.id
+        parts = (callback.data or "").split(":")
+        kind = MARKET_KINDS.get(parts[0])
+        if kind is None:
+            await callback.answer()
+            return
+        action = parts[1] if len(parts) > 1 else ""
+        item_id = parts[2] if len(parts) > 2 else ""
+        if action not in MARKET_ACTIONS:
+            await callback.answer()
+            return
+        if action in {"new", "hint"}:
+            await callback.answer()
+            if action == "hint":
+                self._market_hint[chat_id] = (kind.key, time.time())
+                await self.bot.send_message(
+                    chat_id,
+                    f"Напиши одним сообщением, о чём {kind.name}: тема, для кого, что входит — "
+                    "хватит пары слов. «стоп» — передумал.",
+                )
+                return
+            await self.make_market(kind, chat_id)
+            return
+        items = await self.market_items(kind, chat_id)
+        item = items.get(item_id)
+        if item is None:
+            await callback.answer("Это уже убрали или поставили — панель «🛒 Кворки»", show_alert=True)
+            return
+        made = self.market_object(kind, item)
+        if action in {"price", "days"}:
+            await self.market_adjust(callback, kind, item_id, made, action)
+        elif action == "drop":
+            items.pop(item_id)
+            await self.market_save(kind, chat_id, items)
+            await callback.answer("Убрал")
+            await self.edit_or_say(
+                callback, f"{kind.icon} Убрал «{esc(made.title[:60])}» — в «🛒 Кворки» придумаю новый."
+            )
+        elif action == "show":
+            await callback.answer()
+            await self.show_market(kind, chat_id, item_id, made)
+        elif action == "more":
+            await callback.answer("Придумываю другой вариант…")
+            await self.make_market(kind, chat_id, replace=item_id, hint=item.get("hint", ""))
+        elif action in {"form", "go"}:
+            await self.market_form(callback, kind, item_id, made, submit=action == "go")
+        elif action in {"yes", "no"}:
+            await self.market_answer(callback, kind, item_id, action)
+        else:
+            await callback.answer()
+
+    async def edit_or_say(self, callback: CallbackQuery, text: str) -> None:
+        """Заменить текст сообщения под кнопкой; не вышло (или кнопка без сообщения) — новым сообщением."""
+        if isinstance(callback.message, Message):
+            try:
+                if callback.message.photo:  # карточка с картинкой: меняется подпись, кнопки снимаются
+                    await callback.message.edit_caption(caption=text)
+                else:
+                    await callback.message.edit_text(text)
+                return
+            except Exception:  # noqa: BLE001
+                log.warning("не обновилось сообщение под кнопкой", exc_info=True)
+        await self.say(callback.from_user.id, text)
+
+    async def market_adjust(
+        self, callback: CallbackQuery, kind: MarketKind, item_id: str, made: KworkDraft, action: str
+    ) -> None:
+        """«💰 →» и «📅 →»: следующая цена из списка биржи, следующий срок от 1 до 7 дней."""
+        chat_id = callback.from_user.id
+        if action == "price":
+            asked = [price for price in PRICES if price <= PRICE_MAX_ASKED]
+            made.price = next((price for price in asked if price > made.price), asked[0])
+        else:
+            made.days = made.days % DAYS_ASKED + 1
+        items = await self.market_items(kind, chat_id)
+        items[item_id][kind.field] = made.to_dict()
+        await self.market_save(kind, chat_id, items)
+        shown = money(made.price) if action == "price" else f"{made.days} {plural_days(made.days)}"
+        await callback.answer(f"{'Цена' if action == 'price' else 'Срок'}: теперь {shown}")
+        markup = kwork_keyboard(
+            item_id,
+            can_form=await self.can_send("kwork", chat_id),
+            price=made.price,
+            days=made.days,
+        )
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_caption(
+                    caption=self.market_caption(kind, made), reply_markup=markup
+                )
+                return
+            except Exception:  # noqa: BLE001
+                log.warning("не обновилась карточка кворка", exc_info=True)
+        await self.show_market(kind, chat_id, item_id, made)
+
+    async def market_form(
+        self, callback: CallbackQuery, kind: MarketKind, item_id: str, made, *, submit: bool
+    ) -> None:
+        """Шаг 1 — заполнить форму на Kwork и прислать снимки; шаг 2 (submit) — поставить на биржу."""
+        chat_id = callback.from_user.id
+        if not await self.can_send("kwork", chat_id):
+            await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)
+            return
+        if chat_id in self._market_busy:
+            await callback.answer("Форма уже заполняется — подожди, сейчас пришлю снимки", show_alert=True)
+            return
+        if submit:
+            items = await self.market_items(kind, chat_id)
+            if items.get(item_id, {}).get("sent"):
+                await callback.answer("Это уже поставлено на Kwork", show_alert=True)
+                return
+        self._market_busy.add(chat_id)
+        try:
+            await callback.answer("Ставлю на Kwork…" if submit else "Заполняю форму на Kwork…")
+            if kind is KW:
+                result = await (publish_kwork if submit else prepare_kwork)(self.sessions, chat_id, made)
+            else:
+                result = await (save_sample if submit else prepare_sample)(self.sessions, chat_id, made)
+        finally:
+            self._market_busy.discard(chat_id)
+        await self.send_shots(chat_id, result)
+        label = f"\n\n{kind.icon} «{esc(made.title[:60])}»"
+        if result.needs_confirm:
+            confirm = confirm_kwork_keyboard(item_id) if kind is KW else confirm_sample_keyboard(item_id)
+            await self.bot.send_message(chat_id, esc(result.text) + label, reply_markup=confirm)
+            return
+        if isinstance(callback.message, Message) and submit:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:  # noqa: BLE001
+                log.warning("не обновились кнопки подтверждения", exc_info=True)
+        if result.ok:
+            items = await self.market_items(kind, chat_id)
+            items[item_id]["sent"] = time.time()
+            await self.market_save(kind, chat_id, items)
+            await self.say(chat_id, esc(result.text) + label)
+            return
+        if result.unconfirmed:
+            self._market_unconfirmed[chat_id] = (kind.key, item_id, result.after_text)
+            try:
+                await self.bot.send_message(
+                    chat_id,
+                    esc(result.text) + label + "\n\nЗагляни в кабинет на Kwork: получилось?",
+                    reply_markup=placed_answer_keyboard(kind.prefix, item_id),
+                )
+                return
+            except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
+                log.warning("не ушёл вопрос о подтверждении публикации", exc_info=True)
+        await self.say(chat_id, esc(result.text) + label)
+
+    async def market_answer(self, callback: CallbackQuery, kind: MarketKind, item_id: str, action: str):
+        """«Всё получилось?» после нажатия: да — запомним и отметим, нет — остаётся в черновиках."""
+        chat_id = callback.from_user.id
+        kept = self._market_unconfirmed.pop(chat_id, None)
+        if action == "yes" and kept is not None:
+            if kind is KW and kept[2]:
+                phrase = learn_kwork_success(kept[2])
+                if phrase:
+                    await self.db.kv_set(KW_SUCCESS_KV, phrase)
+            items = await self.market_items(kind, chat_id)
+            if item_id in items:
+                items[item_id]["sent"] = time.time()
+                await self.market_save(kind, chat_id, items)
+            text = f"✅ Отметил: {kind.name} стоит на Kwork."
+        else:
+            text = (
+                f"Понял: {kind.name} не поставлен. Кнопка «{'📦' if kind is KW else '📤'} Заполнить "
+                "форму» на карточке — и попробуем ещё раз."
+            )
+        await callback.answer("Отметил" if action == "yes" else "Понял")
+        await self.edit_or_say(callback, text)
+
+    def market_hint(self, chat_id: int) -> MarketKind | None:
+        """Тему какого вида ждём от этого человека текстом; None — не ждём или погас от бездействия."""
+        entry = self._market_hint.get(chat_id)
+        if entry is None:
+            return None
+        if time.time() - entry[1] > EDIT_TTL_SEC:
+            self._market_hint.pop(chat_id, None)
+            return None
+        return KW if entry[0] == KW.key else PF
+
+    async def take_market_hint(self, message: Message, kind: MarketKind) -> None:
+        """Тема текстом → кворк или пример на эту тему."""
+        chat_id = message.chat.id
+        text = (message.text or "").strip()
+        self._market_hint.pop(chat_id, None)
+        if text == "/cancel" or text.lower() == BTN_CANCEL:
+            await message.answer("Ладно, без своей темы.", reply_markup=self.menu(chat_id))
+            return
+        notice = await message.answer(f"✨ Придумываю {kind.name} на тему «{esc(text[:60])}»…")
+        await self.make_market(kind, chat_id, hint=text[:300])
+        try:
+            await notice.delete()
+        except Exception:  # noqa: BLE001
+            pass
+
     # --- логи ---
 
     def tail_lines(self, only_errors: bool = False) -> list[str]:
@@ -3305,6 +3767,7 @@ class BotApp:
                 reply_markup=self.menu(self.owner_id),
             )
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
+        restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
         if self.automation:
             self.spawn(self.sender_loop())
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))

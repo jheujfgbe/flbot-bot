@@ -11,7 +11,7 @@ from aiogram.types import (
 
 from flbot.config import AutoConfig, BotConfig
 from flbot.core.pipeline import Processed
-from flbot.telegram.access import RENEW, subscribed
+from flbot.telegram.access import RENEW, plural_days, subscribed
 
 BTN_HOME = "🏠 Главное"
 BTN_SCAN = "🔍 Сканировать"
@@ -22,6 +22,7 @@ BTN_FILTERS = "⚙️ Фильтры"
 BTN_MODE = "🎛 Режим"
 BTN_USERS = "👥 Доступ"
 BTN_JOBS = "🛠 Работы"
+BTN_KWORKS = "🛒 Кворки"
 BTN_SESSIONS = "🌐 Биржи"
 BTN_LOGS = "📋 Логи"
 BTN_HELP = "❓ Помощь"
@@ -56,7 +57,12 @@ def main_menu(
     rows = [
         [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
-        [KeyboardButton(text=BTN_SESSIONS), persona, KeyboardButton(text=BTN_FILTERS)],
+        [
+            KeyboardButton(text=BTN_SESSIONS),
+            persona,
+            KeyboardButton(text=BTN_FILTERS),
+            KeyboardButton(text=BTN_KWORKS),
+        ],
         last,
     ]
     if is_owner:
@@ -404,6 +410,114 @@ def sent_answer_keyboard(key: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="✅ Да, отклик ушёл", callback_data=f"sentok:{key}"),
                 InlineKeyboardButton(text="❌ Нет, не ушёл", callback_data=f"sentno:{key}"),
+            ]
+        ]
+    )
+
+
+# --- кворки и примеры работ ---
+
+
+def money(amount: int) -> str:
+    """«2 500 ₽» — с пробелом между разрядами."""
+    return f"{amount:,}".replace(",", " ") + " ₽"
+
+
+def market_keyboard(items: list[tuple[str, str]] = ()) -> InlineKeyboardMarkup:
+    """Панель «🛒 Кворки»: кворк или пример работы — по анкете либо на свою тему; выше — то, что
+    уже придумано и ждёт решения (текст кнопки и её callback_data)."""
+    rows = [[InlineKeyboardButton(text=text, callback_data=data)] for text, data in items[:12]]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            *rows,
+            [
+                InlineKeyboardButton(text="✨ Придумать кворк", callback_data="kw:new"),
+                InlineKeyboardButton(text="💡 Кворк на свою тему", callback_data="kw:hint"),
+            ],
+            [
+                InlineKeyboardButton(text="🖼 Нарисовать пример работы", callback_data="pf:new"),
+                InlineKeyboardButton(text="💡 Пример на свою тему", callback_data="pf:hint"),
+            ],
+        ]
+    )
+
+
+def kwork_keyboard(draft_id: str, *, can_form: bool, price: int, days: int) -> InlineKeyboardMarkup:
+    """Кворк-черновик: заполнить форму на Kwork, поправить цену и срок, другой вариант, убрать."""
+    locked = InlineKeyboardButton(
+        text="🔒 Форма на Kwork — сначала вход: «🌐 Биржи»", callback_data="noop"
+    )
+    form = (
+        InlineKeyboardButton(text="📦 Заполнить форму на Kwork", callback_data=f"kw:form:{draft_id}")
+        if can_form
+        else locked
+    )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [form],
+            [
+                InlineKeyboardButton(text=f"💰 {money(price)} →", callback_data=f"kw:price:{draft_id}"),
+                InlineKeyboardButton(
+                    text=f"📅 {days} {plural_days(days)} →", callback_data=f"kw:days:{draft_id}"
+                ),
+            ],
+            [
+                InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"kw:more:{draft_id}"),
+                InlineKeyboardButton(text="🗑 Убрать", callback_data=f"kw:drop:{draft_id}"),
+            ],
+        ]
+    )
+
+
+def confirm_kwork_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    """Шаг 2 кворка: форма заполнена и сняты снимки — ждём «Готово»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Готово — ставлю на Kwork", callback_data=f"kw:go:{draft_id}")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="noop")],
+        ]
+    )
+
+
+def sample_keyboard(work_id: str, *, can_form: bool) -> InlineKeyboardMarkup:
+    """Пример работы: заполнить форму на Kwork, другой вариант, убрать."""
+    form = (
+        InlineKeyboardButton(text="📤 Заполнить форму на Kwork", callback_data=f"pf:form:{work_id}")
+        if can_form
+        else InlineKeyboardButton(text="🔒 Форма на Kwork — сначала вход: «🌐 Биржи»", callback_data="noop")
+    )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [form],
+            [
+                InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"pf:more:{work_id}"),
+                InlineKeyboardButton(text="🗑 Убрать", callback_data=f"pf:drop:{work_id}"),
+            ],
+        ]
+    )
+
+
+def confirm_sample_keyboard(work_id: str) -> InlineKeyboardMarkup:
+    """Шаг 2 примера: форма заполнена и сняты снимки — ждём «Сохранить»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Сохранить — ставлю в портфолио", callback_data=f"pf:go:{work_id}"
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="noop")],
+        ]
+    )
+
+
+def placed_answer_keyboard(prefix: str, item_id: str) -> InlineKeyboardMarkup:
+    """Биржа не подтвердила публикацию: «всё получилось?» — решает тот, кто видит свой кабинет."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Да, всё стоит", callback_data=f"{prefix}:yes:{item_id}"),
+                InlineKeyboardButton(text="❌ Нет", callback_data=f"{prefix}:no:{item_id}"),
             ]
         ]
     )

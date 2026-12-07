@@ -54,6 +54,7 @@ from flbot.telegram.keyboards import (  # noqa: E402
     BTN_HELP,
     BTN_HOME,
     BTN_JOBS,
+    BTN_KWORKS,
     BTN_LOGS,
     BTN_MODE,
     BTN_NOTIFY,
@@ -71,6 +72,7 @@ from tests.sample_files import tiny_docx  # noqa: E402
 OWNER, SUBSCRIBER, EXPIRED, NEWCOMER, GUEST = 1, 5, 6, 7, 8
 TZ_TEXT = "Только первый экран и форма, корзина не нужна"  # чем человек заменяет ТЗ в туре
 STORY = "Меня зовут QA. Делаю ботов на python и парсеры сайтов. Хочу от 3000 за заказ, 4 часа в день."
+THEME = "бот записи для барбершопа"  # тема, которой человек задаёт кворк текстом
 OFFER = (
     "💳 <b>Подписка — 9 000 ₽ в месяц</b>\n\n"
     "Переведи с комментарием <code>{chat_id}</code> и нажми кнопку ниже."
@@ -112,8 +114,121 @@ LETTERS = (
     "Сколько человек должны получать уведомления?",
 )
 PERSONA = Persona(name="Александр", skills=["python", "боты", "сайты"])
+# Что модель-заглушка придумывает по анкете из рассказа (QA): кворк и пример работы. Латинских
+# названий инструментов, кроме python, в текстах нет — подписчику без стека владельца годится.
+KWORK = {
+    "type": "Чат-боты",
+    "title": "Сделаю бота на python для приёма заявок",
+    "description": (
+        "Напишу бота, который принимает заявку, проверяет, что все поля заполнены, и присылает "
+        "вам уведомление с контактами заказчика. Кнопки и тексты — под вашу задачу, команды — "
+        "те, что удобны вашим клиентам.\n\n"
+        "В цену входит настройка команд, связь с вашей таблицей или чатом и проверка на телефоне. "
+        "Если старый бот есть и его надо поправить — тоже возьмусь."
+    ),
+    "instruction": (
+        "Опишите словами, что бот должен делать: какие кнопки нужны, что человек вводит руками и "
+        "куда приходит заявка. Пришлите пример текста, если он уже есть, и скажите, в каком чате "
+        "бот должен работать. Если бота для этого ещё нет, помогу его создать — там пара шагов."
+    ),
+    "volume": "1 бот",
+    "price": 2500,
+    "days": 3,
+    "languages": ["Python"],
+    "platforms": ["Telegram"],
+    "cover_tag": "Чат-бот",
+    "cover_title": "Бот для заявок",
+    "cover_subtitle": "Заявка из анкеты — вам в чат",
+}
+SAMPLE_WORK = {
+    "title": "Пример: бот записи для барбершопа",
+    "category": "Разработка и IT",
+    "section": "Создание сайта",
+    "attribute": "Новый сайт",
+    "screens": [
+        {
+            "kind": "bot",
+            "heading": "Бот записи",
+            "subheading": "Записи за неделю",
+            "items": [
+                "Клиент: Здравствуйте, хочу записаться",
+                "Бот: Выберите мастера: Антон или Игорь",
+                "Клиент: К Антону на завтра",
+                "Бот: Свободно 18:00 и 19:30. Какое время удобнее?",
+                "Клиент: В 19:30",
+            ],
+            "numbers": [["Записей за неделю", "38"], ["Переносов", "2"], ["Средний чек", "1 200 ₽"]],
+        },
+        {
+            "kind": "dashboard",
+            "heading": "Записи по мастерам",
+            "numbers": [["Записей", "384"], ["Клиентов", "212"], ["Средний чек", "1 200 ₽"]],
+            "table": [["Мастер", "Записей"], ["Антон", "128"], ["Игорь", "116"], ["Марат", "140"]],
+        },
+    ],
+}
+# Вариант для просьбы «придумай другую» — та же анкета, другой сюжет. (Анкета в шаге 2 тура ещё
+# не рассказана: в ней python, боты и сайты — поэтому другой кворк тоже про ботов.)
+KWORK_OTHER = {
+    "type": "Чат-боты",
+    "title": "Создам бота с напоминаниями о встречах",
+    "description": (
+        "Настрою бота, который за день и за час присылает напоминание о встрече, уроке или приёме "
+        "— каждому человеку в его часовом поясе. Расписание вносится одной командой, повторяющиеся "
+        "события задаются один раз.\n\n"
+        "В цену входит настройка команд, тексты напоминаний под ваш тон и проверка на телефоне. "
+        "Если напоминания нужны группе людей, покажу, как добавить их в пару шагов."
+    ),
+    "instruction": (
+        "Опишите, о чём напоминать и как часто: раз в день, за час, по расписанию недели. "
+        "Напишите, куда приходят напоминания — вам лично или группе и нужен ли текст на двух "
+        "языках. Если бота для этого ещё нет, помогу его создать — там пара шагов."
+    ),
+    "volume": "1 бот",
+    "price": 2500,
+    "days": 3,
+    "languages": ["Python"],
+    "platforms": ["Telegram"],
+    "cover_tag": "Чат-бот",
+    "cover_title": "Бот напоминаний",
+    "cover_subtitle": "Ни одна встреча не забудется",
+}
+
+
+def other_sample() -> dict:
+    data = json.loads(json.dumps(SAMPLE_WORK))
+    data["title"] = "Пример: бот напоминаний об оплате"
+    first, second = data["screens"]
+    first.update(
+        heading="Бот напоминаний",
+        subheading="Оплаты за неделю",
+        items=[
+            "Клиент: Добрый день, что у меня по счёту?",
+            "Бот: Счёт №214 на 4 800 ₽, срок до пятницы",
+            "Клиент: Можно часть сейчас?",
+            "Бот: Да. Сколько списываем сегодня?",
+            "Клиент: Две тысячи",
+            "Бот: Готово: остаток 2 800 ₽, напомню в четверг",
+        ],
+        numbers=[["Напоминаний", "54"], ["Оплачено", "41"], ["Просрочек", "3"]],
+    )
+    second.update(
+        heading="Оплаты по неделям",
+        numbers=[["Счетов", "96"], ["Оплачено", "78"], ["В среднем", "3 400 ₽"]],
+        table=[
+            ["Неделя", "Выставлено", "Оплачено"],
+            ["1", "24", "22"],
+            ["2", "25", "19"],
+            ["3", "22", "20"],
+            ["4", "25", "17"],
+        ],
+    )
+    return data
 # Нажимать нельзя: открывают браузер с настоящим входом на биржу или запускают работу по ТЗ.
-DANGEROUS = ("send:", "sendgo:", "run:", "fix:", "ses:login:", "ses:check")
+DANGEROUS = ("send:", "sendgo:", "run:", "fix:", "ses:login:", "ses:check", "kw:form:", "kw:go:")
+DANGEROUS += ("pf:form:", "pf:go:")
+# «Другой вариант» каждый раз придумывает новое — нажимается по одному разу на кворк и на пример.
+GENERATIVE = ("kw:more:", "pf:more:")
 TEXT_LIMIT, CAPTION_LIMIT, CALLBACK_LIMIT = 4096, 1024, 64
 HTML_TAGS = frozenset(
     "a b blockquote code del em i ins pre s span strike strong tg-emoji tg-spoiler u".split()
@@ -225,16 +340,27 @@ class Stage:
             extra = {"reply_markup": getattr(method, "reply_markup", None)}
             if name != "SendMessage":
                 extra["caption"] = getattr(method, "caption", None)
+            if name == "SendPhoto":  # фото — фиктивное, но сообщение про него знает
+                extra["photo"] = [
+                    PhotoSize(
+                        file_id=f"photo{self._last}", file_unique_id=f"photo{self._last}", width=1920,
+                        height=1280,
+                    )
+                ]
             sent = self._make(bot, chat_id, self._last, getattr(method, "text", None) or "", **extra)
             self.out.append(sent)
             return sent
-        if name in {"EditMessageText", "EditMessageReplyMarkup"}:
+        if name in {"EditMessageText", "EditMessageCaption", "EditMessageReplyMarkup"}:
             target = self._find(chat_id, method.message_id)
             if target is None:
                 raise LookupError(f"бот правит несуществующее сообщение {chat_id}/{method.message_id}")
+            if name == "EditMessageText" and target.photo:
+                raise Exception("Bad Request: there is no text in the message to edit")  # как Telegram
             change = {"reply_markup": method.reply_markup}
             if name == "EditMessageText":
                 change["text"] = method.text
+            elif name == "EditMessageCaption":
+                change.update(caption=method.caption, text=None)
             fresh = target.model_copy(update=change)  # сообщение неизменяемое — правка это копия
             fresh._bot = target._bot
             self.out[self.out.index(target)] = fresh
@@ -384,12 +510,20 @@ class Model:
     def __init__(self) -> None:
         self.calls = 0
         self.titles: list[str] = []
+        self.market: list[str] = []  # запросы «придумай кворк / пример» — с темой или без
 
     def status(self) -> str:
         return "заглушка QA"
 
     async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
         self.calls += 1
+        if system.startswith(("Ты помогаешь фрилансеру выставить услугу", "Ты помогаешь фрилансеру собрать портфолио")):  # noqa: E501
+            self.market.append(user)  # кворк по анкете или пример работы
+            if "услугу" in system[:40]:
+                return json.dumps(KWORK_OTHER if "уже есть — придумай заметно друг" in user else KWORK, ensure_ascii=False)  # noqa: E501
+            if "уже есть — придумай заметно друг" in user:
+                return json.dumps(other_sample(), ensure_ascii=False)
+            return json.dumps(SAMPLE_WORK, ensure_ascii=False)
         if system.startswith("Ты помогаешь фрилансеру"):  # анкета из рассказа
             return json.dumps(
                 {
@@ -530,7 +664,8 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         if scenario.inside:
             menu = sorted(
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
-                 BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, *(OWN_BUTTONS if actor == OWNER else ())}
+                 BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS,
+                 *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
             catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние
             for text in [*menu, "/start", "/help", "/status", "/orders", "/subscription"]:
@@ -561,6 +696,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         # 2. Кнопки под сообщениями: каждую найденную в своём чате — нажать (кроме опасных).
         mine = [message for message in stage.out if message.chat.id == actor]
         pressed: set[str] = set()
+        forms: set[str] = set()  # какие кнопки формы на Kwork встретились (их не нажимают)
         for _ in range(400):
             pending = [
                 (button, message)
@@ -574,6 +710,8 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             button, message = pending[0]
             data = str(button.callback_data)
             pressed.add(data)
+            if data.startswith(("kw:form:", "pf:form:")):
+                forms.add(data.split(":")[0])
             click = CallbackQuery.model_construct(
                 id=str(len(pressed)),
                 from_user=User(id=actor, is_bot=False, first_name="QA", username="qa"),
@@ -582,7 +720,13 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 message=message,
             )
             click._bot = app.bot
-            if data.startswith(DANGEROUS):
+            # «Другой вариант» каждый раз добавляет новую карточку с такой же кнопкой — по одному
+            # разу на кворк и на пример.
+            stem = data.rsplit(":", 1)[0] + ":"
+            once = data.startswith(GENERATIVE) and any(
+                other.rsplit(":", 1)[0] + ":" == stem for other in pressed - {data}
+            )
+            if data.startswith(DANGEROUS) or once:
                 # Отправить отклик, запустить работу, открыть браузер — смотрим только маршрут.
                 report.skipped += 1
                 if scenario.inside and await first_handler(app, "callback_query", click) is None:
@@ -702,6 +846,58 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 if "Вернул" not in card or TZ_TEXT in card:
                     bug("файлы", "«↩️ Вернуть исходное ТЗ» не вернуло задание с биржи", card[:160])
 
+        if scenario.inside:
+            # 2c. Кворки и примеры работ: придуманы по анкете ещё в шаге 2, там же покручены цена
+            # и срок и выпрошен другой вариант; форма на Kwork — только кнопкой человека, в туре её
+            # не нажимают. Здесь — что карточки были настоящими, тема текстом и карточка из панели.
+            model = app.pipeline.chain.engines[0]
+            said = "\n".join(report.said)
+
+            def captions() -> list[str]:
+                return [m.caption or "" for m in mine() if m.photo]
+
+            if {"kw", "pf"} - forms:
+                bug("кворки", "нет кнопки «Заполнить форму» у кворка или у примера", str(sorted(forms)))
+            for piece in (
+                "🛒 <b>Кворк</b>",
+                "🖼 <b>Пример работы</b>",
+                "📝 <b>Описание</b>",
+                "📋 <b>Что нужно от заказчика</b>",
+                "🎬 <b>Кадры примера</b>",
+            ):
+                if piece not in said:
+                    bug("кворки", "после «Придумать» нет кусочка карточки", piece)
+            if "Заказчику 2 500 ₽" not in said or "Заказчику 3 000 ₽" not in said:
+                bug("кворки", "кнопка цены не сменила цену на карточке кворка")
+            if "срок: 4 дня" not in said:
+                bug("кворки", "кнопка срока не сменила срок на карточке кворка")
+            weak = next((text for text in report.said if "⚠️ Модель не исправила" in text), "")
+            if weak:
+                bug("кворки", "придуманное не прошло проверку по анкете", weak[-200:])
+            if len(captions()) < 6:  # две обложки кворка + по два кадра у двух примеров
+                bug("кворки", "мало картинок: обложка кворка и кадры примера", str(len(captions())))
+            if find("kw:hint") is None:
+                bug("кворки", "нет кнопки «💡 Кворк на свою тему»")
+            else:
+                asked = await click("kw:hint")
+                if "Напиши одним сообщением" not in asked:
+                    bug("кворки", "«💡 Кворк на свою тему» не попросил написать тему", asked[:120])
+                mark, calls = stage.mark(), model.calls
+                await dispatch(app, "message", stage.incoming(actor, THEME, app.bot))
+                inspect()
+                if stage.mark() == mark or not captions() or "🛒 <b>Кворк</b>" not in captions()[-1]:
+                    bug("кворки", "тема текстом не превратилась в карточку кворка", last_text()[:120])
+                if model.calls == calls or f"({THEME})" not in (model.market[-1] if model.market else ""):
+                    bug("кворки", "тема текстом не дошла до модели")
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, BTN_KWORKS, app.bot))
+            inspect()
+            panel = last_text()
+            if stage.mark() == mark or "Кворков ждут решения: 1" not in panel or find("kw:show:") is None:
+                bug("кворки", "панель «🛒 Кворки» не показывает кворк на заданную тему", panel[:200])
+            elif "📝 <b>Описание</b>" not in await click("kw:show:"):
+                bug("кворки", "кнопка кворка на панели не показала карточку", last_text()[:120])
+
         # 3. Что должно быть именно так. Смотрим на всё, что человек видел: первое сообщение
         # бот мог потом убрать — например, цену подписки после «Я оплатил».
         joined = "\n".join(report.said)
@@ -791,6 +987,24 @@ def run_tests() -> list[str]:
     return problems
 
 
+def run_tours(folder: Path) -> list[Report]:
+    """Клик-тур по всем сценариям, каждый — в своём событийном цикле и со своей папкой (иначе два
+    сценария владельца делят одну базу: второй наследует черновики первого)."""
+    reports: list[Report] = []
+    for number, scenario in enumerate(SCENARIOS, start=1):
+        own = folder / str(number)
+        own.mkdir()
+        try:
+            report = asyncio.run(tour(scenario, own))
+        except Exception:  # noqa: BLE001 — не прошедший тур сам по себе баг
+            report = Report(scenario)
+            report.bugs.append(
+                Bug(scenario.name, "упало", "тур не дошёл до конца", traceback.format_exc(limit=4)[-600:])
+            )
+        reports.append(report)
+    return reports
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="QA-прогон бота")
     parser.add_argument("--fast", action="store_true", help="без тестов: только клик-тур")
@@ -800,23 +1014,16 @@ def main() -> int:
     print(f"QA flbot — {datetime.now():%d.%m.%Y %H:%M}")
     problems: list[str] = [] if args.fast else run_tests()
     problems += self_check()
-    reports: list[Report] = []
     with tempfile.TemporaryDirectory(prefix="flbot-qa-") as folder:
-        for scenario in SCENARIOS:
-            try:
-                report = asyncio.run(tour(scenario, Path(folder)))
-            except Exception:  # noqa: BLE001 — не прошедший тур сам по себе баг
-                report = Report(scenario)
-                report.bugs.append(
-                    Bug(scenario.name, "упало", "тур не дошёл до конца", traceback.format_exc(limit=4)[-600:])
-                )
-            reports.append(report)
-            mark = "✔" if not report.bugs else "✘"
-            print(
-                f"  {mark} {scenario.name}: сообщений {report.messages} · нажато {report.pressed}"
-                f" · только маршрут {report.skipped}"
-                + (f" · багов {len(report.bugs)}" if report.bugs else "")
-            )
+        reports = run_tours(Path(folder))
+    for report in reports:
+        scenario = report.scenario
+        mark = "✔" if not report.bugs else "✘"
+        print(
+            f"  {mark} {scenario.name}: сообщений {report.messages} · нажато {report.pressed}"
+            f" · только маршрут {report.skipped}"
+            + (f" · багов {len(report.bugs)}" if report.bugs else "")
+        )
     if args.live:
         from probes.check_offer_form import main as check_form
 
