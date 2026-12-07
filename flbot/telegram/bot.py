@@ -176,6 +176,7 @@ KEEP_DIGESTS = 30  # сколько списков заказов помнят �
 
 MODE_TITLES = {"off": "пауза", "manual": "ручной", "auto": "автоматический"}
 MODE_ICONS = {"manual": "✋", "auto": "🤖", "off": "⏸"}
+NO_AUTOMATION = "В этом боте автоматика выключена — отклик отправь кнопкой «📤», работу запусти «🛠»."
 AUTO_SWITCHES = {
     "auto_replies": "Авто-отклики",
     "auto_jobs": "Авто-выполнение ТЗ",
@@ -314,6 +315,16 @@ class BotApp:
         """Платная копия бота: доступ продаётся по подписке (задан PAYMENT_TEXT)."""
         return bool(self.env.payment_text.strip())
 
+    @property
+    def automation(self) -> bool:
+        """Авто-режим и «Молния» — только в основном боте.
+
+        В платном боте всё делается кнопками: бот пишет черновики, а отправляют отклик и
+        запускают работу сами пользователи. Там же два бота ходили бы на Kwork с одного
+        аккаунта владельца — и каждый отправил бы по отклику.
+        """
+        return not self.paid
+
     def menu(self, chat_id: int) -> ReplyKeyboardMarkup:
         return main_menu(
             is_owner=self.is_owner(chat_id),
@@ -435,7 +446,9 @@ class BotApp:
             text = (
                 "👋 <b>Панель владельца</b>\n\n"
                 "🔍 — собрать заказы · 📊 — состояние · 📝 — анкета, по которой пишутся отклики\n"
-                "👥 — кому открыт доступ · 🎛 — режим и автоматика · 🛠 — работы · ⏸ — пауза\n\n"
+                "👥 — кому открыт доступ · "
+                + ("🎛 — режим и автоматика" if self.automation else "🎛 — режим")
+                + " · 🛠 — работы · ⏸ — пауза\n\n"
             )
         else:
             text = (
@@ -523,14 +536,15 @@ class BotApp:
             text += (
                 "\n\n👑 <b>Только для тебя</b>\n"
                 "👥 <b>Доступ</b> — кто может пользоваться ботом: заявки, одобрение, блок.\n"
-                "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто (сам отбирает и готовит, что включишь "
-                "переключателями) / ⏸ пауза."
                 + (
-                    "\n⚡ <b>Молния</b> — в «🎛 Режим»: лучшие заказы бот отправляет сам за пару "
+                    "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто (сам отбирает и готовит, что включишь "
+                    "переключателями) / ⏸ пауза.\n"
+                    "⚡ <b>Молния</b> — в «🎛 Режим»: лучшие заказы бот отправляет сам за пару "
                     "минут, до 20 в сутки, о каждом пишет. Начинает после твоего первого отклика "
                     "кнопкой «📤»."
-                    if not self.paid
-                    else ""
+                    if self.automation
+                    else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
+                    "отклики отправляются и работы запускаются только кнопками."
                 )
                 + "\n📋 <b>Логи</b> — что бот делает прямо сейчас, ошибки, журналы работ."
             )
@@ -645,6 +659,14 @@ class BotApp:
     # --- режим и автоматика (владелец) ---
 
     def mode_text(self) -> str:
+        if not self.automation:
+            return (
+                "🎛 <b>Режим</b>\n\n"
+                "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
+                "⏸ <b>Пауза</b> — биржи не сканируются.\n\n"
+                "Автоматика в этом боте выключена: бот ничего не отправляет и не запускает сам — "
+                "только по кнопкам «📤 Отправить» и «🛠 Выполнить ТЗ»."
+            )
         auto = self.config.auto
         lightning = (
             f"⚡ <b>Молния</b> — лучшие заказы (⭐ от {auto.lightning_min_fit}, ясное ТЗ, до "
@@ -652,8 +674,6 @@ class BotApp:
             f"за пару минут, до {auto.max_daily_replies} в сутки, о каждом пишет. Начинает после "
             "твоего первого отклика кнопкой «📤» — так проверяется вход. Работает в любом режиме, "
             "кроме паузы.\n\n"
-            if not self.paid
-            else ""
         )
         return (
             "🎛 <b>Режим и автоматика</b>\n\n"
@@ -678,7 +698,7 @@ class BotApp:
         await message.answer(self.mode_text(), reply_markup=self.mode_panel())
 
     def mode_panel(self) -> InlineKeyboardMarkup:
-        return mode_keyboard(self.config, lightning=not self.paid)
+        return mode_keyboard(self.config, automation=self.automation)
 
     async def _rerender_mode(self, callback: CallbackQuery) -> None:
         if isinstance(callback.message, Message):
@@ -691,6 +711,10 @@ class BotApp:
         mode = (callback.data or "").split(":", 1)[1]
         if mode not in MODE_TITLES:
             await callback.answer()
+            return
+        if mode == "auto" and not self.automation:
+            # Кнопку могли нажать в старом сообщении, написанном основной копией бота.
+            await callback.answer(NO_AUTOMATION, show_alert=True)
             return
         self.config.mode = mode
         await self.db.kv_set(MODE_KV, mode)
@@ -708,6 +732,9 @@ class BotApp:
         field = (callback.data or "").split(":", 1)[1]
         if field not in AUTO_SWITCHES:
             await callback.answer()
+            return
+        if not self.automation:
+            await callback.answer(NO_AUTOMATION, show_alert=True)
             return
         value = not getattr(self.config.auto, field)
         setattr(self.config.auto, field, value)
@@ -844,9 +871,11 @@ class BotApp:
                     f"✅ Подписка открыта до {until} включительно.\n\n"
                     "Что дальше:\n"
                     "1. 📝 Анкета — по ней бот пишет отклики.\n"
-                    "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу, чтобы бот "
-                    "отправлял отклики от твоего имени.\n"
-                    "3. Заказы уже собираются — свежие приедут сами."
+                    "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу: он нужен, чтобы "
+                    "отправлять отклики кнопкой «📤» от твоего имени.\n"
+                    "3. Всё делается кнопками: «✍️» у заказа — черновик отклика, «📤» — отправка "
+                    "на биржу, «🛠 Выполнить ТЗ» — работа. Заказы бот собирает сам и присылает "
+                    "списком."
                 )
                 note = f"Подписка до {until}"
             await self.say(target, text, reply_markup=self.menu(target))
@@ -1149,7 +1178,7 @@ class BotApp:
                 if time.monotonic() - flushed >= self.config.digest_flush_sec:
                     stats.delivered += await self.deliver()  # готовое уходит сразу
                     flushed = time.monotonic()
-            if self.config.mode == "auto":
+            if self.automation and self.config.mode == "auto":
                 await self.apply_auto(passed, stats)
             stats.delivered += await self.deliver()
         return stats
@@ -1289,9 +1318,13 @@ class BotApp:
     # --- «Молния»: бот сам отправляет отклики на лучших заказах ---
 
     def lightning_on(self) -> bool:
-        """Переключатель включён, бот не выключил себя сам после неудач — и это основной бот:
-        в платном два бота ходили бы на Kwork с одного аккаунта, и каждый отправил бы свой отклик."""
-        return not self.paid and self.config.auto.lightning and self._lightning_fails < MAX_LIGHTNING_FAILS
+        """Переключатель включён, бот не выключил себя сам после неудач — и автоматика в этой
+        копии вообще есть (см. automation)."""
+        return (
+            self.automation
+            and self.config.auto.lightning
+            and self._lightning_fails < MAX_LIGHTNING_FAILS
+        )
 
     def lightning_eligible(self, item: Processed) -> bool:
         """Заказ, на который «Молния» может ответить сама — без показа хозяину.
@@ -1434,7 +1467,7 @@ class BotApp:
 
     async def lightning_line(self) -> str | None:
         """Состояние «Молнии» одной строкой — для «🏠 Главное» и «📊 Состояние»; None — выключена."""
-        if not self.config.auto.lightning or self.paid:
+        if not self.automation or not self.config.auto.lightning:
             return None
         if not self.lightning_on():
             return f"⚡ Молния: выключилась после {MAX_LIGHTNING_FAILS} неудач подряд — включить: «🎛 Режим»"
@@ -1494,7 +1527,8 @@ class BotApp:
 
     async def cmd_home(self, message: Message) -> None:
         text, muted = await self.home_text(message.chat.id)
-        await message.answer(text, reply_markup=home_keyboard(muted))
+        by_button = not self.automation and self.is_owner(message.chat.id)
+        await message.answer(text, reply_markup=home_keyboard(muted, summary=by_button))
 
     async def cb_home(self, callback: CallbackQuery) -> None:
         """Кнопки экрана «🏠 Главное»: тот же экран командой, но в ответ на нажатие."""
@@ -1510,6 +1544,9 @@ class BotApp:
             await self.show_jobs(chat_id, answer)
         elif action == "notify":
             await self.show_notify(chat_id, answer)
+        elif action == "summary":
+            if self.is_owner(chat_id):
+                await answer(await self.summary_text())
 
     def answer_to(self, chat_id: int, message: Message | None):
         """Куда отвечать обработчику кнопки: в то же сообщение, а его нет — новым сообщением."""
@@ -1725,7 +1762,12 @@ class BotApp:
             previous = previous + [stored["text"]]
         try:
             assessment = await assess_and_propose(
-                self.pipeline.chain, order, persona.as_text(), previous, insist=True
+                self.pipeline.chain,
+                order,
+                persona.as_text(),
+                previous,
+                insist=True,
+                with_cases=bool(persona.cases),
             )
         except EngineBusy:
             return (
@@ -2693,6 +2735,12 @@ class BotApp:
         saved = await self.db.kv_get(AUTO_KV)
         if isinstance(saved, dict):
             self.config.auto = self.config.auto.model_validate({**self.config.auto.model_dump(), **saved})
+        if not self.automation:
+            # В платном боте всё по кнопкам: сохранившиеся режим «авто» и переключатели не действуют.
+            self.config.mode = "manual" if self.config.mode == "auto" else self.config.mode
+            self.config.auto.auto_replies = False
+            self.config.auto.auto_jobs = False
+            self.config.auto.lightning = False
 
     async def run(self, registry, poll_interval_sec: int, poll_jitter_sec: int) -> None:
         self.registry = registry
@@ -2711,7 +2759,8 @@ class BotApp:
                 reply_markup=self.menu(self.owner_id),
             )
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
-        self.spawn(self.sender_loop())
+        if self.automation:
+            self.spawn(self.sender_loop())
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))
         await self.resume_waiting_jobs()
@@ -2724,8 +2773,12 @@ class BotApp:
             poll_task.cancel()
 
     async def scheduled_reports(self, now: datetime | None = None) -> None:
-        """В summary_hour по Москве — цифры дня; в понедельник к ним — цифры недели."""
-        if self.owner_id is None or not 0 <= self.config.summary_hour <= 23:
+        """В summary_hour по Москве — цифры дня; в понедельник к ним — цифры недели.
+
+        В платном боте сводка не приходит сама: там всё по кнопкам — «📊 Сводка за день»
+        в «🏠 Главное».
+        """
+        if not self.automation or self.owner_id is None or not 0 <= self.config.summary_hour <= 23:
             return
         now = now or datetime.now(MSK)
         if now.hour != self.config.summary_hour:
@@ -2734,6 +2787,11 @@ class BotApp:
         if await self.db.kv_get(SUMMARY_KV) == stamp:
             return  # за этот день сводка уже ушла
         await self.db.kv_set(SUMMARY_KV, stamp)
+        await self.say(self.owner_id, await self.summary_text(now))
+
+    async def summary_text(self, now: datetime | None = None) -> str:
+        """Цифры за сутки по Москве; в понедельник — ещё и за прошедшую неделю."""
+        now = now or datetime.now(MSK)
         numbers = await self.stats.snapshot()
         today = numbers["today"]
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
@@ -2755,7 +2813,7 @@ class BotApp:
                 f"📅 <b>Прошедшая неделя</b>: заказов замечено {found_week} · показано {week['shown']} · "
                 f"откликов {week['sent']} · работ {week['jobs']}",
             ]
-        await self.say(self.owner_id, "\n".join(lines))
+        return "\n".join(lines)
 
     async def _poll(self, interval: int, jitter: int) -> None:
         """Круги работы: между полными обходами бирж — быстрые проверки самого нового.

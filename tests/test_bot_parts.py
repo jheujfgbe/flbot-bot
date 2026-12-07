@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -13,7 +14,7 @@ from flbot.core.persona import Persona
 from flbot.core.pipeline import Pipeline, Processed, order_card
 from flbot.engine.base import EngineError
 from flbot.engine.chain import Chain
-from flbot.engine.proposal import assemble, extract_json, parse_answer
+from flbot.engine.proposal import extract_json, parse_answer
 from flbot.engine.style import check_style, similarity
 from flbot.models import Order
 from flbot.platforms.kwork import parse_card
@@ -55,6 +56,16 @@ def test_extract_json_from_fenced_answer():
     assert data == {"fit": 7, "can_execute": True}
 
 
+# Годное письмо: живая речь, три мысли и вопрос, фраза о себе из анкеты, цена и срок в тексте.
+GOOD_REPLY = (
+    "Здравствуйте! Соберу из каталога таблицу с товарами: название, артикул, цена, наличие и ссылка "
+    "на карточку. Формат — Excel, чтобы можно было фильтровать и сортировать по любому столбцу.\n\n"
+    "Один момент учту сразу: каталог подгружает список товаров частями при прокрутке, поэтому "
+    "просто сохранить страницу мало — заберу данные запросами, с паузами между обращениями, "
+    "чтобы сайт не закрыл доступ.\n\n"
+    "Пишу парсеры на Python, такие выгрузки делаю в pandas. Работу сдам за два дня, цена — 4 000 ₽.\n\n"
+    "В таблице нужны все разделы каталога или только выбранные?"
+)
 GOOD_PARTS = {
     "can_execute": True,
     "reason": "",
@@ -62,43 +73,23 @@ GOOD_PARTS = {
     "flags": [],
     "hours": 6,
     "fit": 8,
-    "opening": (
-        "Нужно собрать цены из каталога и сложить в таблицу, чтобы сравнить с конкурентами."
-    ),
-    "insight": (
-        "Не очевидно в задаче одно: у части товаров цена указана за упаковку, а не за штуку."
-    ),
-    "plan": [
-        "Смотрю структуру каталога и объём.",
-        "Пишу парсер и выгрузку в Excel.",
-        "Сверяю выборку вручную.",
-    ],
-    "about": "У меня в анкете это есть: пишу парсеры на Python и собираю данные в таблицы.",
-    "terms": "Срок — два дня, цена 4 000 ₽.",
-    "question": "Сколько примерно позиций в каталоге?",
+    "clarity": 8,
+    "days": 2,
+    "reply": GOOD_REPLY,
 }
-GOOD_REPLY, _ = assemble(GOOD_PARTS)
 
 
-def test_assemble_builds_reply_from_parts():
-    text, problems = assemble(GOOD_PARTS)
-    assert problems == []
-    assert text.split("\n\n") == [
-        GOOD_PARTS["opening"],
-        GOOD_PARTS["insight"],
-        "— Смотрю структуру каталога и объём.\n— Пишу парсер и выгрузку в Excel.\n"
-        "— Сверяю выборку вручную.",
-        GOOD_PARTS["about"],
-        GOOD_PARTS["terms"],
-        GOOD_PARTS["question"],
-    ]
-    _, broken = assemble({"opening": "Суть.", "plan": ["один шаг"], "question": "нет вопроса"})
-    assert broken == [
-        "нет неочевидной детали",
-        "план из 1 шагов, нужно 2–4",
-        "нет срока и цены",
-        "в конце нет вопроса",
-    ]
+def test_good_letter_passes_every_check():
+    assert parse_answer(GOOD_PARTS, persona=PERSONA.as_text()).problems == []
+
+
+def test_letter_keeps_paragraphs_and_loses_markup_noise():
+    """Модель оборачивает письмо в markdown и пишет переносы escaped-символами — всё убирается."""
+    noisy = json.dumps(GOOD_PARTS, ensure_ascii=False).replace("\\n", "\\\\n")
+    noisy = noisy.replace(GOOD_REPLY.splitlines()[0], "### " + GOOD_REPLY.splitlines()[0])
+    noisy = noisy.replace("Соберу", "**Соберу**")
+    assessment = parse_answer(extract_json(f"```json\n{noisy}\n```"), persona=PERSONA.as_text())
+    assert assessment.proposal == GOOD_REPLY and assessment.problems == []
 
 
 def test_style_rejects_cliches_invented_cases_and_twins():
@@ -106,24 +97,30 @@ def test_style_rejects_cliches_invented_cases_and_twins():
     assert check_style(GOOD_REPLY, [GOOD_REPLY]) == ["похож на прошлый отклик на 100%"]
     assert check_style(GOOD_REPLY, ["Совсем другой текст про лендинг и визитку для салона."]) == []
 
-    invented = GOOD_PARTS | {
-        "terms": "Сделаю за два дня. Приложу кейсы, первую неделю бесплатно.",
-    }
-    problems = check_style(assemble(invented)[0])
-    assert any("кейс" in problem for problem in problems)
+    invented = GOOD_REPLY.replace(
+        "Пишу парсеры на Python, такие выгрузки делаю в pandas.",
+        "Опыт 8 лет, регулярно делаю такое. Приложу кейсы, первую неделю бесплатно.",
+    )
+    problems = check_style(invented)
+    assert any(problem.startswith("штамп «кейс»") for problem in problems)  # названо слово, не регулярка
     assert any("бесплатно" in problem for problem in problems)
+    assert any("регулярно" in problem for problem in problems)
 
-    cliches = parse_answer(GOOD_PARTS | {"insight": "Имею большой опыт, гарантирую качество."})
+    cliches = parse_answer(GOOD_PARTS | {"reply": GOOD_REPLY.replace("Один момент", "Имею большой опыт, гарантирую качество. Один момент")})  # noqa: E501
     assert any("штамп" in problem for problem in cliches.problems)
 
 
 def test_price_outside_order_budget_is_a_problem():
-    over = parse_answer(GOOD_PARTS | {"terms": "Срок 3 дня, цена 100 000 ₽."}, 15_000, 45_000)
+    terms = "Работу сдам за два дня, цена — {} ₽."
+
+    def priced(amount: str) -> dict:
+        return GOOD_PARTS | {"reply": GOOD_REPLY.replace("Работу сдам за два дня, цена — 4 000 ₽.", terms.format(amount))}  # noqa: E501
+
+    over = parse_answer(priced("100 000"), 15_000, 45_000)
     assert any("выше бюджета" in problem for problem in over.problems)
-    under = parse_answer(GOOD_PARTS | {"terms": "Сделаю за 2 000 ₽."}, 15_000, 45_000)
+    under = parse_answer(priced("2 000"), 15_000, 45_000)
     assert any("ниже бюджета" in problem for problem in under.problems)
-    inside = parse_answer(GOOD_PARTS | {"terms": "Сделаю за 30 000 ₽."}, 15_000, 45_000)
-    assert inside.problems == []
+    assert parse_answer(priced("30 000"), 15_000, 45_000).problems == []
 
 
 def test_orders_to_bypass_site_protection_are_stopped():
@@ -277,6 +274,59 @@ def stub_chain(answer: object) -> tuple[Chain, StubEngine]:
     from flbot.config import Env
 
     engine = StubEngine(answer)
+    chain = Chain(Env(llm_api_key=""), timeout_sec=5)
+    chain.engines = [engine]
+    return chain, engine
+
+
+# Письма на другие темы — для заказов в одном круге: одинаковое письмо на разные заказы
+# контроль двойников бракует, и заглушка уходила бы в перегенерации.
+OTHER_REPLIES = (
+    "Добрый день! Сделаю лендинг для вашей студии по макету: первый экран с формой, блок с ценами "
+    "и галерея работ. На телефоне блоки встанут в один столбец, кнопки останутся крупными.\n\n"
+    "Форму заявки подключу к вашему Telegram, чтобы заявки не терялись в почте. Если макета нет, "
+    "сначала пришлю структуру страницы на согласование.\n\n"
+    "Соберу страницу за два дня, стоимость обсудим в переписке. Напишите, есть ли у вас готовый "
+    "текст и картинки или подготовить их тоже?",
+    "Переведу справки и свидетельства с английского на русский так, чтобы структура каждого "
+    "документа осталась прежней — печати, подписи и таблицы встанут на свои места.\n\n"
+    "Терминам и названиям учреждений сделаю список в конце, чтобы вы могли сверить их с оригиналом. "
+    "Если какой-то лист читается плохо, отсканируйте его ещё раз в большем разрешении.\n\n"
+    "Работу сдам за два дня. В каком формате нужны файлы — Word или PDF?",
+    "Настрою бота для оповещений: таблица в Google Sheets проверяется каждые десять минут, и о новых "
+    "строках бот пишет в ваш чат. Пока таблица пустая, бот молчит и не мешает.\n\n"
+    "Перед стартом понадобятся ссылка на таблицу и список получателей: как их взять, пришлю "
+    "инструкцией из двух шагов. Запущу за два дня и покажу, как добавлять людей в рассылку.\n\n"
+    "Сколько человек должны получать уведомления?",
+)
+REPLIES = (GOOD_REPLY, *OTHER_REPLIES)
+
+
+class PerOrderEngine(StubEngine):
+    """Каждому новому заказу — своё письмо из набора; один и тот же заказ получает одно и то же.
+    Запоминает запросы модели."""
+
+    def __init__(self, replies: tuple[str, ...] = REPLIES) -> None:
+        super().__init__(None)
+        self.replies = replies
+        self.seen: list[str] = []
+        self.prompts: list[str] = []
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        self.calls += 1
+        self.prompts.append(user)
+        title = re.search(r"^Заголовок: (.*)$", user, re.M).group(1)
+        if title not in self.seen:
+            self.seen.append(title)
+        reply = self.replies[min(self.seen.index(title), len(self.replies) - 1)]
+        return json.dumps(GOOD_PARTS | {"reply": reply}, ensure_ascii=False)
+
+
+def varied_chain() -> tuple[Chain, PerOrderEngine]:
+    """Цепочка, где модель отвечает разными письмами — как настоящая."""
+    from flbot.config import Env
+
+    engine = PerOrderEngine()
     chain = Chain(Env(llm_api_key=""), timeout_sec=5)
     chain.engines = [engine]
     return chain, engine

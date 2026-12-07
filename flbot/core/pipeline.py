@@ -270,7 +270,13 @@ class Pipeline:
         if note:
             return Processed(order, verdict, note=note)
         try:
-            assessment = await assess_and_propose(self.chain, order, persona.as_text(), previous_replies)
+            assessment = await assess_and_propose(
+                self.chain,
+                order,
+                persona.as_text(),
+                previous_replies,
+                with_cases=bool(persona.cases),
+            )
         except EngineError as exc:
             return Processed(order, verdict, note=humanize(exc), busy=isinstance(exc, EngineBusy))
         if assessment is None:

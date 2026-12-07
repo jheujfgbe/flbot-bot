@@ -84,41 +84,48 @@ def _on_off(value: bool) -> str:
     return "вкл ✅" if value else "выкл"
 
 
-def mode_keyboard(config: BotConfig, *, lightning: bool = True) -> InlineKeyboardMarkup:
-    """Панель режима. lightning=False — «Молнию» не показываем: в платном боте она не работает,
-    чтобы два бота не отправляли отклики с одного аккаунта Kwork."""
+def mode_keyboard(config: BotConfig, *, automation: bool = True) -> InlineKeyboardMarkup:
+    """Панель режима. automation=False — только ручной режим и пауза, без переключателей: в платном
+    боте автоматика не работает, там всё делается кнопками (и два бота с одного аккаунта Kwork
+    отправляли бы по отклику каждый)."""
+    mode = "manual" if config.mode == "auto" and not automation else config.mode
+    manual = InlineKeyboardButton(
+        text=f"{'● ' if mode == 'manual' else '▪ '}✋ Ручной", callback_data="mode:manual"
+    )
+    pause = InlineKeyboardButton(
+        text=f"{'● ' if mode == 'off' else '▪ '}⏸ Пауза", callback_data="mode:off"
+    )
+    if not automation:
+        return InlineKeyboardMarkup(inline_keyboard=[[manual, pause]])
     auto: AutoConfig = config.auto
-    current = config.mode
-    marks = {"manual": "▪ ", "auto": "▪ ", "off": "▪ "}
-    marks[current] = "● "
-    rows = [
-        [
-            InlineKeyboardButton(text=f"{marks['manual']}✋ Ручной", callback_data="mode:manual"),
-            InlineKeyboardButton(text=f"{marks['auto']}🤖 Авто", callback_data="mode:auto"),
-            InlineKeyboardButton(text=f"{marks['off']}⏸ Пауза", callback_data="mode:off"),
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
-                callback_data="cfg:auto_replies",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"🛠 Авто-выполнение ТЗ: {_on_off(auto.auto_jobs)}",
-                callback_data="cfg:auto_jobs",
-            )
-        ],
-    ]
-    if lightning:
-        rows.append(
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                manual,
+                InlineKeyboardButton(
+                    text=f"{'● ' if mode == 'auto' else '▪ '}🤖 Авто", callback_data="mode:auto"
+                ),
+                pause,
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
+                    callback_data="cfg:auto_replies",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🛠 Авто-выполнение ТЗ: {_on_off(auto.auto_jobs)}",
+                    callback_data="cfg:auto_jobs",
+                )
+            ],
             [
                 InlineKeyboardButton(
                     text=f"⚡ Молния: {_on_off(auto.lightning)}", callback_data="cfg:lightning"
                 )
-            ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+            ],
+        ]
+    )
 
 
 def digest_keyboard(
@@ -235,8 +242,16 @@ def sessions_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def home_keyboard(notify_paused: bool) -> InlineKeyboardMarkup:
-    """Кнопки экрана «🏠 Главное»."""
+def home_keyboard(notify_paused: bool, *, summary: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день»: она заменяет сводку,
+    которая в платном боте не приходит сама."""
+    notify = InlineKeyboardButton(
+        text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
+        callback_data="home:notify",
+    )
+    tail = [[notify]]
+    if summary:
+        tail[0].append(InlineKeyboardButton(text="📊 Сводка за день", callback_data="home:summary"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -244,12 +259,7 @@ def home_keyboard(notify_paused: bool) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="✍️ К отклику", callback_data="home:reply"),
                 InlineKeyboardButton(text="🛠 Работы", callback_data="home:jobs"),
             ],
-            [
-                InlineKeyboardButton(
-                    text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
-                    callback_data="home:notify",
-                )
-            ],
+            *tail,
         ]
     )
 

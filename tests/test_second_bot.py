@@ -18,7 +18,13 @@ from flbot.platforms import session_store, vault
 from flbot.telegram.access import APPROVED, PENDING, USERS_KEY, AccessGuard
 from flbot.telegram.bot import BotApp
 from flbot.telegram.keyboards import request_access_keyboard
-from tests.test_sessions_transfer import SETTINGS_PATH, TOKEN, FakeCallback, FakeSender
+from tests.test_sessions_transfer import (
+    SETTINGS_PATH,
+    TOKEN,
+    FakeCallback,
+    FakeSender,
+    callbacks,
+)
 
 OFFER = (
     "💳 <b>Подписка — 15 000 ₽ в месяц</b>\n\n"
@@ -140,6 +146,91 @@ async def test_payment_claim_reaches_the_owner_and_he_opens_the_door(tmp_path):
         passed = await AccessGuard(app)(nothing, event(5), {})
         assert passed == "прошёл к боту"
         assert sum(1 for chat, _, _ in app.sent_with_keys if chat == 5) == 1
+    finally:
+        await db.close()
+
+
+async def test_paid_bot_does_everything_by_buttons(tmp_path):
+    """Платный бот — без «Молнии» и автоматики: заказы списком, отклик и работу запускают кнопками."""
+    from datetime import datetime
+
+    from flbot.core.persona import save_persona
+    from flbot.telegram import bot as bot_module
+    from tests.test_bot_parts import GOOD_PARTS, PERSONA, _order, stub_chain
+    from tests.test_live_orders import message
+    from tests.test_subscription import assert_well_formed
+
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        chain, engine = stub_chain(GOOD_PARTS)
+        app = make_bot(db, payment_text=OFFER)
+        app.pipeline.chain = chain
+        assert app.paid and not app.automation
+        # так могло сохраниться в состоянии, пока автоматика в этой копии ещё была
+        await db.kv_set(bot_module.MODE_KV, "auto")
+        await db.kv_set(
+            bot_module.AUTO_KV, {"auto_replies": True, "auto_jobs": True, "lightning": True}
+        )
+        await app.restore_state()
+        assert app.config.mode == "manual"  # авто-режим в этой копии не действует
+        assert not any(
+            (app.config.auto.auto_replies, app.config.auto.auto_jobs, app.config.auto.lightning)
+        )
+        assert not app.lightning_on() and await app.lightning_line() is None
+
+        assert callbacks(app.mode_panel()) == ["mode:manual", "mode:off"]  # ни «Авто», ни переключателей
+        assert "Автоматика в этом боте выключена" in app.mode_text() and "Молния" not in app.mode_text()
+        # кнопки из старого сообщения (их писала основная копия бота) ничего не включают
+        click = FakeCallback(1, "mode:auto")
+        await app.cb_mode(click)
+        assert app.config.mode == "manual" and bot_module.NO_AUTOMATION in click.answers
+        click = FakeCallback(1, "cfg:auto_jobs")
+        await app.cb_auto(click)
+        assert not app.config.auto.auto_jobs and bot_module.NO_AUTOMATION in click.answers
+        click = FakeCallback(1, "mode:off")
+        await app.cb_mode(click)
+        assert app.paused  # ручной режим и пауза остаются
+
+        msg, shown = message(1)
+        await app.cmd_help(msg)
+        help_text = shown[0][0]
+        assert "Автоматика в этом боте выключена" in help_text and "Молния" not in help_text
+
+        # круг скана: черновик пишет, а авто-режим и «Молния» не запускаются — что бы ни было в настройках
+        await app.cb_mode(FakeCallback(1, "mode:manual"))
+        await save_persona(db, 1, PERSONA)
+        auto_runs: list = []
+        app.config.mode, app.config.auto.auto_replies = "auto", True  # как будто так в settings.yaml
+
+        async def fake_auto(passed, stats) -> None:
+            auto_runs.append(passed)
+
+        app.apply_auto = fake_auto
+
+        async def fetch(quick=False):
+            return [_order()]
+
+        app.registry = SimpleNamespace(statuses={}, fetched={"kwork"}, fetch_orders=fetch)
+        await app.run_scan()
+        assert engine.calls == 1 and auto_runs == [] and app._outbox.empty()
+
+        # вечерняя сводка не приходит сама — она за кнопкой в «🏠 Главное»
+        await app.stats.bump("sent", 3)
+        now = datetime.now(bot_module.MSK).replace(hour=app.config.summary_hour)
+        before = len(app.bot.sent)
+        await app.scheduled_reports(now)
+        assert len(app.bot.sent) == before
+        msg, shown = message(1)
+        await app.cmd_home(msg)
+        assert callbacks(shown[0][1]) == [
+            "home:orders", "home:reply", "home:jobs", "home:notify", "home:summary",
+        ]
+        await app.cb_home(FakeCallback(1, "home:summary"))
+        assert "Сводка за" in app.bot.sent[-1] and "Откликов отправлено: 3" in app.bot.sent[-1]
+        assert_well_formed(app.bot.sent[before:])
+        msg, shown = message(5)
+        await app.cmd_home(msg)  # пользователю — цифры бота не показываем
+        assert "home:summary" not in callbacks(shown[0][1])
     finally:
         await db.close()
 

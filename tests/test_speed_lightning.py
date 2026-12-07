@@ -26,7 +26,15 @@ from flbot.platforms.kwork import KworkAdapter
 from flbot.platforms.registry import PlatformStatus, Registry
 from flbot.telegram import bot as bot_module
 from flbot.telegram.keyboards import digest_keyboard
-from tests.test_bot_parts import GOOD_PARTS, PERSONA, StubEngine, _order, stub_chain
+from tests.test_bot_parts import (
+    GOOD_PARTS,
+    GOOD_REPLY,
+    PERSONA,
+    PerOrderEngine,
+    _order,
+    stub_chain,
+    varied_chain,
+)
 from tests.test_live_orders import message
 from tests.test_sessions_transfer import TOKEN, FakeCallback, callbacks, make_app
 from tests.test_subscription import assert_well_formed
@@ -109,18 +117,26 @@ def test_deadline_is_short_but_realistic():
 
 
 def test_reply_must_name_the_price_the_bot_puts_in_the_form():
-    terms = "Срок — два дня, цена {} ₽."
-    wrong = parse_answer(GOOD_PARTS | {"terms": terms.format("4 000")}, price=5000)
+    terms = "Работу сдам за два дня, цена — {} ₽."
+
+    def letter(amount: str) -> dict:
+        reply = GOOD_REPLY.replace("Работу сдам за два дня, цена — 4 000 ₽.", terms.format(amount))
+        return GOOD_PARTS | {"reply": reply}
+
+    wrong = parse_answer(letter("4 000"), price=5000)
     assert any("ровно 5 000 ₽" in problem for problem in wrong.problems)
-    right = parse_answer(GOOD_PARTS | {"terms": terms.format("5 000")}, price=5000)
+    right = parse_answer(letter("5 000"), price=5000)
     assert not any("ровно" in problem for problem in right.problems)
 
 
 def test_promise_to_be_paid_only_for_the_result_is_stopped():
     """Настоящая модель написала «оплата только за результат» — обещание, которого бот не давал."""
-    terms = "Срок — два дня, цена 5 000 ₽, оплата только за результат."
-    promise = parse_answer(GOOD_PARTS | {"terms": terms}, price=5000)
-    assert any("штамп" in problem for problem in promise.problems)
+    reply = GOOD_REPLY.replace(
+        "Работу сдам за два дня, цена — 4 000 ₽.",
+        "Работу сдам за два дня, цена 5 000 ₽, оплата только за результат.",
+    )
+    promise = parse_answer(GOOD_PARTS | {"reply": reply}, price=5000)
+    assert any(problem.startswith("штамп") for problem in promise.problems)
 
 
 def test_orders_with_a_crowd_of_replies_are_marked_as_late():
@@ -218,7 +234,7 @@ async def test_a_broken_category_page_stops_only_its_own_pages(monkeypatch):
 async def test_quick_pass_processes_only_what_just_appeared(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
-        chain, engine = stub_chain(GOOD_PARTS)
+        chain, engine = varied_chain()
         app = make_app(db, chain)
         app.owner_id = 1
         app.config.auto.lightning = False
@@ -246,14 +262,7 @@ async def test_quick_pass_processes_only_what_just_appeared(tmp_path):
 async def test_new_orders_jump_ahead_of_a_backlog_during_a_long_scan(tmp_path, monkeypatch):
     db = await Database.open(tmp_path / "bot.db")
     try:
-        prompts: list[str] = []
-
-        class Engine(StubEngine):
-            async def complete(self, system, user, *, timeout_sec=90):
-                prompts.append(user)
-                return await super().complete(system, user, timeout_sec=timeout_sec)
-
-        engine = Engine(GOOD_PARTS)
+        engine = PerOrderEngine()
         chain, _ = stub_chain(GOOD_PARTS)
         chain.engines = [engine]
         app = make_app(db, chain)
@@ -281,8 +290,8 @@ async def test_new_orders_jump_ahead_of_a_backlog_during_a_long_scan(tmp_path, m
         monkeypatch.setattr(app, "quick_overdue", lambda: True)
         await app.run_scan()
         assert engine.calls == 4
-        assert "Свежий" in prompts[0]  # зашёл вперёд накопившихся, не стал ждать конца обхода
-        assert "Старый 1" in "".join(prompts[1:])
+        assert "Свежий" in engine.prompts[0]  # зашёл вперёд накопившихся, не стал ждать конца обхода
+        assert "Старый 1" in "".join(engine.prompts[1:])
     finally:
         await db.close()
 
