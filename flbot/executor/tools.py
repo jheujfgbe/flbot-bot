@@ -10,8 +10,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from flbot.executor.documents import read_document
+
 MAX_FILE = 200_000  # знаков в ответе инструмента
 SHELL_TIMEOUT = 120  # секунд на одну команду
+DOCUMENT_MAX_BYTES = 50 * 1024 * 1024  # больше этого файл заказчика не читается
 
 # Команды, способные повредить систему: агент работает с правами владельца компьютера.
 DANGEROUS = re.compile(
@@ -78,13 +81,28 @@ class Tools:
         text = target.read_text(encoding="utf-8", errors="replace")
         return text[:MAX_FILE] if text else "(файл пуст)"
 
+    def read_document(self, path: str, member: str = "", offset: int = 0) -> str:
+        """Файл заказчика текстом: Word, Excel, PowerPoint, PDF, архивы — по кускам.
+
+        read_file для них покажет кашу из служебных знаков, а здесь — текст документа.
+        """
+        target = self._safe(path)
+        if target.is_dir():
+            return f"{path} — это папка. Вот что внутри:\n{self.list_files(prefix=path)}"
+        if not target.is_file():
+            raise ToolError(f"файла {path} нет в папке заказа")
+        if target.stat().st_size > DOCUMENT_MAX_BYTES:
+            raise ToolError("файл больше 50 МБ — прочитать целиком не получится")
+        self._log(f"read_document {path}" + (f" ({member})" if member else ""))
+        return read_document(target, None, member=str(member or ""), offset=max(0, int(offset)))
+
     def list_files(self, prefix: str = "") -> str:
         base = self._safe(prefix) if prefix else self.workdir
         rows = []
         for item in sorted(base.rglob("*")):
             if any(part in {".git", "__pycache__", ".venv", "node_modules"} for part in item.parts):
                 continue
-            rel = item.relative_to(self.workdir)
+            rel = item.relative_to(self.workdir).as_posix()  # всегда через «/»: как в путях инструмента
             rows.append(f"{rel}/" if item.is_dir() else f"{rel} ({item.stat().st_size} Б)")
             if len(rows) >= 200:
                 rows.append("…")
@@ -133,7 +151,7 @@ class Tools:
     def dispatch(self, name: str, args: dict) -> str:
         """Вызов инструмента по имени из tool_call; ошибки превращаются в текст для модели."""
         try:
-            if name not in ("write_file", "read_file", "list_files", "run_shell"):
+            if name not in ("write_file", "read_file", "read_document", "list_files", "run_shell"):
                 return f"ОТКАЗ: неизвестный инструмент {name}"
             result = getattr(self, name)(**args)
         except ToolError as exc:
@@ -166,6 +184,26 @@ TOOLS_SPEC = [
             "parameters": {
                 "type": "object",
                 "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document",
+            "description": (
+                "Прочитать файл заказчика текстом: Word, Excel, PowerPoint, PDF, архив (для архива "
+                "укажи member — имя файла внутри), CSV, HTML. Отдаёт по 12000 знаков; для "
+                "продолжения вызови снова с offset из подсказки в конце."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "member": {"type": "string"},
+                    "offset": {"type": "integer"},
+                },
                 "required": ["path"],
             },
         },

@@ -92,11 +92,14 @@ GONE_NOTE = (
 )
 
 
-def order_card(processed: Processed, markup: bool = False, gone: bool = False) -> str:
+def order_card(
+    processed: Processed, markup: bool = False, gone: bool = False, tz_note: str = ""
+) -> str:
     """Карточка заказа. markup=True — HTML для Telegram, иначе чистый текст.
 
     gone — биржа больше не показывает заказ: говорим об этом сразу, а ТЗ оставляем —
     по нему ещё могут работать.
+    tz_note — строка о том, что ТЗ здесь поправлено самим человеком (у каждого своя правка).
     """
     order, assessment = processed.order, processed.assessment
     esc = html.escape if markup else (lambda text: text)
@@ -126,6 +129,8 @@ def order_card(processed: Processed, markup: bool = False, gone: bool = False) -
         lines.append(
             f"\n📄 <b>ТЗ</b>\n<blockquote expandable>{text}</blockquote>" if markup else f"\nТЗ:\n{text}"
         )  # noqa: E501
+    if tz_note:
+        lines.append(f"\n{esc(tz_note)}")
 
     if gone:
         return "\n".join(lines)

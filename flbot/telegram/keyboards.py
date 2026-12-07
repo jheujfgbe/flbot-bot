@@ -177,9 +177,11 @@ def card_keyboard(
     can_send: bool = False,
     already_sent: bool = False,
     gone: bool = False,
+    edited: bool = False,
 ) -> InlineKeyboardMarkup:
     """Кнопки полной карточки заказа. gone — биржа заказ больше не показывает: новый отклик поздно,
-    а «Выполнить ТЗ» остаётся: заказ закрывается и тогда, когда заказчик выбрал этого исполнителя."""
+    а «Выполнить ТЗ» остаётся: заказ закрывается и тогда, когда заказчик выбрал этого исполнителя.
+    edited — этот человек уже поправил ТЗ или приложил файлы (у каждого свои)."""
     key = order_key(item)
     rows = []
     if gone:
@@ -202,14 +204,67 @@ def card_keyboard(
                     InlineKeyboardButton(text="🔄 Переписать", callback_data=f"redo:{key}"),
                 ]
             )
+    work = [
+        InlineKeyboardButton(
+            text="✏️ ТЗ и файлы ✓" if edited else "✏️ ТЗ и файлы", callback_data=f"tz:{key}"
+        )
+    ]
     if item.declined is None:
-        rows.append([InlineKeyboardButton(text="🛠 Выполнить ТЗ", callback_data=f"run:{key}")])
+        work.append(InlineKeyboardButton(text="🛠 Выполнить ТЗ", callback_data=f"run:{key}"))
+    rows.append(work)
     tail = []
     if item.order.url:
         tail.append(InlineKeyboardButton(text="🔗 Открыть заказ", url=item.order.url))
     tail.append(InlineKeyboardButton(text="❌ Скрыть", callback_data=f"hide:{key}"))
     rows.append(tail)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tz_keyboard(key: str, *, edited: bool) -> InlineKeyboardMarkup:
+    """Панель правки ТЗ: «Готово» — вернуться к карточке; «↩️» — убрать и текст, и файлы."""
+    rows = [[InlineKeyboardButton(text="✅ Готово", callback_data=f"tzdone:{key}")]]
+    if edited:
+        rows[0].append(
+            InlineKeyboardButton(text="↩️ Вернуть исходное ТЗ", callback_data=f"tzreset:{key}")
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def attach_keyboard(title: str) -> InlineKeyboardMarkup:
+    """Файл пришёл без заказа: приложить его к последнему заказу, который человек открывал."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"📎 К заказу «{title[:30]}»", callback_data="att")]
+        ]
+    )
+
+
+def persona_keyboard() -> InlineKeyboardMarkup:
+    """Вход в анкету: рассказ своими словами — текстом; по одному вопросу — кнопкой."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✍️ Ответить по вопросам", callback_data="pers:ask")]
+        ]
+    )
+
+
+def story_keyboard() -> InlineKeyboardMarkup:
+    """Черновик анкеты из рассказа: сохранить или пройти по вопросам с этими ответами."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Всё верно, сохранить", callback_data="pers:save")],
+            [InlineKeyboardButton(text="✍️ Исправить по вопросам", callback_data="pers:ask")],
+        ]
+    )
+
+
+def case_keyboard(key: str) -> InlineKeyboardMarkup:
+    """Работа сдана заказчику: записать её в анкету как реальную работу."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ В анкету как работу", callback_data=f"pers:add:{key}")]
+        ]
+    )
 
 
 def sessions_keyboard(

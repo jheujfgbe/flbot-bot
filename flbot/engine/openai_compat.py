@@ -26,7 +26,11 @@ _TRANSIENT_STATUS = {408, 409, 500, 502, 503, 504}  # обрыв на сторо
 _RATE_LIMITED = ("rate limit reached", "rate limit has been reached", "concurrency")  # код 1302/1305
 _STATUS = re.compile(r"Error code:\s*(\d+)")
 COOLDOWN_SEC = 90  # сколько отдыхает модель после лимита запросов
-ATTEMPTS = 3  # попыток при обрыве связи или 5xx, с короткими паузами
+OVERLOAD_STRIKES = 3  # столько раз подряд «перегружена» — и модель отдыхает, как после лимита
+ATTEMPTS = 3  # попыток при обрыве связи или 5xx, с короткими паузами — у последней модели
+FIRST_TRY_SEC = 25  # срок первой попытки, пока есть запасная модель: зависшая не должна тормозить
+HANG_COOLDOWN_SEC = 300  # модель висела до таймаута — столько отдыхает, пока работает запасная
+GLITCH_COOLDOWN_SEC = 30  # обрыв связи или 5xx у модели с запасной: короткий отдых
 _sleep = asyncio.sleep  # паузы между повторами; тесты подменяют
 
 
@@ -73,6 +77,7 @@ class OpenAICompatEngine(Engine):
         # съедает лимит токенов. Для откликов и работы с инструментами хватает ответа без него.
         self._thinking = {"thinking": {"type": "enabled" if thinking else "disabled"}}
         self._cooldown: dict[str, float] = {}
+        self._strikes: dict[str, int] = {}  # модель → сколько раз подряд сказала «перегружена»
 
     def resting(self, model: str) -> bool:
         return self._cooldown.get(model, 0) > time.monotonic()
@@ -101,12 +106,16 @@ class OpenAICompatEngine(Engine):
         """
         faults: list[tuple[str, str]] = []  # модель → причина, которую не исправить ожиданием
         busy: list[tuple[str, str]] = []  # модель → временная причина
+        awake = [model for model in self.models if not self.resting(model)]
         for model in self.models:
-            if self.resting(model):
+            if model not in awake:
                 busy.append((model, "лимит запросов к модели"))
                 continue
+            # Запасная — следующая модель, которая сейчас не отдыхает. Пока она есть, эта модель
+            # не удерживает запрос: одна попытка и короткий срок, а зависшая уходит отдыхать.
+            spare = awake.index(model) < len(awake) - 1
             try:
-                return await self._request(model, messages, tools, timeout_sec)
+                return await self._request(model, messages, tools, timeout_sec, spare=spare)
             except EngineBusy as exc:
                 busy.append((model, str(exc)))
             except EngineError as exc:
@@ -117,9 +126,24 @@ class OpenAICompatEngine(Engine):
             raise EngineError(_unique(faults))
         raise EngineBusy(_unique(busy))
 
-    async def _request(self, model: str, messages: list[dict], tools: list[dict] | None, timeout_sec: int):
-        """Одна модель; при обрыве связи или 5xx — ещё до ATTEMPTS раз с короткими паузами."""
-        for attempt in range(ATTEMPTS):
+    def _rest(self, model: str, seconds: int) -> None:
+        self._cooldown[model] = time.monotonic() + seconds
+
+    async def _request(
+        self,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        timeout_sec: int,
+        *,
+        spare: bool,
+    ):
+        """Одна модель. У последней (запасных нет) — все попытки и весь срок: обрыв связи или 5xx
+        повторяются до ATTEMPTS раз с короткими паузами. Пока есть запасная — одна попытка короче
+        полного срока: модель, которая виснет, не должна держать отклик лишние минуты."""
+        attempts = 1 if spare else ATTEMPTS
+        budget = min(timeout_sec, FIRST_TRY_SEC) if spare else timeout_sec
+        for attempt in range(attempts):
             try:
                 response = await asyncio.wait_for(
                     self._client.chat.completions.create(
@@ -130,22 +154,33 @@ class OpenAICompatEngine(Engine):
                         max_tokens=4000 if tools else 2000,
                         extra_body=self._thinking,
                     ),
-                    timeout=timeout_sec,
+                    timeout=budget,
                 )
             except Exception as exc:  # noqa: BLE001 — SDK кидает много своих исключений
                 log.info("модель %s, попытка %d: %s", model, attempt + 1, exc)
                 kind = _kind(exc)
                 if kind == "busy":
                     if _limited(exc):
-                        self._cooldown[model] = time.monotonic() + COOLDOWN_SEC
+                        self._rest(model, COOLDOWN_SEC)
                         raise EngineBusy("лимит запросов к модели") from exc
+                    self._strikes[model] = self._strikes.get(model, 0) + 1
+                    if self._strikes[model] >= OVERLOAD_STRIKES:
+                        # Третья «перегрузка» подряд: не долбить её каждым запросом — дать отдохнуть.
+                        self._strikes[model] = 0
+                        self._rest(model, COOLDOWN_SEC)
                     raise EngineBusy("сервис модели перегружен") from exc
                 if kind == "permanent":
                     raise EngineError(humanize(exc)) from exc
+                if spare:
+                    # Обрыв связи, 5xx или таймаут — а запасная ждёт: не задерживаемся.
+                    hung = isinstance(exc, TimeoutError) or "tim" in str(exc).lower()
+                    self._rest(model, HANG_COOLDOWN_SEC if hung else GLITCH_COOLDOWN_SEC)
+                    raise EngineBusy(humanize(exc)) from exc
                 if attempt == ATTEMPTS - 1:
                     raise EngineBusy(humanize(exc)) from exc
                 await _sleep(2 * (attempt + 1))
                 continue
+            self._strikes[model] = 0
             if not response.choices:
                 raise EngineError("модель вернула пустой список вариантов")
             return response.choices[0].message

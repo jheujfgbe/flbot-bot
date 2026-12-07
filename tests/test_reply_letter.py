@@ -25,6 +25,7 @@ from flbot.engine.proposal import (
     price_problems,
     self_problems,
     self_sentences,
+    split_paragraphs,
     suggest_days,
     vary_greeting,
 )
@@ -353,3 +354,29 @@ async def test_insisting_owner_overrules_the_model_refusal():
     engine = Sequence([GOOD_PARTS | {"can_execute": False, "reason": "нужен выезд"}])
     insisted = await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text(), insist=True)
     assert insisted is not None and insisted.can_execute and insisted.proposal == GOOD_REPLY
+
+
+def test_letter_written_as_one_solid_paragraph_is_split_without_changing_a_word():
+    """Маленькая модель пишет письмо без абзацев, и переспрашивание не помогает —
+    на живом ключе три перегенерации дали тот же сплошной текст. Абзацы расставляет код."""
+    solid = " ".join(GOOD_REPLY.split())
+    assert "\n" not in solid
+    split = split_paragraphs(solid)
+    assert " ".join(split.split()) == solid  # ни слова не изменилось — только абзацы
+    paragraphs = split.split("\n\n")
+    assert len(paragraphs) == 4  # приветствие с делом, подробности, о себе, вопрос
+    assert paragraphs[0].startswith("Здравствуйте!") and paragraphs[-1].endswith("?")
+    assert paragraphs[2].startswith("Пишу парсеры")  # о себе — с нового абзаца
+    assert split_paragraphs(GOOD_REPLY) == GOOD_REPLY  # письмо с абзацами не трогают
+    assert split_paragraphs("Привет! Сделаю за два дня.") == "Привет! Сделаю за два дня."  # нечего делить
+    points = " ".join(f"Пункт {number} сделаю аккуратно и проверю перед сдачей." for number in range(1, 13))
+    long_text = f"Привет! {points} Подходит?"
+    assert all(len(part) <= 460 for part in split_paragraphs(long_text).split("\n\n"))  # без стен текста
+
+
+async def test_solid_paragraph_letter_passes_on_the_first_try():
+    solid = " ".join(GOOD_REPLY.split())
+    engine = Sequence([GOOD_PARTS | {"reply": solid}])
+    result = await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text())
+    assert result is not None and " ".join(result.proposal.split()) == solid and result.problems == []
+    assert engine.calls == 1  # без перегенераций: каждая стоила бы ещё двух обращений к модели

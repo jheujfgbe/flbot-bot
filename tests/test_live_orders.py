@@ -316,7 +316,11 @@ def test_closed_card_keeps_the_task_text_and_the_job_button():
         for data in callbacks(card_keyboard(item, drafted=True, can_send=True, gone=True))
         if data  # у кнопки-ссылки на заказ данных нет
     ]
-    assert pressed == ["noop", "run:kwork:1", "hide:kwork:1"]
+    assert pressed == ["noop", "tz:kwork:1", "run:kwork:1", "hide:kwork:1"]
+    # Правка ТЗ и файлы доступны и на закрытом заказе: по нему ещё могут работать.
+    plain = card_keyboard(item, drafted=True, can_send=True, gone=True, edited=True)
+    labels = [b.text for row in plain.inline_keyboard for b in row]
+    assert "✏️ ТЗ и файлы ✓" in labels
 
 
 def test_list_header_takes_its_own_title_and_note():

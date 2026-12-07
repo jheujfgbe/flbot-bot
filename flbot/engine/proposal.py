@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections import Counter
@@ -16,6 +17,8 @@ from dataclasses import dataclass, field
 from flbot.engine.chain import Chain
 from flbot.engine.style import check_style
 from flbot.models import CURRENCY_SYMBOLS, Order
+
+log = logging.getLogger(__name__)
 
 SYSTEM = """Ты — фрилансер, который откликается на заказ на бирже. Оцени заказ и напиши отклик — \
 письмо, которое заказчик прочтёт как письмо живого человека, профессионала, вчитавшегося в его \
@@ -286,7 +289,52 @@ def _letter(value) -> str:
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     text = re.sub(r"^\s*[-*•]+\s+", "— ", text, flags=re.M)
     text = re.sub(r"^\s*\d+[).]\s*", "", text, flags=re.M)
-    return text.strip()
+    return split_paragraphs(text.strip())
+
+
+# Приветствие в начале письма: с ним первый абзац не выглядит оторванным от дела.
+_GREETING_START = re.compile(
+    r"^(?:привет\w*|здравств\w*|добр(?:ый|ое) (?:день|вечер|утро)|доброе утро|хай|здорово)[!,.—\s]*$",
+    re.I,
+)
+_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+(?=[А-ЯЁA-Z«\"(])")
+
+
+def split_paragraphs(text: str) -> str:
+    """Письмо одним сплошным абзацем — разбить на короткие, не трогая ни слова.
+
+    Маленькая модель то и дело присылает письмо без абзацев, и словами её это не исправить:
+    три перегенерации дают тот же сплошной текст. Абзацы расставляются по предложениям:
+    приветствие с первым делом, подробности, слова о себе и вопрос — каждый отдельно.
+    """
+    if len(re.split(r"\n\s*\n|\n", text.strip())) >= 2:
+        return text
+    sentences = [part.strip() for part in _SENTENCE_END.split(text.strip()) if part.strip()]
+    if len(sentences) < 3:
+        return text
+    first = sentences[:1]
+    rest = sentences[1:]
+    if _GREETING_START.match(first[0]) and rest:
+        first.append(rest.pop(0))
+    last = []
+    if rest and rest[-1].endswith("?"):
+        last.append(rest.pop())  # вопрос заказчику — всегда отдельной последней строкой
+    return "\n\n".join(" ".join(group) for group in [first, *_paragraphs_of(rest), last])
+
+
+PARAGRAPH_LIMIT = 450  # знаков на абзац: длиннее читается как стена текста
+
+
+def _paragraphs_of(sentences: list[str]) -> list[list[str]]:
+    """Остальные предложения — короткими абзацами; о себе исполнитель говорит с нового абзаца."""
+    groups: list[list[str]] = []
+    for number, sentence in enumerate(sentences):
+        fresh = not groups or (number > 0 and _SELF_MARK.match(sentence.lower()))
+        if fresh or sum(len(part) for part in groups[-1]) + len(sentence) > PARAGRAPH_LIMIT:
+            groups.append([sentence])
+        else:
+            groups[-1].append(sentence)
+    return groups
 
 
 NO_PERSONA = "(анкета не заполнена)"
@@ -634,7 +682,7 @@ async def assess_and_propose(
     if insist:
         user += INSIST_NOTE
     best: Assessment | None = None
-    for _ in range(attempts):
+    for attempt in range(1, attempts + 1):
         prompt = user
         if best is not None and best.problems:
             problems = "; ".join(best.problems)
@@ -645,6 +693,7 @@ async def assess_and_propose(
             if insist:
                 data["can_execute"] = True
         except ValueError:
+            log.info("отклик «%s», попытка %d: ответ не JSON", order.title[:40], attempt)
             continue
         assessment = parse_answer(
             data,
@@ -654,6 +703,13 @@ async def assess_and_propose(
             price,
             previous_replies,
             with_cases=with_cases,
+        )
+        # Что не понравилось контролю — в журнал: по нему видно, какое правило мешает чаще прочих.
+        log.info(
+            "отклик «%s», попытка %d: %s",
+            order.title[:40],
+            attempt,
+            "; ".join(assessment.problems) or "чисто",
         )
         if not assessment.can_execute:
             return assessment  # заказ не берём — отклик не нужен

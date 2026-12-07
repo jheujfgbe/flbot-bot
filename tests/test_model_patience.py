@@ -139,6 +139,73 @@ async def test_connection_lost_for_good_is_still_temporary(monkeypatch):
     assert len(calls) == 3
 
 
+async def test_hanging_model_does_not_hold_up_the_spare(monkeypatch):
+    """Модель виснет до таймаута, а запасная отвечает: держать отклик лишние минуты нельзя."""
+    engine, calls, pauses = scripted_engine(monkeypatch, a=[TimeoutError()], b=[])
+    assert await engine.complete("система", "вопрос") == "готово"
+    assert calls == ["a", "b"] and pauses == []
+    assert engine.resting("a")  # зависнувшая отдыхает, пока работает запасная
+    assert await engine.complete("система", "вопрос") == "готово"
+    assert calls == ["a", "b", "b"]
+
+
+async def test_connection_glitch_with_a_spare_model_moves_on_without_retrying(monkeypatch):
+    engine, calls, pauses = scripted_engine(monkeypatch, a=[ApiError(503, "Error code: 503 - Down")], b=[])
+    assert await engine.complete("система", "вопрос") == "готово"
+    assert calls == ["a", "b"] and pauses == []
+    assert engine.resting("a")
+
+
+async def test_model_that_keeps_saying_overloaded_gets_a_rest(monkeypatch):
+    engine, calls, _ = scripted_engine(monkeypatch, a=[ApiError(429, OVERLOADED)], b=[])
+    for _ in range(openai_compat.OVERLOAD_STRIKES):
+        assert await engine.complete("система", "вопрос") == "готово"
+    assert calls == ["a", "b"] * openai_compat.OVERLOAD_STRIKES
+    assert engine.resting("a")  # надоело отвечать «перегружена» каждым запросом — пусть отдохнет
+    assert await engine.complete("система", "вопрос") == "готово"
+    assert calls[-2:] == ["b", "b"]
+    # хороший ответ списывает счётчик: одна перегрузка после него — ещё не повод отдыхать
+    rested, _, _ = scripted_engine(monkeypatch, a=[ApiError(429, OVERLOADED), None], b=[])
+    assert await rested.complete("система", "вопрос") == "готово"
+    assert await rested.complete("система", "вопрос") == "готово" and not rested.resting("a")
+    assert await rested.complete("система", "вопрос") == "готово"
+    assert not rested.resting("a") and rested._strikes["a"] == 0
+
+
+async def test_a_slow_answer_is_waited_for_only_when_there_is_nobody_else(monkeypatch):
+    """Пока есть запасная, модель получает короткий срок; последней достаётся весь срок."""
+    monkeypatch.setattr(openai_compat, "FIRST_TRY_SEC", 0.05)
+    calls: list[str] = []
+    slow = asyncio.Event()
+    message = SimpleNamespace(content="готово", tool_calls=None)
+
+    async def create(model: str, **kwargs):
+        calls.append(model)
+        if slow.is_set():
+            await asyncio.sleep(0.3)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    def engine(models: list[str]):
+        one = openai_compat.OpenAICompatEngine("https://example.invalid/v1", "key", models)
+        one._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        return one
+
+    slow.set()
+    pair = engine(["a", "b"])
+    assert await pair.complete("система", "вопрос", timeout_sec=5) == "готово"
+    assert calls == ["a", "b"] and pair.resting("a")  # a не уложилась в короткий срок — ждём b
+    slow.clear()
+    assert await pair.complete("система", "вопрос", timeout_sec=5) == "готово"
+    assert calls == ["a", "b", "b"]  # a ещё отдыхает — спросили только b
+    pair._cooldown.clear()  # отдых закончился — первой снова спрашивают основную
+    assert await pair.complete("система", "вопрос", timeout_sec=5) == "готово"
+    assert calls[-1] == "a" and not pair.resting("a")
+    alone = engine(["only"])
+    slow.set()
+    assert await alone.complete("система", "вопрос", timeout_sec=5) == "готово"
+    assert calls[-1] == "only" and not alone.resting("only")  # единственной модели — весь срок
+
+
 async def test_overload_pauses_the_chain_briefly_and_is_not_a_breakdown():
     chain, engine = stub_chain(EngineBusy("сервис модели перегружен"))
     with pytest.raises(EngineBusy):

@@ -15,6 +15,7 @@ from flbot.db import Database
 from flbot.engine.chain import Chain
 from flbot.platforms import session_store, vault
 from flbot.platforms.browser import ON_WINDOWS, SESSION_MISSING, SessionError, Sessions
+from flbot.telegram import bot as bot_module
 from flbot.telegram import keyboards
 from flbot.telegram.bot import BotApp, setup_repo_url
 from tests.test_bot_parts import GOOD_PARTS, GOOD_REPLY, PERSONA, StubEngine, _order
@@ -414,6 +415,7 @@ async def test_send_uses_only_the_draft_written_for_this_user(tmp_path):
 async def test_session_file_from_chat_is_installed_and_checked(tmp_path, monkeypatch):
     use_test_key(monkeypatch)
     monkeypatch.setattr(session_store, "SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(bot_module, "ROOT", tmp_path)  # файлы заказов — во временную папку
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = make_app(db)
@@ -436,9 +438,16 @@ async def test_session_file_from_chat_is_installed_and_checked(tmp_path, monkeyp
         assert not checked and app.bot.sent[-1].startswith("❌ Файл сделан для Telegram ID 7")
         await app.on_document(FakeMessage(7, blob[:-3] + b"AAA"))
         assert not checked and "не читается" in app.bot.sent[-1]
+        # посторонний файл — не сессия: он ждёт, пока выберут заказ
         stranger = FakeMessage(7, b"hello", name="photo.jpg")
+
+        async def fetched(file_id: str) -> bytes:
+            return b"hello"
+
+        monkeypatch.setattr(app, "fetch_file", fetched)
         await app.on_document(stranger)
-        assert not checked and "Файлы я пока понимаю" in stranger.answers[0]
+        assert not checked and "убрал в ожидание" in stranger.answers[0]
+        assert session_store.read("kwork", 8, TOKEN) is None
         await app.on_document(FakeMessage(7, blob, size=session_store.MAX_BYTES + 1))
         assert not checked and "не получилось скачать" in app.bot.sent[-1].lower()
     finally:

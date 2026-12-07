@@ -40,6 +40,7 @@ from flbot.core.persona import (
     load_persona,
     save_persona,
 )
+from flbot.core.persona_story import STORY_MIN, persona_from_story, story_missing
 from flbot.core.pipeline import (
     OVERLOAD_NOTE,
     Pipeline,
@@ -50,9 +51,20 @@ from flbot.core.pipeline import (
     split_pages,
 )
 from flbot.core.stats import Stats
+from flbot.core.tz import (
+    EDIT_TTL_SEC,
+    FILE_MAX_BYTES,
+    TEXT_MAX,
+    TzEdit,
+    TzFull,
+    TzStore,
+    plural_files,
+    safe_name,
+)
 from flbot.db import Database, order_from_row
 from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.proposal import Assessment, assess_and_propose, suggest_days
+from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
 from flbot.models import Order
 from flbot.platforms import session_store
@@ -113,7 +125,9 @@ from flbot.telegram.keyboards import (
     PAGE_SIZE,
     access_decision_keyboard,
     access_panel_keyboard,
+    attach_keyboard,
     card_keyboard,
+    case_keyboard,
     confirm_send_keyboard,
     digest_keyboard,
     filters_keyboard,
@@ -124,9 +138,12 @@ from flbot.telegram.keyboards import (
     mode_keyboard,
     notify_keyboard,
     order_key,
+    persona_keyboard,
     request_access_keyboard,
     sent_answer_keyboard,
     sessions_keyboard,
+    story_keyboard,
+    tz_keyboard,
 )
 
 log = logging.getLogger(__name__)
@@ -200,11 +217,47 @@ JOB_STATE = {
 }
 JOB_RETRY_STEPS = (120, 300, 600, 900, 900)  # паузы перед автоповторами работы, сек
 JOB_RESUME_DELAY = 45  # после перезапуска бота ждущие работы продолжаются через столько секунд
+DOWNLOAD_TIMEOUT = 120  # секунд на скачивание одного файла из Telegram (до 20 МБ)
+INPUT_DIR = "input"  # в папке работы: файлы заказчика, присланные в диалоге
+MEDIA_NAMES = {"фото": "фото.jpg", "видео": "видео.mp4", "аудио": "аудио.mp3", "голосовое": "голосовое.ogg"}
 
 
 def _minutes(seconds: float) -> str:
     left = max(1, round(seconds / 60))
     return f"{left} мин"
+
+
+def tz_note(edit: TzEdit) -> str:
+    """Строка карточки о правке: что в задании от человека, а не с биржи."""
+    if edit.empty:
+        return ""
+    parts = []
+    if edit.text:
+        parts.append(f"текст — твой, {len(edit.text)} знаков")
+    if edit.files:
+        parts.append(plural_files(len(edit.files)))
+    return "✏️ ТЗ: " + " · ".join(parts) + " — поменять: «✏️ ТЗ и файлы»"
+
+
+def media_file(message: Message) -> tuple[str, str, str] | None:
+    """Что за файл человек прислал: (file_id, имя на диске, почему модель его не прочтёт).
+
+    Документы проходят мимо — у них есть своё имя, их разбирает on_document.
+    """
+    photo = getattr(message, "photo", None)
+    if photo:
+        return photo[-1].file_id, MEDIA_NAMES["фото"], "изображение"  # последний — крупнее
+    for attribute, fallback, unreadable in (
+        ("video", MEDIA_NAMES["видео"], "аудио или видео"),
+        ("audio", MEDIA_NAMES["аудио"], "аудио или видео"),
+        ("voice", MEDIA_NAMES["голосовое"], "аудио или видео"),
+        ("video_note", "кружок.mp4", "аудио или видео"),
+        ("animation", "анимация.mp4", "аудио или видео"),
+    ):
+        item = getattr(message, attribute, None)
+        if item is not None:
+            return item.file_id, (getattr(item, "file_name", None) or "").strip() or fallback, unreadable
+    return None
 
 
 def job_wait_key(key: str) -> str:
@@ -300,8 +353,19 @@ class BotApp:
         # чат -> (заказ, чем ответила биржа), который биржа отправку не подтвердила
         self._unconfirmed: dict[int, tuple[str, SendResult]] = {}
         self._alerted: dict[str, str] = {}  # биржа -> ошибка, о которой владельцу уже рассказали
+        # чат → (биржа, id заказа, когда вошёл): чьё ТЗ человек правит, пока не нажал «Готово»
+        self._tz_mode: dict[int, tuple[str, str, float]] = {}
+        self._last_order: dict[int, tuple[str, str]] = {}  # чат → заказ, чью карточку открыли последней
+        self._story: dict[int, float] = {}  # чат → когда начал рассказ о себе одним сообщением
+        self._story_draft: dict[int, Persona] = {}  # чат → анкета из рассказа, ждёт «✅ Всё верно»
 
     # --- базовые вещи ---
+
+    @property
+    def tz(self) -> TzStore:
+        """Правки ТЗ и файлы заказов из диалога. Папка — data/tz, уходит в сохранение состояния;
+        берётся на момент вызова, чтобы тесты с другой папкой проекта не трогали настоящую."""
+        return TzStore(self.db, ROOT / "data" / "tz")
 
     @property
     def paused(self) -> bool:
@@ -408,11 +472,15 @@ class BotApp:
         dp.callback_query(F.data.startswith("mode:"))(self.cb_mode)
         dp.callback_query(F.data.startswith("cfg:"))(self.cb_auto)
         dp.callback_query(F.data.startswith(("draft:", "redo:")))(self.cb_draft)
+        dp.callback_query(F.data.startswith("pers:"))(self.cb_persona)
         dp.callback_query(F.data.startswith("card:"))(self.cb_card)
         dp.callback_query(F.data.startswith(("text:", "hide:")))(self.cb_card_action)
         dp.callback_query(F.data.startswith("send:"))(self.cb_send)
         dp.callback_query(F.data.startswith("sendgo:"))(self.cb_send_go)
         dp.callback_query(F.data.startswith("run:"))(self.cb_run)
+        dp.callback_query(F.data.startswith("tz:"))(self.cb_tz)
+        dp.callback_query(F.data.startswith(("tzdone:", "tzreset:")))(self.cb_tz_done)
+        dp.callback_query(F.data == "att")(self.cb_attach)
         dp.callback_query(F.data.startswith(("fix:", "done:", "zip:")))(self.cb_job)
         dp.callback_query(F.data.startswith("pg:"))(self.cb_page)
         dp.callback_query(F.data.startswith(("req:", "usr:")))(self.cb_access)
@@ -423,7 +491,10 @@ class BotApp:
         dp.callback_query(F.data.startswith("ntf:"))(self.cb_notify)
         dp.callback_query(F.data.startswith("log:"))(self.cb_logs)
         dp.callback_query(F.data == "noop")(self.noop_callback)
+        # Последние три — общий приём: любой файл, любое фото или видео, любой текст. Они должны
+        # стоять в конце, иначе заберут сообщения себе раньше кнопок панели и команд.
         dp.message(F.document)(self.on_document)
+        dp.message(F.photo | F.video | F.audio | F.voice | F.video_note | F.animation)(self.on_media)
         dp.message(F.text)(self.on_text)
         # Нажатие кнопки из старого сообщения Telegram отклоняет («query is too old») —
         # не считаем это ошибкой бота.
@@ -521,10 +592,14 @@ class BotApp:
             "🌐 <b>Биржи</b> — вход на биржи от твоего имени. Бот пришлёт установщик для "
             "компьютера: запусти его, войди в открывшемся окне браузера, полученный файл "
             "перетащи в чат. Без входа отклики на биржу не отправляются.\n"
-            "📝 <b>Анкета</b> — кто ты и что умеешь. Отклики пишутся только по анкете, "
+            "📝 <b>Анкета</b> — кто ты и что умеешь. Расскажи о себе одним сообщением своими "
+            "словами — бот сам разложит рассказ по анкете. Отклики пишутся только по анкете, "
             "без выдуманного опыта.\n"
             "🛠 <b>Работы</b> — выполнение ТЗ: бот берёт заказ, делает файлы в папке, "
             "присылает архив. Ты проверяешь и сдаёшь заказчику.\n"
+            "✏️ <b>ТЗ и файлы</b> — кнопка на карточке заказа: пришли задание своими словами и "
+            "файлы заказчика (документы, таблицы, PDF, архивы), если текст с биржи неполный или "
+            "ты хочешь сузить задачу. Отклик и работа пойдут по твоему тексту.\n"
             "⚙️ <b>Фильтры</b> — бюджет, слова, риск: что показывать, а что нет."
         )
         if self.paid and not is_owner:
@@ -543,8 +618,8 @@ class BotApp:
                     "минут, до 20 в сутки, о каждом пишет. Начинает после твоего первого отклика "
                     "кнопкой «📤»."
                     if self.automation
-                    else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
-                    "отклики отправляются и работы запускаются только кнопками."
+            else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
+                "отклики отправляются и работы запускаются только кнопками."
                 )
                 + "\n📋 <b>Логи</b> — что бот делает прямо сейчас, ошибки, журналы работ."
             )
@@ -552,7 +627,7 @@ class BotApp:
             text += (
                 "\n\n💡 В списке заказов: «✍️ отклик» — задание и готовый текст, «🔗» — "
                 "открыть на бирже. На карточке с откликом — «📤 Отправить» (если у тебя есть "
-                "вход на биржу) и «🛠 Выполнить ТЗ»."
+                "вход на биржу), «🛠 Выполнить ТЗ» и «✏️ ТЗ и файлы»."
             )
         text += "\n\n⏸ Пауза останавливает сканирование, ▶️ — снова запускает."
         await message.answer(text, reply_markup=self.menu(message.chat.id))
@@ -1027,12 +1102,155 @@ class BotApp:
 
     async def cmd_persona(self, message: Message) -> None:
         chat_id = message.chat.id
-        self.wizard[chat_id] = [0, await self.persona(chat_id)]
-        await message.answer(
-            "📝 <b>Анкета исполнителя</b> — по ней пишутся отклики, отвечай сообщением.\n"
-            "«.» — пропустить вопрос или оставить как было. «стоп» — выйти без сохранения.\n\n"
-            f"1/{len(QUESTIONS)}. {QUESTIONS[0][1]}"
+        persona = await self.persona(chat_id)
+        self.wizard.pop(chat_id, None)
+        self._tz_mode.pop(chat_id, None)  # дальше текст — рассказ о себе, а не правка ТЗ
+        self._story[chat_id] = time.time()
+        state = (
+            f"Сейчас в анкете: {esc(persona.short)}"
+            if persona.filled
+            else "Анкета пока пуста — отклики без неё не пишутся."
         )
+        missing = story_missing(persona)
+        await message.answer(
+            "📝 <b>Анкета исполнителя</b> — по ней пишутся отклики.\n"
+            f"{state}\n\n"
+            "Расскажи о себе одним сообщением, своими словами: как тебя звать, что умеешь и чем "
+            "пользуешься, что уже делал, сколько хочешь получать и сколько часов в день есть на "
+            "заказы. Бот сам разложит рассказ по анкете и покажет результат — сохранит только после "
+            "твоей проверки.\n"
+            + (f"\nНе хватает: {', '.join(missing)}.\n" if missing else "")
+            + "\nУдобнее по одному вопросу — «✍️ Ответить по вопросам». «стоп» — выйти.",
+            reply_markup=persona_keyboard(),
+        )
+
+    def story_active(self, chat_id: int) -> bool:
+        """Человек рассказывает о себе одним сообщением; режим гаснет, если он пропал на полчаса."""
+        entered = self._story.get(chat_id)
+        if entered is None:
+            return False
+        if time.time() - entered > EDIT_TTL_SEC:
+            self._story.pop(chat_id, None)
+            return False
+        return True
+
+    def story_result(self, drafted: Persona) -> str:
+        """Черновик анкеты из рассказа — как его показать человеку перед сохранением."""
+        lines = ["📝 <b>Вот что получилось из рассказа</b> — проверь, прежде чем сохранить:"]
+        if drafted.filled:
+            lines += ["", esc(drafted.as_text())]
+        else:
+            lines += ["", "⚠️ Не разобрал, как тебя звать и что ты умеешь, — напиши это прямо."]
+        missing = story_missing(drafted)
+        if missing:
+            lines += ["", f"Не хватает: {', '.join(missing)}. Расскажешь — отклики будут убедительнее."]
+        lines += ["", "Здесь только то, что ты сказал сам: чего в рассказе не было, бот не добавляет."]
+        return "\n".join(lines)
+
+    async def take_story(self, message: Message) -> None:
+        """Рассказ о себе → черновик анкеты. Сохраняет его только кнопка «✅ Всё верно»."""
+        chat_id = message.chat.id
+        text = (message.text or "").strip()
+        self._story.pop(chat_id, None)
+        if text == "/cancel" or text.lower() == BTN_CANCEL:
+            await message.answer("Анкета не изменена.", reply_markup=self.menu(chat_id))
+            return
+        if len(text) < STORY_MIN:
+            self._story[chat_id] = time.time()
+            await message.answer(
+                "Это слишком коротко, чтобы понять, что ты умеешь. Расскажи подробнее — хотя бы "
+                "пару предложений."
+            )
+            return
+        try:
+            drafted = await persona_from_story(self.pipeline.chain, text, await self.persona(chat_id))
+        except EngineBusy:
+            self._story[chat_id] = time.time()
+            await message.answer(
+                "Модель сейчас перегружена. Рассказ никуда не делся — пришли его ещё раз через пару "
+                "минут."
+            )
+            return
+        except EngineError as exc:
+            await message.answer(
+                f"Не получилось разобрать рассказ: {esc(humanize(exc))}. Нажми «📝 Анкета» и пришли "
+                "его ещё раз — или ответь по вопросам.",
+                reply_markup=self.menu(chat_id),
+            )
+            return
+        if drafted is None:
+            self._story[chat_id] = time.time()
+            await message.answer("Модель ответила не по формату — пришли рассказ ещё раз.")
+            return
+        self._story_draft[chat_id] = drafted
+        await message.answer(self.story_result(drafted), reply_markup=story_keyboard())
+
+    async def strip_buttons(self, callback: CallbackQuery) -> None:
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:  # noqa: BLE001 — сообщение могли удалить
+                log.warning("не убрались кнопки", exc_info=True)
+
+    async def add_case(self, callback: CallbackQuery, key: str) -> None:
+        """«➕ В анкету как работу»: сданная заказчику работа — её можно честно упомянуть в отклике."""
+        platform, _, external_id = key.partition(":")
+        chat_id = callback.from_user.id
+        job = await self.db.job_get(platform, external_id)
+        order = await self.db.get_order(platform, external_id)
+        if job is None or order is None:
+            await callback.answer("Работа не найдена", show_alert=True)
+            return
+        persona = await self.persona(chat_id)
+        summary = re.sub(r"\s+", " ", (job.get("review") or {}).get("summary") or "").strip()
+        item = (f"«{order.title}»: {summary}" if summary else f"«{order.title}»")[:200]
+        if item.casefold() in [old.casefold() for old in persona.cases]:
+            await callback.answer("Эта работа уже в анкете", show_alert=True)
+            return
+        persona.answer("cases", "\n".join([*persona.cases, item]))
+        await save_persona(self.db, chat_id, persona)
+        self._personas[chat_id] = persona.filled
+        await self.strip_buttons(callback)
+        await callback.answer("Добавил в анкету")
+        if not persona.filled:
+            await self.say(
+                chat_id,
+                "Работа записана. Но анкета всё ещё без имени и умений — отклики не пишутся. "
+                "Расскажи о себе: «📝 Анкета».",
+            )
+
+    async def cb_persona(self, callback: CallbackQuery) -> None:
+        """Кнопки анкеты: «по вопросам», «сохранить» черновик из рассказа, «в анкету как работу»."""
+        chat_id = callback.from_user.id
+        _, _, rest = (callback.data or "").partition(":")
+        kind, _, key = rest.partition(":")
+        if kind == "add":
+            await self.add_case(callback, key)
+            return
+        draft = self._story_draft.pop(chat_id, None)
+        if kind == "save":
+            if draft is None or not draft.filled:
+                await callback.answer(
+                    "Черновик устарел или в нём нет имени и умений — нажми «📝 Анкета» и расскажи о себе",
+                    show_alert=True,
+                )
+                return
+            await save_persona(self.db, chat_id, draft)
+            self._personas[chat_id] = True
+            await self.strip_buttons(callback)
+            await callback.answer("Анкета сохранена")
+            await self.bot.send_message(
+                chat_id,
+                "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(draft.as_text()),
+                reply_markup=self.menu(chat_id),
+            )
+            return
+        # «по вопросам»: ответы из рассказа стоят как «Сейчас», точка оставляет их
+        self._story.pop(chat_id, None)
+        self._tz_mode.pop(chat_id, None)
+        self.wizard[chat_id] = [0, draft or await self.persona(chat_id)]
+        await callback.answer()
+        await self.ask_question(chat_id)
 
     async def ask_question(self, chat_id: int) -> None:
         index, persona = self.wizard[chat_id]
@@ -1044,7 +1262,15 @@ class BotApp:
 
     async def on_text(self, message: Message) -> None:
         chat_id = message.chat.id
+        if await self.finish_filter_edit(message):
+            return
         entry = self.wizard.get(chat_id)
+        if entry is None and self.tz_active(chat_id) is not None:
+            await self.take_tz_text(message)
+            return
+        if entry is None and self.story_active(chat_id):
+            await self.take_story(message)
+            return
         if entry is None:
             await message.answer("Не понял. Воспользуйся кнопками панели.", reply_markup=self.menu(chat_id))
             return
@@ -1124,6 +1350,7 @@ class BotApp:
             owner_persona = await self.persona(self.owner_id)
             recent = await self.db.recent_proposals()
             drafts_left = self.config.engine.max_drafts_per_scan
+            tz_edits = await self.tz.all(self.owner_id)  # чем хозяин поправил ТЗ — по его версии
             passed: list[Processed] = []
             flushed = time.monotonic()
             queue = deque(pending)
@@ -1137,6 +1364,9 @@ class BotApp:
                     await self.jump_the_queue(queue, queued, stats)
                 order = queue.popleft()
                 key = (order.platform, order.external_id)
+                edit = tz_edits.get(f"{order.platform}:{order.external_id}")
+                if edit is not None and edit.text:
+                    order = order.model_copy(update={"description": edit.text})
                 try:
                     item = await self.pipeline.process_one(
                         order, owner_persona, recent, allow_draft=drafts_left > 0
@@ -1165,6 +1395,7 @@ class BotApp:
                         item.assessment.proposal,
                         persona_key=str(self.owner_id),
                     )
+                    await self.tz.clear_stale(self.owner_id, order.platform, order.external_id)
                     recent.append(item.assessment.proposal)
                     drafts_left -= 1
                     stats.drafted += 1
@@ -1627,12 +1858,21 @@ class BotApp:
         return delivered
 
     async def ready_keys(self, chat_id: int, items: list[Processed]) -> set[str]:
-        """Заказы, чей черновик уже написан под анкету этого пользователя."""
+        """Заказы, чей черновик уже написан под анкету этого пользователя.
+
+        Устаревшие — написанные до того, как человек поправил ТЗ, — не считаются готовыми.
+        """
+        stale = await self.stale_drafts(chat_id)
         keys = set()
         if chat_id == self.owner_id:
-            keys |= {order_key(item) for item in items if item.has_draft}
+            keys |= {
+                order_key(item)
+                for item in items
+                if item.has_draft and (item.order.platform, item.order.external_id) not in stale
+            }
         for platform, external_id in await self.db.drafts_of(chat_id):
-            keys.add(f"{platform}:{external_id}")
+            if (platform, external_id) not in stale:
+                keys.add(f"{platform}:{external_id}")
         return keys
 
     async def send_digest(
@@ -1703,11 +1943,13 @@ class BotApp:
         if not allowed:
             return set()
         replied = await self.replied_keys(chat_id)
+        stale = await self.stale_drafts(chat_id)
         return {
             order_key(item)
             for item in items
             if item.order.platform in allowed
             and item.has_draft
+            and (item.order.platform, item.order.external_id) not in stale
             and item.declined is None
             and not item.assessment.problems
             and (item.order.platform, item.order.external_id) not in replied
@@ -1747,8 +1989,15 @@ class BotApp:
 
     async def draft_for(self, order, chat_id: int, persona: Persona, *, redo: bool) -> Processed | str:
         """Карточка с откликом под анкету пользователя; строка — если не получилось."""
+        order, edit = await self.order_tz(chat_id, order)  # отклик — по ТЗ, как его видит этот человек
         stored = await self.db.get_proposal(order.platform, order.external_id)
-        if not redo and stored and stored["persona_key"] == str(chat_id) and stored["text"]:
+        if (
+            not redo
+            and stored
+            and stored["persona_key"] == str(chat_id)
+            and stored["text"]
+            and not edit.stale
+        ):
             # Черновик под эту анкету уже писали — берём готовый, без нового вызова модели.
             row = await self.db.get_order_full(order.platform, order.external_id)
             item = Processed.from_row(row) if row else Processed(order, Verdict(True, "", "medium", (), True))
@@ -1783,24 +2032,17 @@ class BotApp:
         await self.db.save_proposal(
             order.platform, order.external_id, assessment.proposal, persona_key=str(chat_id)
         )
+        await self.tz.clear_stale(chat_id, order.platform, order.external_id)
         return Processed(order, Verdict(True, "", assessment.risk, (), True), assessment)
 
     async def cb_card(self, callback: CallbackQuery) -> None:
         """«📖 карточка» — полный заказ из базы: без вызова модели, мгновенно."""
         chat_id = callback.from_user.id
         _, platform, external_id = (callback.data or "").split(":", 2)
-        row = await self.db.get_order_full(platform, external_id)
-        if row is None:
+        if not await self.send_card(chat_id, platform, external_id):
             await callback.answer("Заказ уже не найден", show_alert=True)
             return
-        item = Processed.from_row(row)
-        item.declined, item.note = None, None
         await callback.answer()
-        await self.bot.send_message(
-            chat_id,
-            order_card(item, markup=True, gone=self.pipeline.gone(item.order)),
-            reply_markup=await self.card_buttons(item, chat_id),
-        )
 
     async def cb_card_action(self, callback: CallbackQuery) -> None:
         """«📋 текст» — черновик отдельным сообщением; «❌ скрыть» — убрать заказ."""
@@ -1915,9 +2157,11 @@ class BotApp:
         if isinstance(result, str):
             await self.say(chat_id, result)
             return
+        self._last_order[chat_id] = (result.order.platform, result.order.external_id)
+        edit = await self.tz.get(chat_id, result.order.platform, result.order.external_id)
         await self.bot.send_message(
             chat_id,
-            order_card(result, markup=True),
+            order_card(result, markup=True, tz_note=tz_note(edit)),
             reply_markup=await self.card_buttons(result, chat_id),
         )
 
@@ -1927,8 +2171,12 @@ class BotApp:
 
     async def card_buttons(self, item: Processed, chat_id: int, items: list[Processed] | None = None):
         """Кнопки полной карточки: отправка на биржу — тому, у кого подтверждён вход."""
-        drafted = item.has_draft or order_key(item) in await self.ready_keys(chat_id, items or [item])
         key = (item.order.platform, item.order.external_id)
+        edit = await self.tz.get(chat_id, *key)
+        # Свой черновик в руках (только что написан) годится, только если ТЗ после него не меняли.
+        drafted = (item.has_draft and not edit.stale) or (
+            order_key(item) in await self.ready_keys(chat_id, items or [item])
+        )
         already_sent = key in await self.replied_keys(chat_id)
         return card_keyboard(
             item,
@@ -1936,6 +2184,287 @@ class BotApp:
             can_send=await self.can_send(item.order.platform, chat_id),
             already_sent=already_sent,
             gone=self.pipeline.gone(item.order),
+            edited=not edit.empty,
+        )
+
+    # --- ТЗ и файлы: правка задания своими словами ---
+
+    def tz_active(self, chat_id: int) -> tuple[str, str] | None:
+        """Заказ, чьё ТЗ этот человек правит сейчас; None — режима нет или он погас от бездействия."""
+        entry = self._tz_mode.get(chat_id)
+        if entry is None:
+            return None
+        if time.time() - entry[2] > EDIT_TTL_SEC:
+            self._tz_mode.pop(chat_id, None)
+            return None
+        return entry[0], entry[1]
+
+    async def order_tz(self, chat_id: int, order: Order) -> tuple[Order, TzEdit]:
+        """Заказ глазами этого человека: с его правкой текста (правка у каждого своя)."""
+        edit = await self.tz.get(chat_id, order.platform, order.external_id)
+        if edit.text:
+            order = order.model_copy(update={"description": edit.text})
+        return order, edit
+
+    async def stale_drafts(self, chat_id: int) -> set[tuple[str, str]]:
+        """Заказы, чей черновик устарел: человек поправил ТЗ после того, как текст был написан."""
+        return {
+            tuple(key.split(":", 1))
+            for key, edit in (await self.tz.all(chat_id)).items()
+            if edit.stale
+        }
+
+    async def load_card(self, chat_id: int, platform: str, external_id: str) -> Processed | None:
+        """Полная карточка заказа для этого человека: его ТЗ и без устаревшего черновика."""
+        row = await self.db.get_order_full(platform, external_id)
+        if row is None:
+            return None
+        order, edit = await self.order_tz(chat_id, order_from_row(row))
+        item = Processed.from_row(row, order=order)
+        item.declined, item.note = None, None
+        if edit.stale:
+            item.assessment = None  # черновик писался по другому ТЗ — вместо него «✍️ Написать отклик»
+        self._last_order[chat_id] = (platform, external_id)
+        return item
+
+    async def send_card(
+        self, chat_id: int, platform: str, external_id: str, *, note: str = ""
+    ) -> bool:
+        """Показать карточку заказа с кнопками; note — строка над ней («что только что сделали»."""
+        item = await self.load_card(chat_id, platform, external_id)
+        if item is None:
+            return False
+        edit = await self.tz.get(chat_id, platform, external_id)
+        text = order_card(
+            item, markup=True, gone=self.pipeline.gone(item.order), tz_note=tz_note(edit)
+        )
+        await self.bot.send_message(
+            chat_id,
+            f"{note}\n\n{text}" if note else text,
+            reply_markup=await self.card_buttons(item, chat_id),
+        )
+        return True
+
+    async def tz_buttons(self, order: Order, chat_id: int) -> InlineKeyboardMarkup:
+        edit = await self.tz.get(chat_id, order.platform, order.external_id)
+        return tz_keyboard(f"{order.platform}:{order.external_id}", edited=not edit.empty)
+
+    async def tz_panel(
+        self,
+        order: Order,
+        chat_id: int,
+        *,
+        added: list[str] | None = None,
+        failed: list[str] | None = None,
+        clipped: bool = False,
+    ) -> str:
+        """Что сейчас записано за этим заказом и как прислать ещё."""
+        edit = await self.tz.get(chat_id, order.platform, order.external_id)
+        lines = [f"✏️ <b>ТЗ и файлы</b> — «{esc(order.title[:80])}»\n"]
+        if added:
+            lines.append("📎 Добавил: " + esc(", ".join(added[:8])) + ("…" if len(added) > 8 else ""))
+        lines += [f"❌ {esc(failure)}" for failure in failed or []]
+        if clipped:
+            lines.append(f"⚠️ ТЗ длиннее {TEXT_MAX} знаков — взял начало, остальное отрезал.")
+        lines += [
+            (
+                f"📄 Текст ТЗ — твой, {len(edit.text)} знаков. Исходный с биржи вернёт «↩️»."
+                if edit.text
+                else "📄 Текст ТЗ — как на бирже."
+            ),
+            (
+                "📎 " + plural_files(len(edit.files)) + ": "
+                + esc(", ".join(name[:40] for name in edit.files[:10]))
+                + ("…" if len(edit.files) > 10 else "")
+                if edit.files
+                else "📎 Файлов нет."
+            ),
+            "",
+            "Пришли задание сообщением — оно заменит текст ТЗ, когда бот пишет отклик и делает "
+            "работу. Файлы заказчика — сюда же: документы, таблицы, PDF, архивы, фото. Они уйдут "
+            "исполнителю. Фото, аудио и видео модель не читает — только хранит и передаёт.",
+            "Когда всё — «✅ Готово». Слово «стоп» тоже закрывает правку.",
+        ]
+        if edit.stale:
+            lines.append(
+                "\nℹ️ Черновик отклика писался по прежнему ТЗ — новый напишет кнопка «✍️ Написать "
+                "отклик» на карточке."
+            )
+        return "\n".join(lines)
+
+    async def cb_tz(self, callback: CallbackQuery) -> None:
+        """«✏️ ТЗ и файлы»: задание своими словами и файлы заказчика — для отклика и для работы."""
+        _, platform, external_id = (callback.data or "").split(":", 2)
+        chat_id = callback.from_user.id
+        order = await self.db.get_order(platform, external_id)
+        if order is None:
+            await callback.answer("Заказ уже не найден", show_alert=True)
+            return
+        self.wizard.pop(chat_id, None)  # текст дальше идёт в ТЗ, а не в анкету
+        if self._filter_edit and self._filter_edit[0] == chat_id:
+            self._filter_edit = None  # …и не в фильтры: вопрос о фильтре отменается без сохранения
+        self._tz_mode[chat_id] = (platform, external_id, time.time())
+        self._last_order[chat_id] = (platform, external_id)
+        added, failed = await self.attach_held(chat_id, order)
+        await callback.answer()
+        await self.bot.send_message(
+            chat_id,
+            await self.tz_panel(order, chat_id, added=added, failed=failed),
+            reply_markup=await self.tz_buttons(order, chat_id),
+        )
+
+    async def cb_tz_done(self, callback: CallbackQuery) -> None:
+        """«✅ Готово» — закрыть правку и показать карточку; «↩️» — вернуть исходное задание."""
+        action, platform, external_id = (callback.data or "").split(":", 2)
+        chat_id = callback.from_user.id
+        self._tz_mode.pop(chat_id, None)
+        if action == "tzreset":
+            await self.tz.reset(chat_id, platform, external_id)
+            await callback.answer("Вернул исходное ТЗ")
+            await self.send_card(chat_id, platform, external_id, note="↩️ Вернул задание с биржи.")
+            return
+        await callback.answer()
+        await self.send_card(chat_id, platform, external_id)
+
+    async def take_tz_text(self, message: Message) -> None:
+        """Сообщение в режиме правки — новое ТЗ заказа: последнее сообщение и есть задание."""
+        chat_id = message.chat.id
+        platform, external_id = self.tz_active(chat_id) or ("", "")
+        text = (message.text or "").strip()
+        order = await self.db.get_order(platform, external_id)
+        if text == "/cancel" or text.lower() == BTN_CANCEL or order is None:
+            self._tz_mode.pop(chat_id, None)
+            await message.answer(
+                "Правку закрыл — записанное осталось при заказе."
+                if order is not None
+                else "Заказ уже не найден.",
+                reply_markup=self.menu(chat_id),
+            )
+            return
+        await self.tz.set_text(chat_id, platform, external_id, text)
+        self._tz_mode[chat_id] = (platform, external_id, time.time())
+        await message.answer(
+            await self.tz_panel(order, chat_id, clipped=len(text) > TEXT_MAX),
+            reply_markup=await self.tz_buttons(order, chat_id),
+        )
+
+    async def fetch_file(self, file_id: str) -> bytes | None:
+        """Файл из Telegram целиком; None — скачать не вышло (сеть или файл устарел)."""
+        try:
+            file = await self.bot.get_file(file_id)
+            if not file.file_path:
+                return None
+            data = await self.bot.download_file(file.file_path, timeout=DOWNLOAD_TIMEOUT)
+            return data.getvalue() if hasattr(data, "getvalue") else data.read()
+        except Exception:  # noqa: BLE001
+            log.warning("не скачался файл %s", file_id, exc_info=True)
+            return None
+
+    async def attach_held(
+        self, chat_id: int, order: Order
+    ) -> tuple[list[str], list[str]]:
+        """Файлы, присланные без заказа, — к этому заказу. Не подошедшие возвращаются с причиной."""
+        added: list[str] = []
+        failed: list[str] = []
+        for path, name in self.tz.held(chat_id):
+            key = (order.platform, order.external_id)
+            try:
+                added.append(
+                    await self.tz.add_file(chat_id, *key, name, path.read_bytes())
+                )
+            except TzFull as exc:  # слишком велик или нет места: ждать дальше смысла нет
+                failed.append(f"«{name}» — {exc}")
+            self.tz.drop_held(path)
+        return added, failed
+
+    async def cb_attach(self, callback: CallbackQuery) -> None:
+        """«📎 К заказу»: файлы, присланные без заказа, — к последнему открытому заказу."""
+        chat_id = callback.from_user.id
+        last = self._last_order.get(chat_id)
+        order = await self.db.get_order(*last) if last else None
+        if order is None or not self.tz.held(chat_id):
+            await callback.answer("Ждущих файлов нет — пришли файл ещё раз", show_alert=True)
+            return
+        added, failed = await self.attach_held(chat_id, order)
+        await callback.answer()
+        await self.bot.send_message(
+            chat_id,
+            await self.tz_panel(order, chat_id, added=added, failed=failed),
+            reply_markup=await self.tz_buttons(order, chat_id),
+        )
+
+    async def on_media(self, message: Message) -> None:
+        """Фото, видео, аудио, голосовое, кружок или гифка — файл к заказу, как и документ."""
+        found = media_file(message)
+        if found is None:
+            await message.answer("Не понял, что это за файл. Пришли его документом.")
+            return
+        file_id, name, unreadable = found
+        await self.on_attachment(message, file_id, name, unreadable=unreadable)
+
+    async def on_attachment(
+        self, message: Message, file_id: str, name: str, *, size: int | None = None, unreadable: str = ""
+    ) -> None:
+        """Файл заказчика: в режиме правки — сразу к заказу, иначе — в ожидание, пока выберут заказ.
+
+        unreadable — почему модель этот файл не прочтёт («фото», «аудио или видео»); пусто — прочтёт.
+        """
+        chat_id = message.from_user.id
+        name = safe_name(name)  # без путей и служебных знаков — так же, как файл ляжет на диск
+        if size and size > FILE_MAX_BYTES:
+            await message.answer(
+                f"❌ «{esc(name)}» больше 20 МБ — Telegram не отдаёт ботам такие файлы. "
+                "Пришли архивом поменьше."
+            )
+            return
+        data = await self.fetch_file(file_id)
+        if data is None:
+            await message.answer("❌ Не получилось скачать файл — пришли его ещё раз.")
+            return
+        unreadable = unreadable or unreadable_kind(name)
+        warning = (
+            f"\n⚠️ Модель это не прочтёт ({unreadable}): файл уйдёт исполнителю как есть."
+            if unreadable
+            else ""
+        )
+        active = self.tz_active(chat_id)
+        if active is not None:
+            platform, external_id = active
+            order = await self.db.get_order(platform, external_id)
+            if order is not None:
+                try:
+                    saved = await self.tz.add_file(chat_id, platform, external_id, name, data)
+                except TzFull as exc:
+                    await message.answer(f"❌ {esc(exc)}")
+                    return
+                self._tz_mode[chat_id] = (platform, external_id, time.time())
+                await message.answer(
+                    (await self.tz_panel(order, chat_id, added=[saved])) + warning,
+                    reply_markup=await self.tz_buttons(order, chat_id),
+                )
+                return
+            self._tz_mode.pop(chat_id, None)
+        try:
+            self.tz.hold(chat_id, name, data)
+        except TzFull as exc:
+            await message.answer(f"❌ {esc(exc)}")
+            return
+        waiting = len(self.tz.held(chat_id))
+        last = self._last_order.get(chat_id)
+        order = await self.db.get_order(*last) if last else None
+        text = f"📄 «{esc(name)}» получил и убрал в ожидание"
+        text += f" — ждут {plural_files(waiting)}" if waiting > 1 else ""
+        text += "."
+        if order is not None:
+            text += "\n\nК какому заказу его приложить?"
+        else:
+            text += (
+                "\n\nОткрой заказ («📚 Заказы» → «📖 карточка») и нажми «✏️ ТЗ и файлы» — "
+                "добавлю к нему сам."
+            )
+        await message.answer(
+            text + warning,
+            reply_markup=attach_keyboard(order.title) if order is not None else None,
         )
 
     # --- работы (выполнение ТЗ) ---
@@ -1995,7 +2524,7 @@ class BotApp:
     async def start_job(self, order, *, requester: int, auto: bool = False, issues=None) -> None:
         folder = ROOT / "workspace" / "jobs" / f"{order.platform}-{order.external_id}"
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "brief.md").write_text(brief_file(order), encoding="utf-8")
+        order, _names = await self.prepare_job(order, folder, None if auto else requester)
         await self.db.job_upsert(order.platform, order.external_id, status="running", folder=str(folder))
         await self.db.set_order_status(order.platform, order.external_id, "taken", taken=True)
         key = (order.platform, order.external_id)
@@ -2015,6 +2544,24 @@ class BotApp:
         if auto:
             return await self.audience()
         return sorted({self.owner_id, requester} - {None})
+
+    async def prepare_job(
+        self, order: Order, folder: Path, chat_id: int | None
+    ) -> tuple[Order, list[str]]:
+        """Работа — по ТЗ, как его видит этот человек: его текст задания и его файлы в input/.
+
+        Возвращаются заказ с правкой и имена файлов заказчика. brief.md пишется заново —
+        правку могли добавить и после первого круга, через «🔧 Доработать».
+        """
+        names = sorted(path.name for path in (folder / INPUT_DIR).glob("*") if path.is_file())
+        folder.mkdir(parents=True, exist_ok=True)
+        if chat_id is not None:
+            order, edit = await self.order_tz(chat_id, order)
+            if edit.files:
+                key = (chat_id, order.platform, order.external_id)
+                names = self.tz.copy_into(*key, edit, folder / INPUT_DIR)
+        (folder / "brief.md").write_text(brief_file(order, names), encoding="utf-8")
+        return order, names
 
     # --- биржи: вход и отправка откликов ---
 
@@ -2143,11 +2690,8 @@ class BotApp:
         document = message.document
         name = (document.file_name or "") if document else ""
         if not name.lower().endswith(session_store.SUFFIX):
-            await message.answer(
-                "📄 Файлы я пока понимаю только одного вида — сессию биржи (.flbot), её делает "
-                "программа входа (кнопка «💻 Установить на компьютер» в «🌐 Биржи»). "
-                "Остальные файлы присылать не нужно."
-            )
+            # Любой другой документ — файл заказчика: ТЗ, таблица, исходники, макет.
+            await self.on_attachment(message, document.file_id, name or "файл", size=document.file_size)
             return
         await message.answer("🔑 Файл сессии получил. Проверяю вход отсюда…")
         try:
@@ -2498,8 +3042,9 @@ class BotApp:
         persona = await self.persona(requester)
         started = time.monotonic()
         try:
+            order, names = await self.prepare_job(order, folder, None if auto else requester)
             notify = self._job_wait_notifier(order, requester, auto)
-            runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text(), notify)
+            runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text(), notify, files=names)
             report, review = await runner.execute(issues)
         except EngineBusy as exc:
             await self.job_waits_for_model(order, requester, issues, auto, exc)
@@ -2705,7 +3250,8 @@ class BotApp:
             if isinstance(callback.message, Message):
                 try:
                     await callback.message.edit_text(
-                        "✅ Работа отмечена сданной: «" + esc(order.title[:70]) + "»"
+                        "✅ Работа отмечена сданной: «" + esc(order.title[:70]) + "»",
+                        reply_markup=case_keyboard(f"{platform}:{external_id}"),
                     )
                 except Exception:  # noqa: BLE001
                     log.warning("не обновилось сообщение о сдаче", exc_info=True)

@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from aiogram.dispatcher.event.bases import UNHANDLED  # noqa: E402
-from aiogram.types import CallbackQuery, Chat, Message, User  # noqa: E402
+from aiogram.types import CallbackQuery, Chat, Document, File, Message, PhotoSize, User  # noqa: E402
 
 from flbot.config import Env, load_config  # noqa: E402
 from flbot.core.filters import FilterEngine, Verdict  # noqa: E402
@@ -46,6 +46,7 @@ from flbot.db import Database  # noqa: E402
 from flbot.engine.chain import Chain  # noqa: E402
 from flbot.engine.proposal import Assessment  # noqa: E402
 from flbot.models import Order  # noqa: E402
+from flbot.telegram import bot as bot_module  # noqa: E402
 from flbot.telegram.access import APPROVED, USERS_KEY, subscription_end  # noqa: E402
 from flbot.telegram.bot import BotApp  # noqa: E402
 from flbot.telegram.keyboards import (  # noqa: E402
@@ -65,8 +66,11 @@ from flbot.telegram.keyboards import (  # noqa: E402
     BTN_SUBSCRIPTION,
     BTN_USERS,
 )
+from tests.sample_files import tiny_docx  # noqa: E402
 
 OWNER, SUBSCRIBER, EXPIRED, NEWCOMER, GUEST = 1, 5, 6, 7, 8
+TZ_TEXT = "Только первый экран и форма, корзина не нужна"  # чем человек заменяет ТЗ в туре
+STORY = "Меня зовут QA. Делаю ботов на python и парсеры сайтов. Хочу от 3000 за заказ, 4 часа в день."
 OFFER = (
     "💳 <b>Подписка — 9 000 ₽ в месяц</b>\n\n"
     "Переведи с комментарием <code>{chat_id}</code> и нажми кнопку ниже."
@@ -160,6 +164,10 @@ class Stage:
         self.out: list[Message] = []  # всё, что бот отправил (исправленное — в новом виде)
         self.alerts: list[str] = []  # всплывающие ответы на нажатия
         self.edits = 0  # сколько раз бот правил или удалял свои сообщения
+        self.files: dict[str, bytes] = {}  # файлы, которые «человек прислал» боту
+        # Адресная часть сессии: боту перед скачиванием файла нужно «локальная ли она» и адрес.
+        # Токен в адрес подставляет сам бот — сессия его не запоминает.
+        self.api = SimpleNamespace(is_local=False, file_url=lambda token, path: f"https://qa.invalid/{path}")
         self._last = 0
 
     def mark(self) -> int:
@@ -171,6 +179,31 @@ class Stage:
         self._last += 1
         message = self._make(bot, chat_id, self._last, text)
         return message
+
+    def incoming_file(self, chat_id: int, bot, name: str, data: bytes) -> Message:
+        """Документ, который человек прислал боту: сам файл лежит в подставной сессии."""
+        self._last += 1
+        file_id = f"doc{self._last}"
+        self.files[file_id] = data
+        return self._make(
+            bot,
+            chat_id,
+            self._last,
+            document=Document(
+                file_id=file_id, file_unique_id=file_id, file_name=name, file_size=len(data)
+            ),
+        )
+
+    def incoming_photo(self, chat_id: int, bot, data: bytes) -> Message:
+        self._last += 1
+        file_id = f"photo{self._last}"
+        self.files[file_id] = data
+        return self._make(
+            bot,
+            chat_id,
+            self._last,
+            photo=[PhotoSize(file_id=file_id, file_unique_id=file_id, width=640, height=480)],
+        )
 
     def _make(self, bot, chat_id: int, message_id: int, text: str = "", **extra) -> Message:
         message = Message.model_construct(
@@ -218,9 +251,22 @@ class Stage:
             return True
         if name == "GetMe":
             return User(id=42, is_bot=True, first_name="qa_bot", username="qa_bot")
+        if name == "GetFile":
+            return File(
+                file_id=method.file_id,
+                file_unique_id=method.file_id,
+                file_size=len(self.files.get(method.file_id, b"")),
+                file_path=f"qa/{method.file_id}",
+            )
         if name == "SendChatAction":
             return True
         raise LookupError(f"QA не знает метод Telegram {name}")
+
+    async def stream_content(self, *, url: str, timeout: int = 30, chunk_size: int = 65536, **_):
+        """Скачивание файла из Telegram — частями, как по-настоящему."""
+        data = self.files.get(url.rsplit("/", 1)[-1], b"")
+        for start in range(0, len(data), chunk_size):
+            yield data[start : start + chunk_size]
 
     def _find(self, chat_id: int, message_id: int) -> Message | None:
         return next(
@@ -344,6 +390,18 @@ class Model:
 
     async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
         self.calls += 1
+        if system.startswith("Ты помогаешь фрилансеру"):  # анкета из рассказа
+            return json.dumps(
+                {
+                    "name": "QA",
+                    "skills": ["ботов на python", "парсеры сайтов"],
+                    "tools": ["python"],
+                    "cases": [],
+                    "rates": "от 3000 за заказ",
+                    "hours": "4 часа в день",
+                },
+                ensure_ascii=False,
+            )
         found = re.search(r"^Заголовок: (.*)$", user, re.M)
         title = found.group(1) if found else ""
         if title not in self.titles:
@@ -433,6 +491,8 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
     app = build_app(db, scenario)
     stage = install(app)
     actor = scenario.actor
+    # Файлы заказов из диалога бот кладёт в <ROOT>/data/tz — в туре это временная папка.
+    real_root, bot_module.ROOT = bot_module.ROOT, folder
     try:
         await seed(db, app, scenario, folder)
 
@@ -472,7 +532,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
                  BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
-            catchalls = app.dp.message.handlers[-2:]  # on_document и on_text: за ними последнее слово
+            catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние
             for text in [*menu, "/start", "/help", "/status", "/orders", "/subscription"]:
                 if not text.startswith("/"):  # у команды маршрут проверит сам диспетчер ниже
                     handler = await first_handler(app, "message", stage.incoming(actor, text, app.bot))
@@ -542,6 +602,106 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             if (stage.mark(), len(stage.alerts)) == before:
                 bug("молчит", f"кнопка «{button.text}» ({data}): ни ответа, ни сообщения")
 
+        # 2b. Файлы и правка ТЗ: документ без заказа ждёт и присоединяется кнопкой; в режиме
+        # правки текст сообщения становится заданием, фото — файлом заказчика.
+        def mine() -> list[Message]:
+            return [m for m in stage.out if m.chat.id == actor]
+
+        def last_text() -> str:
+            return (mine()[-1].text or "") if mine() else ""
+
+        def find(prefix: str) -> tuple[str, Message] | None:
+            """Последняя кнопка с таким началом данных и сообщение, на котором она висит."""
+            for message in reversed(mine()):
+                for data in callbacks_of(message):
+                    if data.startswith(prefix):
+                        return data, message
+            return None
+
+        async def click(prefix: str) -> str:
+            """Нажать кнопку (последнюю подходящую) и вернуть текст последнего сообщения."""
+            found = find(prefix)
+            if found is None:
+                return ""
+            data, message = found
+            before = (stage.mark(), len(stage.alerts))
+            click_query = CallbackQuery.model_construct(
+                id=f"tz-{len(stage.alerts)}",
+                from_user=User(id=actor, is_bot=False, first_name="QA", username="qa"),
+                chat_instance="qa",
+                data=data,
+                message=message,
+            )
+            click_query._bot = app.bot
+            await dispatch(app, "callback_query", click_query)
+            inspect()
+            if (stage.mark(), len(stage.alerts)) == before:
+                bug("молчит", f"кнопка «{data}»: ни ответа, ни сообщения")
+            return last_text()
+
+        if scenario.inside:
+            # 2a. Анкета из рассказа: одним сообщением о себе — черновик, и он не сохраняется сам.
+            await dispatch(app, "message", stage.incoming(actor, "стоп", app.bot))  # закрыть вопросы анкеты
+            inspect()
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, BTN_PERSONA, app.bot))
+            inspect()
+            shown = last_text()
+            if stage.mark() == mark or "своими словами" not in shown or find("pers:ask") is None:
+                bug("анкета", "«📝 Анкета» не предложила рассказать о себе своими словами", shown[:160])
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, STORY, app.bot))
+            inspect()
+            shown = last_text()
+            saved = [m.text or "" for m in stage.out if "Анкета сохранена" in (m.text or "")]
+            if stage.mark() == mark or "Вот что получилось из рассказа" not in shown or "QA" not in shown:
+                bug("анкета", "рассказ о себе не превратился в черновик анкеты", shown[:160])
+            if saved:
+                bug("анкета", "анкета сохранилась без подтверждения человека")
+            if " Flutter" in shown:
+                bug("анкета", "в анкету попало то, чего не было в рассказе", shown[:160])
+            if find("pers:save") is None:
+                bug("анкета", "у черновика анкеты нет кнопки «✅ Всё верно, сохранить»")
+            elif "Анкета сохранена" not in await click("pers:save"):
+                bug("анкета", "«✅ Всё верно, сохранить» не сохранила анкету", last_text()[:160])
+
+        if scenario.inside:
+            mark = stage.mark()
+            document = stage.incoming_file(actor, app.bot, "ТЗ заказчика.docx", tiny_docx("Сделать то-то"))
+            await dispatch(app, "message", document)
+            inspect()
+            if stage.mark() == mark or "убрал в ожидание" not in last_text():
+                bug("файлы", "документ без заказа не принят в ожидание", last_text()[:120])
+            if find("att") is None:
+                bug("файлы", "у ждущего файла нет кнопки «📎 К заказу», хотя заказ уже открывали")
+            elif "Добавил:" not in await click("att"):
+                bug("файлы", "файл не присоединился к заказу кнопкой", last_text()[:120])
+            if find("tz:") is None:
+                bug("файлы", "на карточках заказа нет кнопки «✏️ ТЗ и файлы»")
+            else:
+                panel = await click("tz:")
+                if "ТЗ и файлы" not in panel:
+                    bug("файлы", "кнопка «✏️ ТЗ и файлы» не открыла панель правки", panel[:120])
+                mark = stage.mark()
+                await dispatch(app, "message", stage.incoming(actor, TZ_TEXT, app.bot))
+                inspect()
+                shown = last_text()
+                if stage.mark() == mark or f"твой, {len(TZ_TEXT)} знаков" not in shown:
+                    bug("файлы", "текст в режиме правки не стал заданием заказа", shown[:120])
+                mark = stage.mark()
+                await dispatch(app, "message", stage.incoming_photo(actor, app.bot, b"\xff\xd8jpeg"))
+                inspect()
+                shown = last_text()
+                if "Добавил: фото.jpg" not in shown or "не прочтёт" not in shown:
+                    bug("файлы", "фото в режиме правки не стало файлом заказчика", shown[:120])
+                card = await click("tzdone:")
+                labels = [button.text for button in inline_buttons(mine()[-1])]
+                if TZ_TEXT not in card or "✏️ ТЗ и файлы ✓" not in labels:
+                    bug("файлы", "после «✅ Готово» карточка не показывает поправленное ТЗ", card[:160])
+                card = await click("tzreset:")
+                if "Вернул" not in card or TZ_TEXT in card:
+                    bug("файлы", "«↩️ Вернуть исходное ТЗ» не вернуло задание с биржи", card[:160])
+
         # 3. Что должно быть именно так. Смотрим на всё, что человек видел: первое сообщение
         # бот мог потом убрать — например, цену подписки после «Я оплатил».
         joined = "\n".join(report.said)
@@ -563,6 +723,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             if ("home:summary" in callbacks_of(home)) != scenario.paid:
                 bug("автоматика", "кнопка сводки не там, где должна быть", str(callbacks_of(home)))
     finally:
+        bot_module.ROOT = real_root
         for task in list(app._tasks):
             task.cancel()
         await db.close()
