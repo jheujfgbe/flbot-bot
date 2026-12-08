@@ -294,7 +294,7 @@ def sample_problems(work: SampleWork, persona: str = "", known: frozenset = froz
             problems.append(
                 "в анкете нет умения для такого примера — придумай пример того, что исполнитель умеет"
             )
-        unknown = unknown_tools(texts, persona, known)
+        unknown = unknown_tools(texts, persona, known, names=False)  # имена проектов — не обещания
         if unknown:
             problems.append(f"в анкете нет такого инструмента, как {', '.join(unknown[:3])}")
     return problems

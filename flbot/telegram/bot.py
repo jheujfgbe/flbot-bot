@@ -68,7 +68,19 @@ from flbot.engine.proposal import Assessment, assess_and_propose, suggest_days
 from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
 from flbot.market import art, covers
-from flbot.market.drafts import DAYS_ASKED, PRICE_MAX_ASKED, PRICES, TOOLS, KworkDraft, draft_kwork
+from flbot.market.drafts import (
+    DAYS_ASKED,
+    FIELD_ASK,
+    FIELD_LABELS,
+    PRICE_MAX_ASKED,
+    PRICES,
+    TOOLS,
+    KworkDraft,
+    clean_field,
+    draft_kwork,
+    field_problems,
+    kwork_ideas,
+)
 from flbot.market.portfolio import prepare_sample, save_sample
 from flbot.market.publisher import (
     learn_kwork_success,
@@ -77,6 +89,7 @@ from flbot.market.publisher import (
     restore_kwork_success,
 )
 from flbot.market.samples import SampleWork, draft_sample
+from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks
 from flbot.models import Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
@@ -176,6 +189,7 @@ USER_MODE_KV = "user_mode"  # персональный режим уведомл
 REPLIED_KV = "replied"  # заказы, на которые этот пользователь уже отправил отклик
 JOBWAIT_KV = "jobwait"  # работы, ждущие перегруженную модель: для кого работать и сколько раз ждали
 HELD_KV = "held_overload"  # заказы, которые из-за перегрузки модели ждут следующего круга (один раз)
+USER_DRAFTS_KV = "user_drafts"  # чат → сколько черновиков скан написал ему за сегодня
 NOTIFY_TITLES = {"all": "все заказы", "best": "только лучшие", "muted": "пауза"}
 LOG_FILE = ROOT / "workspace" / "bot.log"  # сюда пишет shell при запуске бота
 LOG_LINES = 60  # строк журнала в сообщении Telegram
@@ -212,6 +226,8 @@ KEEP_DIGESTS = 30  # сколько списков заказов помнят �
 KW_DRAFTS_KV = "kwork_drafts"  # чат → придуманные кворки, ждущие «✅ Готово»
 PF_DRAFTS_KV = "pf_drafts"  # чат → придуманные примеры работ, ждущие «✅ Сохранить»
 KW_SUCCESS_KV = "kwork_success"  # надпись, которой Kwork подтверждает создание кворка (учится на первой)
+KW_IDEAS_KV = "kwork_ideas"  # чат → идеи услуг по анкете: какие ещё не использованы
+KW_SEEN_KV = "kwork_seen"  # чат → названия всех кворков, что бот уже придумывал (чтобы не повторяться)
 MARKET_LIMIT = 12  # сколько придуманных кворков и примеров хранится на человека
 KIND_TITLES = {
     "bot": "переписка с ботом",
@@ -239,8 +255,13 @@ KW = MarketKind("kwork", KW_DRAFTS_KV, "kw", "🛒", "кворк", "draft")
 PF = MarketKind("sample", PF_DRAFTS_KV, "pf", "🖼", "пример", "work")
 MARKET_KINDS = {kind.prefix: kind for kind in (KW, PF)}
 MARKET_ACTIONS = frozenset(  # что умеют кнопки кворков и примеров
-    ("new", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no")
+    ("new", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no", "edit")
 )
+
+
+def _strings(value: object) -> list[str]:
+    """Из того, что лежало в базе, — только строки: базу могли править и раньше, и руками."""
+    return [item for item in (value if isinstance(value, list) else []) if isinstance(item, str)]
 
 MODE_TITLES = {"off": "пауза", "manual": "ручной", "auto": "автоматический"}
 MODE_ICONS = {"manual": "✋", "auto": "🤖", "off": "⏸"}
@@ -413,6 +434,9 @@ class BotApp:
         self._market_busy: set[int] = set()  # чаты, у которых сейчас заполняется форма на Kwork
         # чат → (вид, id, чем ответила биржа): публикацию биржа не подтвердила — ждём ответа человека
         self._market_unconfirmed: dict[int, tuple[str, str, str]] = {}
+        self._reading_seller: set[int] = set()  # чаты, у которых сейчас читается кабинет продавца
+        self._naming: dict[int, tuple[Persona, float]] = {}  # чат → (черновик анкеты, когда спросили имя)
+        self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
 
     # --- базовые вещи ---
 
@@ -1181,7 +1205,9 @@ class BotApp:
             "заказы. Бот сам разложит рассказ по анкете и покажет результат — сохранит только после "
             "твоей проверки.\n"
             + (f"\nНе хватает: {', '.join(missing)}.\n" if missing else "")
-            + "\nУдобнее по одному вопросу — «✍️ Ответить по вопросам». «стоп» — выйти.",
+            + "\nУдобнее по одному вопросу — «✍️ Ответить по вопросам». «стоп» — выйти.\n"
+            "Продаёшь на Kwork? «📥 Взять с Kwork» соберёт анкету из описаний твоих кворков — "
+            "ты проверишь результат перед сохранением.",
             reply_markup=persona_keyboard(),
         )
 
@@ -1195,9 +1221,10 @@ class BotApp:
             return False
         return True
 
-    def story_result(self, drafted: Persona) -> str:
-        """Черновик анкеты из рассказа — как его показать человеку перед сохранением."""
-        lines = ["📝 <b>Вот что получилось из рассказа</b> — проверь, прежде чем сохранить:"]
+    def story_result(self, drafted: Persona, origin: str = "рассказа") -> str:
+        """Черновик анкеты из рассказа — как его показать человеку перед сохранением.
+        origin — откуда черновик: рассказ («из рассказа») или описания кворков на Kwork."""
+        lines = [f"📝 <b>Вот что получилось из {origin}</b> — проверь, прежде чем сохранить:"]
         if drafted.filled:
             lines += ["", esc(drafted.as_text())]
         else:
@@ -1205,7 +1232,12 @@ class BotApp:
         missing = story_missing(drafted)
         if missing:
             lines += ["", f"Не хватает: {', '.join(missing)}. Расскажешь — отклики будут убедительнее."]
-        lines += ["", "Здесь только то, что ты сказал сам: чего в рассказе не было, бот не добавляет."]
+        lines += [
+            "",
+            "Здесь только то, что ты сказал сам: чего в рассказе не было, бот не добавляет."
+            if origin == "рассказа"
+            else "Здесь только то, что написано в твоих кворках: ничего от себя бот не добавляет.",
+        ]
         return "\n".join(lines)
 
     async def take_story(self, message: Message) -> None:
@@ -1245,6 +1277,81 @@ class BotApp:
             return
         self._story_draft[chat_id] = drafted
         await message.answer(self.story_result(drafted), reply_markup=story_keyboard())
+
+    async def persona_from_kwork(self, callback: CallbackQuery) -> None:
+        """Анкета из того, что человек уже продаёт на Kwork: описания его кворков — его собственные
+        слова. Получается черновик анкеты — сохранит его только кнопка «✅ Всё верно»."""
+        chat_id = callback.from_user.id
+        if not await self.can_send("kwork", chat_id):
+            await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)
+            return
+        if chat_id in self._reading_seller:
+            await callback.answer("Уже читаю твои кворки — секунду", show_alert=True)
+            return
+        await callback.answer("Читаю твои кворки на Kwork…")
+        self._naming.pop(chat_id, None)
+        self._reading_seller.add(chat_id)
+        try:
+            kworks = await asyncio.to_thread(read_seller_kworks, self.sessions, chat_id)
+        finally:
+            self._reading_seller.discard(chat_id)
+        if isinstance(kworks, str):
+            await self.say(chat_id, kworks)
+            return
+        if not kworks:  # черновики кабинета услугами не считаются
+            await self.say(
+                chat_id,
+                "На Kwork у тебя пока нет кворков. Расскажи о себе своими словами — кнопка «📝 Анкета», "
+                "и я соберу анкету из рассказа.",
+            )
+            return
+        # придумыватель кворков не должен повторять то, что уже стоит на бирже
+        titles = list(dict.fromkeys(kwork.title for kwork in kworks))[-30:]
+        await self.db.kv_set(f"{EXISTING_KV}:{chat_id}", titles)
+        self.wizard.pop(chat_id, None)
+        self._tz_mode.pop(chat_id, None)
+        self._story.pop(chat_id, None)
+        try:
+            drafted = await persona_from_story(
+                self.pipeline.chain, as_story(kworks), await self.persona(chat_id)
+            )
+        except EngineBusy:
+            await self.say(
+                chat_id, "Кворки прочитал, но модель сейчас перегружена — нажми «📥 Взять с Kwork» позже."
+            )
+            return
+        except EngineError as exc:
+            await self.say(chat_id, f"Кворки прочитал, но анкета не собралась: {esc(humanize(exc))}.")
+            return
+        if drafted is None:
+            await self.say(chat_id, "Кворки прочитал, но модель ответила не по формату — нажми ещё раз.")
+            return
+        self._story_draft[chat_id] = drafted
+        head = f"📥 <b>Прочитал твои кворки на Kwork</b> — их {len(kworks)}.\n\n"
+        ask_name = ""
+        if drafted.skills and not drafted.name:
+            # в описаниях кворков имени не бывает — спросим одним сообщением, а не анкетой по вопросам
+            self._naming[chat_id] = (drafted, time.time())
+            ask_name = "\n\n✍️ Напиши одним сообщением, как тебя зовут — добавлю в анкету."
+        await self.bot.send_message(
+            chat_id,
+            head + self.story_result(drafted, "описаний твоих кворков") + ask_name,
+            reply_markup=story_keyboard(),
+        )
+
+    async def take_name(self, message: Message, drafted: Persona) -> None:
+        """Имя текстом — в черновик анкеты; сохранить его по-прежнему может только кнопка."""
+        chat_id = message.chat.id
+        text = (message.text or "").strip()
+        self._naming.pop(chat_id, None)
+        if text == "/cancel" or text.lower() == BTN_CANCEL:
+            await message.answer("Ладно, без имени.", reply_markup=self.menu(chat_id))
+            return
+        drafted = drafted.model_copy(update={"name": text[:40]})
+        self._story_draft[chat_id] = drafted
+        await message.answer(
+            self.story_result(drafted, "описаний твоих кворков"), reply_markup=story_keyboard()
+        )
 
     async def strip_buttons(self, callback: CallbackQuery) -> None:
         if isinstance(callback.message, Message):
@@ -1288,6 +1395,10 @@ class BotApp:
         if kind == "add":
             await self.add_case(callback, key)
             return
+        if kind == "kwork":
+            await self.persona_from_kwork(callback)
+            return
+        self._naming.pop(chat_id, None)
         draft = self._story_draft.pop(chat_id, None)
         if kind == "save":
             if draft is None or not draft.filled:
@@ -1331,6 +1442,17 @@ class BotApp:
             return
         if entry is None and self.story_active(chat_id):
             await self.take_story(message)
+            return
+        naming = self._naming.get(chat_id) if entry is None else None
+        if naming is not None:
+            if time.time() - naming[1] > EDIT_TTL_SEC:
+                self._naming.pop(chat_id, None)
+            else:
+                await self.take_name(message, naming[0])
+                return
+        editing = self.market_editing(chat_id) if entry is None else None
+        if editing is not None:
+            await self.take_market_edit(message, *editing)
             return
         market = self.market_hint(chat_id) if entry is None else None
         if market is not None:
@@ -1413,7 +1535,7 @@ class BotApp:
             await self.report_platform_problems()
             stats.new = len(pending)
             owner_persona = await self.persona(self.owner_id)
-            recent = await self.db.recent_proposals()
+            recent = await self.db.recent_proposals(persona_key=str(self.owner_id))
             drafts_left = self.config.engine.max_drafts_per_scan
             tz_edits = await self.tz.all(self.owner_id)  # чем хозяин поправил ТЗ — по его версии
             passed: list[Processed] = []
@@ -1459,6 +1581,7 @@ class BotApp:
                         order.external_id,
                         item.assessment.proposal,
                         persona_key=str(self.owner_id),
+                        decision=item.assessment.to_dict(),
                     )
                     await self.tz.clear_stale(self.owner_id, order.platform, order.external_id)
                     recent.append(item.assessment.proposal)
@@ -1900,14 +2023,29 @@ class BotApp:
             if not rows:
                 continue
             keys = [(row["platform"], row["external_id"]) for row in rows]
-            items = [Processed.from_row(row) for row in rows]
-            if await self.user_notify_mode(chat_id) == "best":
+            items = [await self.own_view(chat_id, Processed.from_row(row)) for row in rows]
+            best = await self.user_notify_mode(chat_id) == "best"
+            if best:
                 items = [
                     item for item in items
                     if item.has_draft and item.assessment is not None and item.assessment.fit >= 6
                 ]
-                if not items:
-                    continue
+            if chat_id != self.owner_id and (await self.persona(chat_id)).filled:
+                # Скан пишет черновики под анкету владельца. Пользователю — под его собственную:
+                # список уходит сразу, готовые отклики приезжают за ним карточками.
+                await self.db.mark_delivered(chat_id, keys)
+                delivered += len(rows)
+                listed = False
+                if not best and len(items) > 1:
+                    listed = await self.send_list(chat_id, items)
+                ready = await self.draft_for_user(chat_id, rows, best=best)
+                if not best and not listed and not ready:
+                    # один заказ, а модель молчит — карточка без черновика лучше тишины
+                    await self.send_list(chat_id, items)
+                await self.stats.bump("shown", len(rows) if not best else ready)
+                continue
+            if not items:
+                continue
             try:
                 await self.send_digest(chat_id, items)
                 self._delivery_fails[chat_id] = 0
@@ -1921,6 +2059,79 @@ class BotApp:
             delivered += len(rows)
             await self.stats.bump("shown", len(rows))
         return delivered
+
+    async def send_list(self, chat_id: int, items: list[Processed]) -> bool:
+        """Список заказов (или одна карточка); False — сообщение не ушло, чат недоступен."""
+        try:
+            await self.send_digest(chat_id, items)
+            self._delivery_fails[chat_id] = 0
+            return True
+        except Exception:  # noqa: BLE001 — чат недоступен или сообщение не ушло
+            log.exception("не отправился список заказов чату %s", chat_id)
+            self._delivery_fails[chat_id] = self._delivery_fails.get(chat_id, 0) + 1
+            return False
+
+    async def user_drafts_left(self, chat_id: int) -> int:
+        """Сколько черновиков этому пользователю ещё напишет скан за сегодня (лимит бесплатной модели)."""
+        spent = await self.db.kv_get(f"{USER_DRAFTS_KV}:{chat_id}", {})
+        today = datetime.now().strftime("%Y%m%d")
+        if not isinstance(spent, dict) or spent.get("date") != today:
+            return self.config.engine.user_drafts_per_day
+        return max(0, self.config.engine.user_drafts_per_day - int(spent.get("count", 0)))
+
+    async def count_user_draft(self, chat_id: int) -> None:
+        spent = await self.db.kv_get(f"{USER_DRAFTS_KV}:{chat_id}", {})
+        today = datetime.now().strftime("%Y%m%d")
+        fresh = not isinstance(spent, dict) or spent.get("date") != today
+        count = 1 if fresh else int(spent.get("count", 0)) + 1
+        await self.db.kv_set(f"{USER_DRAFTS_KV}:{chat_id}", {"date": today, "count": count})
+
+    async def has_own_draft(self, chat_id: int, order: Order) -> bool:
+        """У этого человека уже есть действующий черновик по заказу (ТЗ после него не меняли)."""
+        stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
+        if not self.own_draft(chat_id, stored) or not stored["text"]:
+            return False
+        return not (await self.tz.get(chat_id, order.platform, order.external_id)).stale
+
+    async def draft_for_user(self, chat_id: int, rows: list[dict], *, best: bool) -> int:
+        """Черновики под анкету пользователя — по очереди, свежими вперёд, в пределах лимитов.
+        Возвращает, сколько карточек с готовым откликом отправлено.
+
+        Список заказов ему уже ушёл, поэтому перегруженная модель не молчит в ответ, а просто
+        оставляет карточку без черновика: его напишет кнопка «✍️». В режиме «только лучшие» список
+        не шлётся — карточка приходит лишь при оценке не ниже 6.
+        """
+        persona = await self.persona(chat_id)
+        if not persona.filled or not self.pipeline.chain.ready:
+            return 0
+        budget = min(self.config.engine.user_drafts_per_scan, await self.user_drafts_left(chat_id))
+        shown = 0
+        for row in sorted(rows, key=lambda row: priority(order_from_row(row))):
+            if budget <= 0 or self.paused:
+                break
+            order = order_from_row(row)
+            if self.pipeline.gone(order) or await self.has_own_draft(chat_id, order):
+                continue
+            budget -= 1
+            await self.count_user_draft(chat_id)
+            done = await self.draft_for(order, chat_id, persona, redo=False)
+            if isinstance(done, str):
+                log.info("пользователю %s черновик не написался: %s", chat_id, done[:90])
+                continue
+            if best and (done.assessment is None or done.assessment.fit < 6 or done.declined):
+                continue
+            edit = await self.tz.get(chat_id, order.platform, order.external_id)
+            try:
+                await self.bot.send_message(
+                    chat_id,
+                    order_card(done, markup=True, tz_note=tz_note(edit)),
+                    reply_markup=await self.card_buttons(done, chat_id),
+                )
+            except Exception:  # noqa: BLE001 — чат недоступен; черновик сохранён, кнопка «✍️» его найдёт
+                log.warning("не ушла карточка с черновиком чату %s", chat_id, exc_info=True)
+                continue
+            shown += 1
+        return shown
 
     async def ready_keys(self, chat_id: int, items: list[Processed]) -> set[str]:
         """Заказы, чей черновик уже написан под анкету этого пользователя.
@@ -2055,7 +2266,7 @@ class BotApp:
     async def draft_for(self, order, chat_id: int, persona: Persona, *, redo: bool) -> Processed | str:
         """Карточка с откликом под анкету пользователя; строка — если не получилось."""
         order, edit = await self.order_tz(chat_id, order)  # отклик — по ТЗ, как его видит этот человек
-        stored = await self.db.get_proposal(order.platform, order.external_id)
+        stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
         if (
             not redo
             and stored
@@ -2067,11 +2278,14 @@ class BotApp:
             row = await self.db.get_order_full(order.platform, order.external_id)
             item = Processed.from_row(row) if row else Processed(order, Verdict(True, "", "medium", (), True))
             item.declined, item.note = None, None
-            item.assessment = item.assessment or Assessment()
-            item.assessment.proposal = stored["text"]
+            if stored.get("decision"):
+                item.assessment = Assessment.from_dict(stored["decision"])
+            else:
+                item.assessment = item.assessment or Assessment()
+                item.assessment.proposal = stored["text"]
             item.assessment.can_execute = True
             return item
-        previous = await self.db.recent_proposals()
+        previous = await self.db.recent_proposals(persona_key=str(chat_id))
         if redo and stored and stored["text"]:
             previous = previous + [stored["text"]]
         try:
@@ -2095,10 +2309,37 @@ class BotApp:
         if assessment.declined:
             return f"Этот заказ бот не берёт: {esc(assessment.declined)}."
         await self.db.save_proposal(
-            order.platform, order.external_id, assessment.proposal, persona_key=str(chat_id)
+            order.platform,
+            order.external_id,
+            assessment.proposal,
+            persona_key=str(chat_id),
+            decision=assessment.to_dict(),
         )
         await self.tz.clear_stale(chat_id, order.platform, order.external_id)
         return Processed(order, Verdict(True, "", assessment.risk, (), True), assessment)
+
+    def own_draft(self, chat_id: int, stored: dict | None) -> bool:
+        """Черновик написан под анкету этого человека. Старые без пометки — владельца: их писал
+        он сам, когда черновик на заказ был один."""
+        allowed = {str(chat_id)} | ({""} if self.is_owner(chat_id) else set())
+        return bool(stored) and stored.get("persona_key", "") in allowed
+
+    async def own_view(self, chat_id: int, item: Processed) -> Processed:
+        """Карточка глазами этого человека: его собственный черновик (оценку сохранили вместе
+        с текстом), а нет его — решение по заказу показываем только владельцу: скан принимал
+        его под анкету владельца, остальным чужое письмо не показываем."""
+        stored = await self.db.get_proposal(item.order.platform, item.order.external_id, str(chat_id))
+        if self.own_draft(chat_id, stored) and stored["text"]:
+            if stored.get("decision"):
+                item.assessment = Assessment.from_dict(stored["decision"])
+            elif chat_id != self.owner_id:
+                item.assessment = item.assessment or Assessment()
+                item.assessment.proposal = stored["text"]
+                item.assessment.can_execute = True
+            return item
+        if chat_id != self.owner_id:
+            item.assessment, item.declined, item.note = None, None, None
+        return item
 
     async def cb_card(self, callback: CallbackQuery) -> None:
         """«📖 карточка» — полный заказ из базы: без вызова модели, мгновенно."""
@@ -2128,8 +2369,8 @@ class BotApp:
             await callback.answer("Скрыл — больше не покажу ✅")
             return
         # text: черновик отдельным сообщением — удобно копировать на телефоне
-        stored = await self.db.get_proposal(platform, external_id)
-        if not stored or not stored["text"]:
+        stored = await self.db.get_proposal(platform, external_id, str(chat_id))
+        if not self.own_draft(chat_id, stored) or not stored["text"]:
             await callback.answer("Черновика ещё нет — нажми «✍️ Написать отклик»", show_alert=True)
             return
         await callback.answer()
@@ -2148,7 +2389,9 @@ class BotApp:
             key = (order.platform, order.external_id)
             if key in hidden or self.pipeline.gone(order) or self.pipeline.outdated(order):
                 continue
-            items.append(Processed.from_row(row, order=order))
+            item = await self.own_view(chat_id, Processed.from_row(row, order=order))
+            item.declined, item.note = None, None
+            items.append(item)
             if len(items) >= limit:
                 break
         return items
@@ -2286,6 +2529,7 @@ class BotApp:
             return None
         order, edit = await self.order_tz(chat_id, order_from_row(row))
         item = Processed.from_row(row, order=order)
+        item = await self.own_view(chat_id, item)
         item.declined, item.note = None, None
         if edit.stale:
             item.assessment = None  # черновик писался по другому ТЗ — вместо него «✍️ Написать отклик»
@@ -2660,6 +2904,9 @@ class BotApp:
             + how
             + "\n\n"
             + SEND_NOTE
+            + "\n\n⚠️ Правила Kwork запрещают программы-автоматизаторы и передачу доступа к аккаунту "
+            "третьим лицам: за отклики и формы, которые заполняет бот, биржа может заблокировать "
+            "аккаунт. Отправляй только то, что прочёл сам, и решай сам, пользоваться ли этим."
             + f"\n\n🆔 Твой ID: <code>{chat_id}</code> — его спросит программа входа на биржу."
         )
 
@@ -2811,7 +3058,7 @@ class BotApp:
         Под одним заказом хранится один черновик: если его писали под чужую анкету —
         пишем заново, чтобы с аккаунта пользователя не ушёл чужой текст.
         """
-        stored = await self.db.get_proposal(order.platform, order.external_id)
+        stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
         allowed = [str(chat_id)] + ([""] if self.is_owner(chat_id) else [])
         if stored and stored["text"] and stored.get("persona_key") in allowed:
             return stored, None
@@ -2821,7 +3068,7 @@ class BotApp:
         done = await self.draft_for(order, chat_id, persona, redo=False)
         if isinstance(done, str):
             return None, done
-        stored = await self.db.get_proposal(order.platform, order.external_id)
+        stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
         if stored is None or not stored["text"]:
             return None, "Не получилось написать отклик — попробуй ещё раз."
         return stored, None
@@ -2851,8 +3098,14 @@ class BotApp:
         checked = bool(await self.db.kv_get(f"{SEND_OK_KV}:{chat_id}", False))
         return checked and await self.oneshot_setting(chat_id)
 
-    async def offer_days(self, order) -> int | None:
-        """Срок для формы отклика: тот, что назван в отклике, а нет его — по оценке часов."""
+    async def offer_days(self, order, chat_id: int) -> int | None:
+        """Срок для формы отклика: из черновика этого человека (в его письме назван свой срок),
+        а своего нет — из решения по заказу. Нет и его — по оценке часов."""
+        stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
+        saved = stored.get("decision") if self.own_draft(chat_id, stored) else None
+        if saved:
+            assessment = Assessment.from_dict(saved)
+            return assessment.days or suggest_days(assessment.hours)
         row = await self.db.get_order_full(order.platform, order.external_id)
         if row is None:
             return None
@@ -2871,7 +3124,7 @@ class BotApp:
             order.external_id,
             text,
             order.offer_price,
-            await self.offer_days(order),
+            await self.offer_days(order, chat_id),
             order.title,
         )
 
@@ -2991,7 +3244,7 @@ class BotApp:
             external_id,
             stored["text"],
             order.offer_price,
-            await self.offer_days(order),
+            await self.offer_days(order, chat_id),
             order.title,
         )
         label = f" — «{esc(order.title[:70])}»"
@@ -3108,6 +3361,10 @@ class BotApp:
         items = await self.market_items(kind, chat_id)
         # новый должен заметно отличаться от уже придуманных — в том числе от того, кого он заменяет
         titles = [self.market_object(kind, item).title for item in items.values()]
+        if kind is KW:  # …и от придуманных раньше, и от услуг, которые уже стоят на бирже
+            titles += await self.kwork_known_titles(chat_id)
+            if not hint:  # без своей темы — следующая идея по анкете: конкретная тема даёт конкретный кворк
+                hint = await self.next_idea(chat_id, persona, titles)
         maker = draft_kwork if kind is KW else draft_sample
         try:
             made, problems = await maker(
@@ -3126,6 +3383,8 @@ class BotApp:
         if made is None:
             await self.say(chat_id, "Модель ответила не по формату — нажми ещё раз.")
             return
+        if kind is KW:
+            await self.remember_title(chat_id, made.title)
         items.pop(replace, None)
         if len(items) >= MARKET_LIMIT:  # самое старое уступает место новому
             for key, item in sorted(items.items(), key=lambda pair: pair[1].get("created", 0)):
@@ -3136,6 +3395,51 @@ class BotApp:
         items[item_id] = {kind.field: made.to_dict(), "hint": hint, "created": time.time()}
         await self.market_save(kind, chat_id, items)
         await self.show_market(kind, chat_id, item_id, made, problems)
+
+    async def kwork_known_titles(self, chat_id: int) -> list[str]:
+        """Названия услуг, которые новый кворк не должен повторять: уже на бирже и придуманные раньше."""
+        known: list[str] = []
+        for key in (EXISTING_KV, KW_SEEN_KV):
+            known += _strings(await self.db.kv_get(f"{key}:{chat_id}", []))
+        return known[-40:]
+
+    async def remember_title(self, chat_id: int, title: str) -> None:
+        seen = _strings(await self.db.kv_get(f"{KW_SEEN_KV}:{chat_id}", []))
+        if title and title not in seen:
+            await self.db.kv_set(f"{KW_SEEN_KV}:{chat_id}", [*seen, title][-40:])
+
+    async def next_idea(self, chat_id: int, persona: Persona, avoid: list[str]) -> str:
+        """Следующая идея услуги по анкете.
+
+        Без темы модель пишет общие слова («бот под вашу задачу») и повторяется от запуска к запуску.
+        Идеи придумываются парой по двенадцать и тратятся по одной; кончились или анкета изменилась —
+        придумываются новые, не похожие на прошлые. Не вышло — пусто: кворк придумается без темы.
+        """
+        stored = await self.db.kv_get(f"{KW_IDEAS_KV}:{chat_id}", {})
+        stored = stored if isinstance(stored, dict) else {}
+        same = stored.get("persona") == persona.as_text()  # анкета та же, для которой придумывали
+        left = _strings(stored.get("left")) if same else []
+        used = _strings(stored.get("used"))[-12:] if same else []
+        if not left:
+            try:
+                ideas = await kwork_ideas(
+                    self.pipeline.chain,
+                    persona.as_text(),
+                    [*avoid[-6:], *used],
+                    self.known_tools(chat_id),
+                )
+            except EngineError as exc:  # включая перегрузку: кворк без темы лучше, чем никакого
+                log.info("идеи услуг не придумались чату %s: %r", chat_id, exc)
+                return ""
+            if not ideas:
+                return ""
+            left, used = ideas, [*used, *ideas][-24:]
+        idea = left.pop(0)
+        await self.db.kv_set(
+            f"{KW_IDEAS_KV}:{chat_id}",
+            {"persona": persona.as_text(), "left": left, "used": used},
+        )
+        return idea
 
     def market_caption(self, kind: MarketKind, made) -> str:
         if kind is PF:
@@ -3276,8 +3580,71 @@ class BotApp:
             await self.market_form(callback, kind, item_id, made, submit=action == "go")
         elif action in {"yes", "no"}:
             await self.market_answer(callback, kind, item_id, action)
+        elif action == "edit":
+            field = parts[3] if len(parts) > 3 else ""
+            if kind is KW and field in FIELD_LABELS:
+                await self.market_ask_edit(callback, item_id, made, field)
+            else:
+                await callback.answer()
         else:
             await callback.answer()
+
+    async def market_ask_edit(
+        self, callback: CallbackQuery, item_id: str, made: KworkDraft, field: str
+    ) -> None:
+        """«✏️»: следующим сообщением человек присылает новый текст одного поля кворка."""
+        chat_id = callback.from_user.id
+        self._market_edit[chat_id] = (KW.key, item_id, field, time.time())
+        self._market_hint.pop(chat_id, None)
+        await callback.answer()
+        await self.bot.send_message(
+            chat_id,
+            f"✏️ Пришли одним сообщением {FIELD_ASK[field]} — для кворка «{esc(made.title[:50])}».\n"
+            "«стоп» — передумал.",
+        )
+
+    def market_editing(self, chat_id: int) -> tuple[str, str, str] | None:
+        """Какое поле какого кворка этот человек правит текстом; None — не правит или погас от бездействия."""
+        entry = self._market_edit.get(chat_id)
+        if entry is None:
+            return None
+        if time.time() - entry[3] > EDIT_TTL_SEC:
+            self._market_edit.pop(chat_id, None)
+            return None
+        return entry[0], entry[1], entry[2]
+
+    async def take_market_edit(self, message: Message, kind_key: str, item_id: str, field: str) -> None:
+        """Новый текст поля кворка из сообщения — после тех же проверок, что и для текста модели."""
+        chat_id = message.chat.id
+        kind = MARKET_KINDS.get(kind_key) or KW
+        text = (message.text or "").strip()
+        if text == "/cancel" or text.lower() == BTN_CANCEL:
+            self._market_edit.pop(chat_id, None)
+            await message.answer("Ладно, без правки.", reply_markup=self.menu(chat_id))
+            return
+        items = await self.market_items(kind, chat_id)
+        item = items.get(item_id)
+        if item is None:
+            self._market_edit.pop(chat_id, None)
+            await message.answer("Этот кворк уже убрали или поставили — панель «🛒 Кворки».")
+            return
+        made = self.market_object(kind, item)
+        persona = await self.persona(chat_id)
+        problems = field_problems(made, field, text, persona.as_text(), self.known_tools(chat_id))
+        if problems:
+            self._market_edit[chat_id] = (kind.key, item_id, field, time.time())  # ждём другой текст
+            await message.answer(
+                "Так не годится: " + "; ".join(esc(problem) for problem in problems[:4])
+                + "\n\nПришли другим сообщением ещё раз. «стоп» — передумал."
+            )
+            return
+        setattr(made, field, clean_field(text))
+        if field == "title":
+            await self.remember_title(chat_id, made.title)
+        items[item_id][kind.field] = made.to_dict()
+        await self.market_save(kind, chat_id, items)
+        self._market_edit.pop(chat_id, None)
+        await self.show_market(kind, chat_id, item_id, made)
 
     async def edit_or_say(self, callback: CallbackQuery, text: str) -> None:
         """Заменить текст сообщения под кнопкой; не вышло (или кнопка без сообщения) — новым сообщением."""

@@ -465,6 +465,8 @@ async def test_exchange_panel_explains_how_to_hand_over_the_session(tmp_path, mo
         assert "Установить на компьютер" in text and ".flbot" in text
         assert "<code>12345</code>" in text
         assert "Kwork" in text and "FL.ru" in text and "Workzilla" in text
+        # человек знает, на что идёт: правила Kwork запрещают автоматизацию — это сказано прямо
+        assert "Правила Kwork запрещают программы-автоматизаторы" in text and "заблокировать аккаунт" in text
     finally:
         await db.close()
 

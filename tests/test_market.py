@@ -16,7 +16,9 @@ from flbot.market.drafts import (
     TOOLS,
     KworkDraft,
     draft_kwork,
+    field_problems,
     from_answer,
+    kwork_ideas,
     kwork_problems,
     snap_price,
     unknown_tools,
@@ -373,3 +375,38 @@ async def test_model_invents_a_sample_and_rewrites_it_when_rejected():
     assert "Рубрики портфолио:" in engine.systems[0] and "Презентации и инфографика" in engine.systems[0]
     chain, engine = chain_with(["мимо"])
     assert await draft_sample(chain, PERSONA) == (None, [])
+
+
+async def test_service_ideas_come_in_a_batch_and_stay_within_the_questionnaire():
+    batch = {
+        "ideas": [
+            "бот записи клиентов для барбершопа",
+            "бот записи клиентов для барбершопа",  # повтор — не считается
+            "парсер цен конкурентов в таблицу",
+            "мобильное приложение на Flutter",  # чужого инструмента в анкете нет
+            "  **Бот напоминаний** об оплате  ",
+            "",
+        ]
+    }
+    chain, engine = chain_with([batch])
+    ideas = await kwork_ideas(chain, PERSONA, ["Старый кворк"])
+    assert ideas == [
+        "бот записи клиентов для барбершопа",
+        "парсер цен конкурентов в таблицу",
+        "Бот напоминаний об оплате",
+    ]
+    assert "Придумай 12 разных идей услуг." in engine.prompts[0] and "— Старый кворк" in engine.prompts[0]
+    chain, _engine = chain_with(["не json", {"ideas": "не список"}])
+    assert await kwork_ideas(chain, PERSONA) == [] and await kwork_ideas(chain, PERSONA) == []
+
+
+def test_hand_written_text_is_checked_only_for_what_it_adds():
+    draft = from_answer(ANSWER)
+    assert field_problems(draft, "title", "Сделаю бота для записи") == []
+    assert any("точкой" in p for p in field_problems(draft, "title", "Бот для записи."))
+    assert any("действия" in p for p in field_problems(draft, "title", "Бот для записи"))
+    assert any("100 до 1200" in p for p in field_problems(draft, "description", "Коротко."))
+    assert field_problems(draft, "instruction", "а " * 200) == []  # поле одно — остальные ни при чём
+    assert field_problems(draft, "price", "500") == ["такого поля в кворке нет"]
+    weak = from_answer({**ANSWER, "instruction": "Слишком коротко."})  # модель уже оставила огрех
+    assert field_problems(weak, "title", "Сделаю бота для записи") == []  # чужой огрех не мешает правке

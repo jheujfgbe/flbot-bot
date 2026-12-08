@@ -226,7 +226,7 @@ def other_sample() -> dict:
     return data
 # Нажимать нельзя: открывают браузер с настоящим входом на биржу или запускают работу по ТЗ.
 DANGEROUS = ("send:", "sendgo:", "run:", "fix:", "ses:login:", "ses:check", "kw:form:", "kw:go:")
-DANGEROUS += ("pf:form:", "pf:go:")
+DANGEROUS += ("pf:form:", "pf:go:", "pers:kwork")  # «Взять с Kwork» открывает кабинет продавца
 # «Другой вариант» каждый раз придумывает новое — нажимается по одному разу на кворк и на пример.
 GENERATIVE = ("kw:more:", "pf:more:")
 TEXT_LIMIT, CAPTION_LIMIT, CALLBACK_LIMIT = 4096, 1024, 64
@@ -517,6 +517,11 @@ class Model:
 
     async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
         self.calls += 1
+        if system.startswith("Ты помогаешь фрилансеру выставить услуги"):  # идеи услуг по анкете
+            return json.dumps(
+                {"ideas": ["бот записи клиентов для барбершопа", "бот напоминаний об оплате"]},
+                ensure_ascii=False,
+            )
         if system.startswith(("Ты помогаешь фрилансеру выставить услугу", "Ты помогаешь фрилансеру собрать портфолио")):  # noqa: E501
             self.market.append(user)  # кворк по анкете или пример работы
             if "услугу" in system[:40]:
@@ -633,7 +638,11 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         def bug(kind: str, what: str, detail: str = "") -> None:
             report.bugs.append(Bug(scenario.name, kind, what, detail))
 
-        checked: set[int] = set()  # id уже проверенных сообщений; правка сообщения — новый объект
+        # id уже проверенных сообщений; правка сообщения — новый объект. Проверенные держим в
+        # списке: подставная сессия при правке заменяет объект, освобождённый id легко достаётся
+        # следующему сообщению — и тогда оно осталось бы непроверенным.
+        checked: set[int] = set()
+        kept: list[Message] = []
 
         def inspect() -> None:
             """Всё новое в чатах: тексты, кнопки, чужие заказы, автоматика."""
@@ -641,6 +650,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 if id(message) in checked:
                     continue
                 checked.add(id(message))
+                kept.append(message)
                 shown = message.text or message.caption or ""
                 for problem in text_problems(shown, CAPTION_LIMIT if message.caption else TEXT_LIMIT):
                     bug("текст", f"{problem}: «{shown[:90]}»")

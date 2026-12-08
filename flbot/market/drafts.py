@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json
@@ -161,14 +161,24 @@ ALIASES = {  # как то же самое называется в анкете 
 }
 
 
-def unknown_tools(texts, persona: str, known: frozenset = frozenset()) -> list[str]:
+def unknown_tools(
+    texts, persona: str, known: frozenset = frozenset(), *, names: bool = True
+) -> list[str]:
     """Латинские названия из текста, которых нет ни в анкете, ни в известном стеке — модель
-    пообещала то, про что человек не говорил."""
+    пообещала то, про что человек не говорил.
+
+    names=False — придуманные имена («FoodExpressBot», «ShopBot») инструментом не считать: в примере
+    работы это название выдуманного проекта, а не обещание умения. Узнаются по заглавной букве
+    не в начале слова или по концовке «bot».
+    """
     told = persona.lower()
     found = set()
     for text in texts:
-        for name in _LATIN.findall(text):
-            name = name.lower().rstrip(".")  # точка в конце предложения — не часть названия
+        for raw in _LATIN.findall(text):
+            inner_caps = any(letter.isupper() for letter in raw[1:])
+            if not names and (inner_caps or raw.lower().endswith("bot")):
+                continue
+            name = raw.lower().rstrip(".")  # точка в конце предложения — не часть названия
             if name in known or name in COMMON or re.search(re.escape(name), told):
                 continue
             if any(alias in told for alias in ALIASES.get(name, ())):
@@ -185,6 +195,11 @@ def _plain(value: object, limit: int) -> str:
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     text = re.sub(r"\s*\n\s*", "\n\n", text)
     return text.strip()[:limit]
+
+
+def clean_field(value: object) -> str:
+    """Текст поля кворка, как он уйдёт в форму: без markdown-акцентов, с нормальными пробелами."""
+    return _plain(value, 4000)
 
 
 def _languages(value: object) -> tuple[str, ...]:
@@ -373,3 +388,73 @@ async def draft_kwork(
         if not problems:
             break
     return best, best_problems
+
+
+IDEAS_SYSTEM = """Ты помогаешь фрилансеру выставить услуги на бирже Kwork. По его анкете придумай 12 РАЗНЫХ \
+конкретных услуг — по одной на типичный запрос покупателей. Каждая идея — одним предложением: для кого \
+услуга и что именно делается. Идеи заметно отличаются друг от друга сюжетом: разные ниши заказчиков и \
+разные задачи. Пиши конкретно («бот записи клиентов для барбершопа», «парсер цен конкурентов в таблицу»), \
+а не общо («бот под вашу задачу»). Только то, что исполнитель умеет по анкете. Без контактов, без реальных \
+брендов, без markdown и эмодзи.
+
+Верни ТОЛЬКО JSON: {"ideas": ["<идея>", "<идея>", ...]}"""
+IDEAS_USER = """АНКЕТА ИСПОЛНИТЕЛЯ
+{persona}
+{avoid}
+ЗАДАНИЕ
+Придумай 12 разных идей услуг."""
+IDEAS_AVOID = "\n\nЭти услуги у него уже есть или он их только что отверг — придумай другие:\n{titles}\n"
+IDEAS_LIMIT = 12
+
+
+async def kwork_ideas(
+    chain: Chain,
+    persona: str,
+    avoid: tuple[str, ...] | list[str] = (),
+    known: frozenset = frozenset(),
+) -> list[str]:
+    """Идеи услуг по анкете — чем конкретнее тема, тем менее шаблонным выходит кворк, а разные темы
+    не дают модели повторяться. Пусто — модель ответила не по формату или ничего не придумала по
+    анкете. Перегрузка — EngineBusy, остальные сбои — EngineError."""
+    avoid = [title for title in avoid if title][-12:]
+    note = IDEAS_AVOID.format(titles="\n".join(f"— {title}" for title in avoid)) if avoid else ""
+    raw = await chain.complete(IDEAS_SYSTEM, IDEAS_USER.format(persona=persona or NO_PERSONA, avoid=note))
+    try:
+        data = extract_json(raw)
+    except ValueError:
+        return []
+    ideas: list[str] = []
+    offered = data.get("ideas") if isinstance(data, dict) else None
+    for item in offered if isinstance(offered, list) else []:  # строка вместо списка — не идеи
+        plain = _plain(item, 400)
+        text = plain.splitlines()[0][:160] if plain else ""
+        if text and text not in ideas and not unknown_tools([text], persona, known):
+            ideas.append(text)
+    return ideas[:IDEAS_LIMIT]
+
+
+FIELD_LABELS = {
+    "title": "название",
+    "description": "описание",
+    "instruction": "текст «что нужно от заказчика»",
+}
+FIELD_ASK = {
+    "title": "новое название — до 70 знаков, начинай с действия: «Сделаю …», «Напишу …», «Настрою …»",
+    "description": "новое описание — от 100 до 1200 знаков, лучше 250–950",
+    "instruction": "новый текст «что нужно от заказчика» — от 100 до 500 знаков, лучше 120–420",
+}
+
+
+def field_problems(
+    draft: KworkDraft, field: str, value: str, persona: str = "", known: frozenset = frozenset()
+) -> list[str]:
+    """Что не так с новым значением одного поля кворка — только новые замечания: то, что модель уже
+    оставила в других полях, человека не останавливает."""
+    if field not in FIELD_LABELS:
+        return ["такого поля в кворке нет"]
+    try:
+        candidate = replace(draft, **{field: _plain(value, 4000)})
+    except TypeError:
+        return ["не получилось подставить текст"]
+    old = set(kwork_problems(draft, persona, known))
+    return [problem for problem in kwork_problems(candidate, persona, known) if problem not in old]

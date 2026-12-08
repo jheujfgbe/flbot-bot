@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 from flbot.config import ROOT, Env, load_config
@@ -22,13 +24,22 @@ PERSONA = Persona(
     name="Саня", skills=["телеграм боты на python", "парсеры сайтов"], tools=["python", "aiogram"]
 )
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+IDEAS = {
+    "ideas": [
+        "бот записи клиентов для барбершопа",
+        "парсер цен конкурентов в таблицу",
+        "бот напоминаний об оплате для репетитора",
+        "выгрузка каталога сайта в Excel",
+    ]
+}
 
 
 async def market_app(tmp_path, monkeypatch, answers=None, *, login: bool = True):
-    """Бот с базой во временной папке: владелец — чат 1, анкета заполнена, рисунки — без браузера."""
+    """Бот с базой во временной папке: владелец — чат 1, анкета заполнена, рисунки — без браузера.
+    Модель по умолчанию отвечает как настоящая: сначала идеи услуг, потом сам кворк."""
     monkeypatch.setattr(bot_module, "ROOT", tmp_path)
     db = await Database.open(tmp_path / "bot.db")
-    engine = Scripted(answers or [ANSWER])
+    engine = Scripted(answers or [IDEAS, ANSWER])
     chain = Chain(Env(llm_api_key=""), timeout_sec=5)
     chain.engines = [engine]
     config = load_config(SETTINGS_PATH)
@@ -77,11 +88,20 @@ async def test_the_button_is_in_the_menu_and_the_help(tmp_path, monkeypatch):
 
 async def test_kwork_is_invented_from_the_questionnaire_and_shown_with_buttons(tmp_path, monkeypatch):
     app, db, engine = await invented(tmp_path, monkeypatch)
-    assert engine.calls == 1 and "телеграм боты" in engine.prompts[0] and "Саня" in engine.prompts[0]
+    # два вызова модели: идеи услуг по анкете, затем сам кворк — на первую идею, а не «вообще»
+    assert engine.calls == 2 and "телеграм боты" in engine.prompts[0] and "Саня" in engine.prompts[0]
+    assert f"({IDEAS['ideas'][0]})" in engine.prompts[1]
     caption = app.bot.photos[-1]
     assert f"«{ANSWER['title']}»" in caption and "2 500 ₽" in caption and "2 000 ₽" in caption
     data = last_markup(app)
-    for prefix in ("kw:form:", "kw:price:", "kw:days:", "kw:more:", "kw:drop:"):
+    for prefix in (
+        "kw:form:",
+        "kw:price:",
+        "kw:days:",
+        "kw:more:",
+        "kw:drop:",
+        f"kw:edit:{await stored_id(db)}:title",
+    ):
         assert any(item.startswith(prefix) for item in data), prefix
     assert "📝 <b>Описание</b>" in app.bot.sent[-1] and ANSWER["instruction"] in app.bot.sent[-1]
     saved = (await db.kv_get("kwork_drafts:1", {}))[await stored_id(db)]
@@ -120,7 +140,7 @@ async def test_form_needs_kwork_login(tmp_path, monkeypatch):
     assert "noop" in last_markup(app) and not any(d.startswith("kw:form:") for d in last_markup(app))
     click = Click(1, f"kw:form:{item_id}")
     await app.cb_market(click)
-    assert "Сначала передай вход" in click.answers[0] and engine.calls == 1
+    assert "Сначала передай вход" in click.answers[0] and engine.calls == 2
 
 
 async def test_form_is_filled_and_waits_for_ready(tmp_path, monkeypatch):
@@ -190,7 +210,7 @@ async def test_other_variant_replaces_and_drop_removes(tmp_path, monkeypatch):
     await app.cb_market(Click(1, f"kw:more:{first}"))
     kept = await db.kv_get("kwork_drafts:1", {})
     assert first not in kept and len(kept) == 1  # старый убран, новый придуман
-    assert ANSWER["title"] in engine.prompts[1]  # модель просили придумать заметно другое
+    assert ANSWER["title"] in engine.prompts[2]  # модель просили придумать заметно другое
     second = next(iter(kept))
     await app.cb_market(Click(1, f"kw:drop:{second}"))
     assert await db.kv_get("kwork_drafts:1", {}) == {}
@@ -212,7 +232,7 @@ async def test_stale_and_foreign_buttons_do_no_harm(tmp_path, monkeypatch):
 
 
 async def test_theme_by_text_and_the_panel(tmp_path, monkeypatch):
-    app, db, engine = await market_app(tmp_path, monkeypatch)
+    app, db, engine = await market_app(tmp_path, monkeypatch, [ANSWER])  # своя тема — идеи не нужны
     note = Note(1, "🛒 Кворки")
     await app.cmd_kworks(note)
     assert "Кворков ждут решения: 0" in note.answers[0]
@@ -254,3 +274,111 @@ async def test_sample_is_drawn_and_put_after_confirm(tmp_path, monkeypatch):
     assert calls[-1] == ("сохранить", SAMPLE["title"])
     assert (await db.kv_get("pf_drafts:1", {}))[item_id]["sent"]
     assert engine.calls == 1
+
+
+class ByPrompt(Scripted):
+    """Модель, которая отвечает по смыслу запроса: на просьбу об идеях — идеи (сначала заготовленные,
+    потом новую партию), на просьбу о кворке — кворк с названием из подсказанной идеи."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.batches = [IDEAS, {"ideas": ["бот опросов для школы"]}]
+        self.asked_ideas: list[str] = []
+        self.kwork_hints: list[str] = []
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        self.calls += 1
+        self.prompts.append(user)
+        if "Придумай 12 разных идей услуг." in user:
+            self.asked_ideas.append(user)
+            return json.dumps(self.batches.pop(0) if self.batches else {"ideas": ["ещё идея"]})
+        found = re.search(r"Придумай один кворк \((.+?)\)\.", user)
+        if found:
+            self.kwork_hints.append(found.group(1))
+        title = f"Сделаю {found.group(1).lower()}" if found else ANSWER["title"]
+        return json.dumps({**ANSWER, "title": title[:70]}, ensure_ascii=False)
+
+
+async def test_each_new_kwork_takes_the_next_idea_and_old_ones_are_not_repeated(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+
+    for _ in range(3):
+        await app.cb_market(Click(1, "kw:new"))
+    assert len(engine.asked_ideas) == 1  # идеи придумались один раз, а тратятся по одной
+    assert [hint for hint in engine.kwork_hints] == IDEAS["ideas"][:3]
+    ideas = await db.kv_get("kwork_ideas:1")
+    assert ideas["left"] == IDEAS["ideas"][3:] and ideas["used"] == IDEAS["ideas"]
+    assert await db.kv_get("kwork_seen:1") == [f"Сделаю {idea}" for idea in IDEAS["ideas"][:3]]
+
+    # та же база: четвёртая идея ещё не израсходована, а после неё модель просит новые
+    app, db, _old = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    engine.batches = [{"ideas": ["бот опросов для школы"]}]  # партия идей закончилась — новая
+    app.pipeline.chain.engines = [engine]
+    await app.cb_market(Click(1, "kw:new"))
+    await app.cb_market(Click(1, "kw:new"))
+    assert engine.kwork_hints == [IDEAS["ideas"][3], "бот опросов для школы"]
+    assert len(engine.asked_ideas) == 1 and "только что отверг" in engine.asked_ideas[0]
+    for idea in IDEAS["ideas"]:  # все прошлые идеи — в списке «не повторяй»
+        assert idea in engine.asked_ideas[0]
+    assert len(await db.kv_get("kwork_seen:1")) == 5  # придуманное запомнено — не повторится
+
+
+async def test_text_of_a_kwork_can_be_fixed_by_hand(tmp_path, monkeypatch):
+    app, db, _engine = await invented(tmp_path, monkeypatch)
+    item_id = await stored_id(db)
+    click = Click(1, f"kw:edit:{item_id}:title")
+    await app.cb_market(click)
+    assert click.answers == [None]
+    assert "Пришли одним сообщением новое название" in app.bot.sent[-1]
+
+    note = Note(1, "Сделаю бота для автосалона.")  # точка в конце названия — не годится
+    await app.on_text(note)
+    assert "Так не годится" in note.answers[0] and "точкой" in note.answers[0]
+    note = Note(1, "Сделаю бота для записи клиентов автосалона")
+    await app.on_text(note)
+    assert note.answers == []  # вместо разговора — новая карточка с кнопками
+    assert "«Сделаю бота для записи клиентов автосалона»" in app.bot.photos[-1]
+    stored = KworkDraft.from_dict((await db.kv_get("kwork_drafts:1", {}))[item_id]["draft"])
+    assert stored.title == "Сделаю бота для записи клиентов автосалона"
+    assert stored.description == ANSWER["description"]  # остальное не тронуто
+    assert "Сделаю бота для записи клиентов автосалона" in await db.kv_get("kwork_seen:1")
+    note = Note(1, "это уже не правка")  # режим правки погашен
+    await app.on_text(note)
+    assert "Не понял" in note.answers[0]
+
+    click = Click(1, f"kw:edit:{item_id}:description")
+    await app.cb_market(click)
+    note = Note(1, "Коротко.")
+    await app.on_text(note)
+    assert "Так не годится" in note.answers[0] and "описание" in note.answers[0]
+    note = Note(1, "стоп")
+    await app.on_text(note)
+    assert "без правки" in note.answers[0]
+    sent = len(app.bot.sent)
+    click = Click(1, f"kw:edit:{item_id}:volume")  # такого поля кнопкой не правят
+    await app.cb_market(click)
+    assert click.answers == [None] and len(app.bot.sent) == sent
+    click = Click(2, f"kw:edit:{item_id}:title")  # чужой кворк
+    await app.cb_market(click)
+    assert "уже убрали" in click.answers[0]
+
+
+async def test_invented_project_names_are_not_tools_in_a_sample(tmp_path, monkeypatch):
+    from flbot.market.samples import SampleWork, Screen, sample_problems
+
+    work = SampleWork(
+        title="Пример: бот для доставки еды",
+        category="Разработка и IT",
+        section="Создание сайта",
+        attribute="Новый сайт",
+        screens=(Screen(kind="bot", heading="FoodExpressBot", items=("Клиент: Привет",) * 5),),
+    )
+    assert sample_problems(work, "Имя: Саня\nУмею: телеграм боты на python") == []
+    assert sample_problems(
+        SampleWork(title="x", screens=(Screen(kind="bot", heading="Сайт на Flutter", items=("a",) * 5),),
+                   category="Разработка и IT", section="Создание сайта", attribute="Новый сайт"),
+        "Имя: Саня\nУмею: телеграм боты на python",
+    )  # настоящий инструмент, которого нет в анкете, — по-прежнему замечается

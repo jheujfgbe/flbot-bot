@@ -46,6 +46,10 @@ class Env(BaseSettings):
 class EngineConfig(BaseModel):
     call_timeout_sec: int = 90
     max_drafts_per_scan: int = 12  # беречь дневной лимит: остальные карточки — без черновика
+    # Черновики под анкету пользователей (не владельца): за один раз и за день на человека —
+    # лимит бесплатной модели общий, и он не должен уходить весь на одного.
+    user_drafts_per_scan: int = 8
+    user_drafts_per_day: int = 30
 
 
 class AutoConfig(BaseModel):

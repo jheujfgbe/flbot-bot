@@ -246,10 +246,12 @@ def attach_keyboard(title: str) -> InlineKeyboardMarkup:
 
 
 def persona_keyboard() -> InlineKeyboardMarkup:
-    """Вход в анкету: рассказ своими словами — текстом; по одному вопросу — кнопкой."""
+    """Вход в анкету: рассказ своими словами — текстом; по одному вопросу — кнопкой; из того, что
+    человек уже продаёт на Kwork, — тоже кнопкой."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✍️ Ответить по вопросам", callback_data="pers:ask")]
+            [InlineKeyboardButton(text="✍️ Ответить по вопросам", callback_data="pers:ask")],
+            [InlineKeyboardButton(text="📥 Взять с Kwork", callback_data="pers:kwork")],
         ]
     )
 
@@ -443,7 +445,8 @@ def market_keyboard(items: list[tuple[str, str]] = ()) -> InlineKeyboardMarkup:
 
 
 def kwork_keyboard(draft_id: str, *, can_form: bool, price: int, days: int) -> InlineKeyboardMarkup:
-    """Кворк-черновик: заполнить форму на Kwork, поправить цену и срок, другой вариант, убрать."""
+    """Кворк-черновик: заполнить форму на Kwork, поправить цену и срок, поправить текст, другой
+    вариант, убрать."""
     locked = InlineKeyboardButton(
         text="🔒 Форма на Kwork — сначала вход: «🌐 Биржи»", callback_data="noop"
     )
@@ -460,6 +463,11 @@ def kwork_keyboard(draft_id: str, *, can_form: bool, price: int, days: int) -> I
                 InlineKeyboardButton(
                     text=f"📅 {days} {plural_days(days)} →", callback_data=f"kw:days:{draft_id}"
                 ),
+            ],
+            [
+                InlineKeyboardButton(text="✏️ Название", callback_data=f"kw:edit:{draft_id}:title"),
+                InlineKeyboardButton(text="✏️ Описание", callback_data=f"kw:edit:{draft_id}:description"),
+                InlineKeyboardButton(text="✏️ Заказчику", callback_data=f"kw:edit:{draft_id}:instruction"),
             ],
             [
                 InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"kw:more:{draft_id}"),

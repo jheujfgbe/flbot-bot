@@ -1,0 +1,245 @@
+"""Анкета из кабинета продавца на Kwork: описания кворков человека — его собственные слова; черновики
+кабинета услугами не считаются; придумыватель кворков не повторяет то, что уже стоит на бирже."""
+
+from __future__ import annotations
+
+import json
+
+from flbot.core.persona import load_persona
+from flbot.market import seller
+from flbot.market.seller import SellerKwork, as_story, parse_groups
+from flbot.telegram import bot as bot_module
+from flbot.telegram.keyboards import persona_keyboard
+from tests.test_market import Scripted
+from tests.test_market_bot import market_app
+from tests.test_tz_files import Click, Note
+
+RAW = json.dumps(
+    {
+        "active": {
+            "title": "Активные",
+            "count": 2,
+            "posts": [
+                {
+                    "PID": 1,
+                    "gtitle": "Боты для соц сетей",
+                    "gdesc": (
+                        "&lt;p&gt;Создаю ботов для Telegram и ВКонтакте под ключ."
+                        "&lt;/p&gt;&lt;p&gt;&lt;/p&gt;"
+                    ),
+                    "ginst": "&lt;p&gt;Опишите задачу и сценарий.&lt;/p&gt;",
+                    "price": 2500,
+                    "days": 2,
+                    "gwork": "1 бот",
+                    "url": "/script-programming/1/boty",
+                },
+                {
+                    "PID": 2,
+                    "gtitle": "Создание сайтов",
+                    "gdesc": "",
+                    "price": 3500,
+                    "days": 1,
+                    "url": "/website-development/2/sites",
+                },
+            ],
+        },
+        "feated": {
+            "title": "Остановленные",
+            "count": 1,
+            "posts": [
+                {
+                    "PID": 3,
+                    "gtitle": "Вертикальный контент",
+                    "gdesc": "&lt;p&gt;Смонтирую видео.&lt;/p&gt;",
+                    "price": 2000,
+                    "days": 5,
+                    "url": "/animation/3/video",
+                }
+            ],
+        },
+        "draft": {
+            "title": "Черновики",
+            "count": 2,
+            "posts": [
+                {"PID": 4, "gtitle": "Сделаю бота", "gdesc": "", "url": "/script-programming/4/sdelayu-bota"},
+                {"PID": 5, "gtitle": "Черновик 2", "gdesc": "", "url": "/script-programming/5/chernovik-2"},
+            ],
+        },
+        "all": {
+            "title": "Все",
+            "count": 3,
+            "posts": [
+                {
+                    "PID": 1,
+                    "gtitle": "Боты для соц сетей",
+                    "gdesc": "",
+                    "price": 2500,
+                    "days": 2,
+                    "url": "/script-programming/1/boty",
+                },
+                {
+                    "PID": 4,
+                    "gtitle": "Сделаю бота",
+                    "gdesc": "",
+                    "url": "/script-programming/4/sdelayu-bota",
+                },
+            ],
+        },
+    },
+    ensure_ascii=False,
+)
+
+KWORKS = [
+    SellerKwork(
+        title="Боты для соц сетей",
+        description="Создаю ботов для Telegram и ВКонтакте под ключ: приём заявок, рассылки.",
+        instruction="Опишите задачу и сценарий.",
+        price=2500,
+        days=2,
+        volume="1 бот",
+        url="/script-programming/1/boty",
+        active=True,
+        group="active",
+    ),
+    SellerKwork(
+        title="Вертикальный контент",
+        description="Смонтирую видео.",
+        url="/animation/3/video",
+        active=False,
+        group="feated",
+    ),
+]
+ANSWER = {  # как настоящая модель: только то, что есть в описаниях кворков
+    "name": "Александр",  # в кворках имени нет — не должно попасть в анкету
+    "skills": ["создание ботов", "мобильные приложения"],  # второго в кворках нет — не попадёт
+    "tools": ["telegram"],
+    "cases": [],
+    "rates": "от 2500",  # цена кворка
+    "hours": "4 часа в день",  # этого числа в кворках нет — не попадёт
+}
+
+
+def fake_reader(answer):
+    """Вместо кабинета продавца — готовый ответ; помнит, для кого читали."""
+    calls: list[int] = []
+
+    def read(sessions, chat_id):
+        calls.append(chat_id)
+        return answer
+
+    read.calls = calls
+    return read
+
+
+def test_cabinet_is_parsed_without_drafts_and_duplicates():
+    kworks = parse_groups(RAW)
+    assert [kwork.title for kwork in kworks] == [
+        "Боты для соц сетей",
+        "Создание сайтов",
+        "Вертикальный контент",
+    ]
+    first = kworks[0]
+    assert first.active and first.price == 2500 and first.days == 2 and first.volume == "1 бот"
+    assert first.description == "Создаю ботов для Telegram и ВКонтакте под ключ."  # без тегов
+    assert kworks[2].active is False and kworks[2].group == "feated"
+    assert parse_groups("null") == [] and parse_groups("не json") == [] and parse_groups("[1]") == []
+
+
+def test_services_become_a_story_in_the_sellers_own_words():
+    story = as_story(parse_groups(RAW))
+    assert story.startswith("Я продаю на бирже Kwork такие услуги. Описания писал сам:")
+    assert "Услуга 1: «Боты для соц сетей»" in story
+    assert "Что делаю: Создаю ботов для Telegram и ВКонтакте под ключ." in story
+    assert "Что нужно от заказчика: Опишите задачу и сценарий." in story
+    assert "Условия: цена 2500 ₽, срок 2 дня, объём: 1 бот" in story
+    assert "срок 1 день" in story and "срок 5 дней" in story
+    assert "Сделаю бота" not in story and "Черновик" not in story and "<p>" not in story
+
+
+async def test_the_button_is_in_the_questionnaire(tmp_path, monkeypatch):
+    app, _db, _engine = await market_app(tmp_path, monkeypatch)
+    note = Note(1, "📝 Анкета")
+    await app.cmd_persona(note)
+    data = [button.callback_data for row in persona_keyboard().inline_keyboard for button in row]
+    assert data == ["pers:ask", "pers:kwork"]
+    assert "«📥 Взять с Kwork»" in note.answers[0]
+
+
+async def test_questionnaire_is_collected_from_the_sellers_kworks(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    reader = fake_reader(KWORKS)
+    monkeypatch.setattr(bot_module, "read_seller_kworks", reader)
+    story_engine = Scripted([ANSWER])
+    app.pipeline.chain.engines = [story_engine]
+    before = (await load_persona(db, 1)).as_text()
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+
+    assert reader.calls == [1] and story_engine.calls == 1
+    shown = app.bot.sent[-1]
+    assert "Прочитал твои кворки на Kwork" in shown and "их 2" in shown
+    assert "Вот что получилось из описаний твоих кворков" in shown
+    assert "Имя: Саня" in shown and "создание ботов" in shown and "телеграм" in shown.lower()
+    for invented in ("Александр", "мобильные приложения", "4 часа в день"):  # выдуманного не добавляется
+        assert invented not in shown
+    assert "как тебя зовут" not in shown  # имя в анкете уже было
+    assert "Создаю ботов для Telegram и ВКонтакте" in story_engine.prompts[0]
+    assert "Смонтирую видео" in story_engine.prompts[0]  # остановленный кворк — тоже его слова
+    assert (await load_persona(db, 1)).as_text() == before  # анкета не сохранилась сама
+    assert await db.kv_get(f"{seller.EXISTING_KV}:1") == ["Боты для соц сетей", "Вертикальный контент"]
+    data = [button.callback_data for row in app.bot.markups[-1].inline_keyboard for button in row]
+    assert data == ["pers:save", "pers:ask"]
+
+    await app.cb_persona(Click(1, "pers:save"))  # сохраняет только кнопка человека
+    saved = await load_persona(db, 1)
+    assert saved.name == "Саня" and saved.skills[-1] == "создание ботов" and "telegram" in saved.tools
+
+
+async def test_name_is_asked_by_one_message_when_the_questionnaire_is_empty(tmp_path, monkeypatch):
+    from flbot.core.persona import Persona, save_persona
+
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await save_persona(db, 1, Persona())
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader(KWORKS))
+    app.pipeline.chain.engines = [Scripted([ANSWER])]
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+    assert "как тебя зовут" in app.bot.sent[-1]
+    assert not (await load_persona(db, 1)).filled
+
+    note = Note(1, "Александр")
+    await app.on_text(note)
+    assert "Имя: Александр" in note.answers[0] and "создание ботов" in note.answers[0]
+    assert "как тебя зовут" not in note.answers[0]
+    assert not (await load_persona(db, 1)).filled  # и теперь — только после «✅ Всё верно»
+    note = Note(1, "это уже не имя")  # режим имени погашен: текст не попадает в анкету
+    await app.on_text(note)
+    assert "Не понял" in note.answers[0]
+    await app.cb_persona(Click(1, "pers:save"))
+    saved = await load_persona(db, 1)
+    assert saved.name == "Александр" and saved.skills == ["создание ботов"]
+
+
+async def test_without_login_or_kworks_the_person_hears_why(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch, login=False)
+    click = Click(1, "pers:kwork")
+    await app.cb_persona(click)
+    assert "Сначала передай вход" in click.answers[0] and engine.calls == 0
+
+    await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+    await app.cb_persona(Click(1, "pers:kwork"))
+    assert "пока нет кворков" in app.bot.sent[-1] and engine.calls == 0
+
+    failure = "Кабинет продавца на Kwork не открылся: TimeoutError. Попробуй ещё раз."
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader(failure))
+    await app.cb_persona(Click(1, "pers:kwork"))
+    assert app.bot.sent[-1] == failure and engine.calls == 0
+
+
+async def test_new_kworks_do_not_repeat_what_is_already_on_the_exchange(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    await db.kv_set(f"{seller.EXISTING_KV}:1", ["Боты для соц сетей"])
+    await app.cb_market(Click(1, "kw:new"))
+    assert "Эти услуги у него уже есть" in engine.prompts[0]
+    assert "— Боты для соц сетей" in engine.prompts[0]

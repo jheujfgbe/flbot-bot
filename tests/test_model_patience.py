@@ -560,7 +560,7 @@ async def test_scan_gives_an_overloaded_order_one_more_round(tmp_path):
         chain.engines = [StubEngine(GOOD_PARTS)]
         await db.add_orders([_order(title="Третий", external_id="3")])
         await app.run_scan()
-        assert (await db.get_proposal("kwork", "3"))["text"] == GOOD_REPLY
+        assert (await db.get_proposal("kwork", "3", str(app.owner_id)))["text"] == GOOD_REPLY
     finally:
         await db.close()
 

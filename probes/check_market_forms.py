@@ -141,9 +141,23 @@ def main(wanted: list[str] | None = None) -> list[str]:
         return ["в сохранении состояния нет входа на Kwork — проверить формы нечем"]
     print(f"  вход на Kwork из сохранения от {session['saved_at']}")
     sessions = LiveSessions(session)
-    wanted = [part.strip().lower() for part in wanted] or ["kwork", "sample"]
+    wanted = [part.strip().lower() for part in wanted] or ["seller", "kwork", "sample"]
     problems: list[str] = []
     started = time.monotonic()
+    if "seller" in wanted:
+        from flbot.market.seller import read_seller_kworks
+
+        started = time.monotonic()
+        kworks = read_seller_kworks(sessions, 0)  # только чтение кабинета продавца
+        if isinstance(kworks, str):
+            problems.append(f"кабинет продавца: {kworks}")
+        else:
+            active = sum(1 for kwork in kworks if kwork.active)
+            print(f"   кабинет продавца: ✔ кворков {len(kworks)}, из них активных {active}")
+            for kwork in kworks:
+                print(f"     {kwork.group or '?':8}{'· активный ' if kwork.active else '· остановлен'}: "
+                      f"«{kwork.title[:60]}» · описание {len(kwork.description)} зн. · "
+                      f"{kwork.url[-40:]} · {time.monotonic() - started:.0f} с")
     if "kwork" in wanted:
         try:
             # Только шаг 1 (submit=False): «Готово» здесь не нажимается никогда.

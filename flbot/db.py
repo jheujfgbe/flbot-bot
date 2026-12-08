@@ -38,10 +38,11 @@ CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE TABLE IF NOT EXISTS proposals (
     platform     TEXT NOT NULL,
     external_id  TEXT NOT NULL,
-    text         TEXT NOT NULL DEFAULT '',
-    created_at   TEXT NOT NULL,
     persona_key  TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (platform, external_id)
+    text         TEXT NOT NULL DEFAULT '',
+    decision     TEXT NOT NULL DEFAULT '',  -- JSON: оценка модели, писавшей этот черновик
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (platform, external_id, persona_key)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -145,6 +146,30 @@ class Database:
         # Заказы, заведённые до появления seen_at, видели в последний раз при первом знакомстве:
         # так закрытые сразу считаются пропавшими, а живые обновятся первым же кругом скана.
         await conn.execute("UPDATE orders SET seen_at = fetched_at WHERE seen_at = ''")
+        await Database._split_proposals(conn)
+
+    @staticmethod
+    async def _split_proposals(conn: aiosqlite.Connection) -> None:
+        """Черновики — по анкете каждого человека, а не один на заказ.
+
+        В первой версии под заказом лежал один черновик (его писал владелец). Таблица
+        пересобирается с ключом «заказ + анкета»; старые черновики остаются у владельца.
+        """
+        info = await (await conn.execute("PRAGMA table_info(proposals)")).fetchall()
+        columns = {row["name"]: row["pk"] for row in info}
+        if columns.get("persona_key", 0) and "decision" in columns:
+            return
+        await conn.executescript(
+            "CREATE TABLE proposals_new (\n"
+            "    platform TEXT NOT NULL, external_id TEXT NOT NULL,\n"
+            "    persona_key TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',\n"
+            "    decision TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,\n"
+            "    PRIMARY KEY (platform, external_id, persona_key));\n"
+            "INSERT INTO proposals_new (platform, external_id, persona_key, text, created_at)\n"
+            "    SELECT platform, external_id, persona_key, text, created_at FROM proposals;\n"
+            "DROP TABLE proposals;\n"
+            "ALTER TABLE proposals_new RENAME TO proposals;"
+        )
 
     async def close(self) -> None:
         await self.conn.close()
@@ -279,23 +304,48 @@ class Database:
 
     # --- черновики ---
 
-    async def save_proposal(self, platform: str, external_id: str, text: str, persona_key: str = "") -> None:
+    async def save_proposal(
+        self,
+        platform: str,
+        external_id: str,
+        text: str,
+        persona_key: str = "",
+        decision: dict | None = None,
+    ) -> None:
+        """Черновик отклика под одну анкету; decision — оценка модели, в которую он входил."""
         await self.conn.execute(
-            "INSERT INTO proposals (platform, external_id, text, created_at, persona_key) "
-            "VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(platform, external_id) DO UPDATE SET text = excluded.text, "
-            "created_at = excluded.created_at, persona_key = excluded.persona_key",
-            (platform, external_id, text, _now(), persona_key),
+            "INSERT INTO proposals (platform, external_id, persona_key, text, decision, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(platform, external_id, persona_key) DO UPDATE SET text = excluded.text, "
+            "decision = excluded.decision, created_at = excluded.created_at",
+            (
+                platform,
+                external_id,
+                persona_key,
+                text,
+                json.dumps(decision or {}, ensure_ascii=False),
+                _now(),
+            ),
         )
         await self.conn.commit()
 
-    async def get_proposal(self, platform: str, external_id: str) -> dict | None:
-        cursor = await self.conn.execute(
-            "SELECT text, persona_key FROM proposals WHERE platform = ? AND external_id = ?",
-            (platform, external_id),
-        )
-        row = await cursor.fetchone()
-        return dict(row) if row else None
+    async def get_proposal(
+        self, platform: str, external_id: str, persona_key: str = ""
+    ) -> dict | None:
+        """Черновик под анкету persona_key. Нет своего — старый, писанный без пометки: такие
+        остались от времени одного черновика на заказ, их писал владелец."""
+        for key in (persona_key, "") if persona_key else ("",):
+            cursor = await self.conn.execute(
+                "SELECT text, persona_key, decision FROM proposals "
+                "WHERE platform = ? AND external_id = ? AND persona_key = ?",
+                (platform, external_id, key),
+            )
+            row = await cursor.fetchone()
+            if row:
+                found = dict(row)
+                found["decision"] = json.loads(found.get("decision") or "null")
+                return found
+        return None
 
     async def drafts_of(self, chat_id: int) -> set[tuple[str, str]]:
         """Заказы, под чью анкету уже написан черновик."""
@@ -305,10 +355,18 @@ class Database:
         )
         return {(row["platform"], row["external_id"]) for row in await cursor.fetchall()}
 
-    async def recent_proposals(self, limit: int = 20) -> list[str]:
-        cursor = await self.conn.execute(
-            "SELECT text FROM proposals ORDER BY created_at DESC LIMIT ?", (limit,)
-        )
+    async def recent_proposals(self, limit: int = 20, persona_key: str = "") -> list[str]:
+        """Свежие черновики — для контроля двойников. С persona_key — только под эту анкету:
+        письмо другого человека под той же задачей двойником не считается."""
+        if persona_key:
+            cursor = await self.conn.execute(
+                "SELECT text FROM proposals WHERE persona_key = ? ORDER BY created_at DESC LIMIT ?",
+                (persona_key, limit),
+            )
+        else:
+            cursor = await self.conn.execute(
+                "SELECT text FROM proposals ORDER BY created_at DESC LIMIT ?", (limit,)
+            )
         return [row["text"] for row in await cursor.fetchall()]
 
     # --- работы (выполнение ТЗ) ---
