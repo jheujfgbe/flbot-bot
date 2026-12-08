@@ -11,7 +11,7 @@ from flbot.market.seller import SellerKwork, as_story, parse_groups
 from flbot.telegram import bot as bot_module
 from flbot.telegram.keyboards import persona_keyboard
 from tests.test_market import Scripted
-from tests.test_market_bot import market_app
+from tests.test_market_bot import ByPrompt, market_app
 from tests.test_tz_files import Click, Note
 
 RAW = json.dumps(
@@ -220,21 +220,101 @@ async def test_name_is_asked_by_one_message_when_the_questionnaire_is_empty(tmp_
     assert saved.name == "Александр" and saved.skills == ["создание ботов"]
 
 
-async def test_without_login_or_kworks_the_person_hears_why(tmp_path, monkeypatch):
+async def test_without_login_or_when_the_cabinet_fails_the_person_hears_why(tmp_path, monkeypatch):
     app, db, engine = await market_app(tmp_path, monkeypatch, login=False)
     click = Click(1, "pers:kwork")
     await app.cb_persona(click)
     assert "Сначала передай вход" in click.answers[0] and engine.calls == 0
 
     await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
-    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
-    await app.cb_persona(Click(1, "pers:kwork"))
-    assert "пока нет кворков" in app.bot.sent[-1] and engine.calls == 0
-
     failure = "Кабинет продавца на Kwork не открылся: TimeoutError. Попробуй ещё раз."
     monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader(failure))
     await app.cb_persona(Click(1, "pers:kwork"))
     assert app.bot.sent[-1] == failure and engine.calls == 0
+
+
+async def test_no_kworks_on_kwork_and_the_bot_makes_them_itself(tmp_path, monkeypatch):
+    """Кворков на бирже нет — бот больше не отсылает человека к анкете, а делает три кворка сам."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+    before = (await load_persona(db, 1)).as_text()
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+
+    drafts = await db.kv_get("kwork_drafts:1", {})
+    assert len(drafts) == bot_module.KWORK_BATCH == 3
+    assert app.bot.sent[0] == bot_module.KWORKS_ANNOUNCE and len(app.bot.photos) == 3
+    assert "Готово: 3 кворка ждут решения" in app.bot.sent[-1]
+    assert len(set(engine.kwork_hints)) == 3  # каждый на свою идею, а не три копии
+    assert await db.kv_get(f"{seller.EXISTING_KV}:1") == []  # на бирже пусто — нечего не повторять
+    assert (await load_persona(db, 1)).as_text() == before  # анкету бот не трогал
+
+
+class StoryThenKworks(ByPrompt):
+    """Как настоящая модель: на рассказ о себе — анкета, дальше — идеи и кворки."""
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        if system.startswith("Ты помогаешь фрилансеру заполнить анкету"):
+            self.calls += 1
+            self.prompts.append(user)
+            return json.dumps(STORY_ANSWER, ensure_ascii=False)
+        return await super().complete(system, user, timeout_sec=timeout_sec)
+
+
+STORY_ANSWER = {
+    "name": "Саня",
+    "skills": ["боты на python", "парсеры сайтов"],
+    "tools": ["python"],
+    "cases": [],
+    "rates": "от 3000 за заказ",
+    "hours": "4 часа в день",
+}
+
+
+async def test_without_a_questionnaire_the_bot_asks_for_a_story_and_then_makes_kworks_itself(
+    tmp_path, monkeypatch
+):
+    from flbot.core.persona import Persona, save_persona
+
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await save_persona(db, 1, Persona())
+    engine = StoryThenKworks()
+    app.pipeline.chain.engines = [engine]
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+    shown = app.bot.sent[-1]
+    assert "нет кворков — сделаю их сам" in shown and "расскажи о себе" in shown
+    assert engine.calls == 0 and 1 in app._kworks_wanted  # без анкеты кворки не придумываются
+
+    story = "Меня зовут Саня. Умею боты на python и парсеры сайтов. Хочу от 3000 за заказ, 4 часа в день."
+    note = Note(1, story)
+    await app.on_text(note)
+    assert "Вот что получилось из рассказа" in note.answers[0]
+    assert not (await db.kv_get("kwork_drafts:1", {}))  # анкета ещё не сохранена — кворков нет
+
+    await app.cb_persona(Click(1, "pers:save"))  # «✅ Всё верно»
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # обещанные кворки сделались сами
+    assert any(bot_module.KWORKS_GOING in text for text in app.bot.sent)
+    assert "3 кворка ждут решения" in app.bot.sent[-1]
+    assert not app._kworks_wanted
+
+
+async def test_saying_stop_cancels_the_kworks_the_bot_promised(tmp_path, monkeypatch):
+    from flbot.core.persona import Persona, save_persona
+
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    await save_persona(db, 1, Persona())
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+    await app.cb_persona(Click(1, "pers:kwork"))
+    assert 1 in app._kworks_wanted
+
+    note = Note(1, "стоп")
+    await app.on_text(note)
+    assert "Анкета не изменена" in note.answers[0] and 1 not in app._kworks_wanted
+    assert engine.calls == 0
 
 
 async def test_new_kworks_do_not_repeat_what_is_already_on_the_exchange(tmp_path, monkeypatch):

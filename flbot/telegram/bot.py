@@ -228,6 +228,19 @@ KW_SUCCESS_KV = "kwork_success"  # надпись, которой Kwork подт
 KW_IDEAS_KV = "kwork_ideas"  # чат → идеи услуг по анкете: какие ещё не использованы
 KW_SEEN_KV = "kwork_seen"  # чат → названия всех кворков, что бот уже придумывал (чтобы не повторяться)
 MARKET_LIMIT = 12  # сколько придуманных кворков и примеров хранится на человека
+KWORK_BATCH = 3  # сколько кворков бот делает сам за раз, когда на бирже их нет или человек попросил
+# Тексты ниже говорят «три услуги» — столько в KWORK_BATCH.
+KWORKS_ANNOUNCE = (
+    "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю три услуги по твоей анкете, "
+    "у каждой своя идея и своя обложка. Это пара минут."
+)
+KWORKS_GOING = (
+    "Анкета есть — делаю кворки: три услуги по ней, у каждой своя идея и своя обложка. "
+    "Это пара минут."
+)
+KWORKS_BY_BUTTON = (
+    "Придумываю три кворка по твоей анкете — у каждого своя идея и своя обложка. Это пара минут."
+)
 KIND_TITLES = {
     "bot": "переписка с ботом",
     "landing": "сайт",
@@ -254,8 +267,16 @@ KW = MarketKind("kwork", KW_DRAFTS_KV, "kw", "🛒", "кворк", "draft")
 PF = MarketKind("sample", PF_DRAFTS_KV, "pf", "🖼", "пример", "work")
 MARKET_KINDS = {kind.prefix: kind for kind in (KW, PF)}
 MARKET_ACTIONS = frozenset(  # что умеют кнопки кворков и примеров
-    ("new", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no", "edit")
+    ("new", "batch", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no", "edit")
 )
+
+
+def kworks_count(count: int) -> str:
+    """«1 кворок ждёт», «3 кворка ждут», «5 кворков ждут» — для сообщений бота."""
+    if count == 1:
+        return f"{count} кворок ждёт"
+    few = count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}
+    return f"{count} {'кворка' if few else 'кворков'} ждут"
 
 
 def _strings(value: object) -> list[str]:
@@ -454,6 +475,8 @@ class BotApp:
         self._market_unconfirmed: dict[int, tuple[str, str, str]] = {}
         self._reading_seller: set[int] = set()  # чаты, у которых сейчас читается кабинет продавца
         self._naming: dict[int, tuple[Persona, float]] = {}  # чат → (черновик анкеты, когда спросили имя)
+        self._kworks_wanted: set[int] = set()  # кому бот обещал кворки, как только появится анкета
+        self._kworks_making: set[int] = set()  # чаты, у которых сейчас делается партия кворков
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
 
     # --- базовые вещи ---
@@ -1344,6 +1367,7 @@ class BotApp:
         text = (message.text or "").strip()
         self._story.pop(chat_id, None)
         if text == "/cancel" or text.lower() == BTN_CANCEL:
+            self._kworks_wanted.discard(chat_id)
             await message.answer("Анкета не изменена.", reply_markup=self.menu(chat_id))
             return
         if len(text) < STORY_MIN:
@@ -1383,6 +1407,9 @@ class BotApp:
         if not await self.can_send("kwork", chat_id):
             await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)
             return
+        if chat_id in self._kworks_making:  # кворков на бирже нет — первая партия ещё делается
+            await callback.answer("Кворки уже делаю — секунду", show_alert=True)
+            return
         if chat_id in self._reading_seller:
             await callback.answer("Уже читаю твои кворки — секунду", show_alert=True)
             return
@@ -1397,11 +1424,9 @@ class BotApp:
             await self.say(chat_id, kworks)
             return
         if not kworks:  # черновики кабинета услугами не считаются
-            await self.say(
-                chat_id,
-                "На Kwork у тебя пока нет кворков. Расскажи о себе своими словами — кнопка «📝 Анкета», "
-                "и я соберу анкету из рассказа.",
-            )
+            # На бирже пусто — и брать нечего: тогда бот делает кворки сам, а не отсылает к анкете.
+            await self.db.kv_set(f"{EXISTING_KV}:{chat_id}", [])
+            await self.kworks_from_nothing(chat_id)
             return
         # придумыватель кворков не должен повторять то, что уже стоит на бирже
         titles = list(dict.fromkeys(kwork.title for kwork in kworks))[-30:]
@@ -1514,6 +1539,7 @@ class BotApp:
                 "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(draft.as_text()),
                 reply_markup=self.menu(chat_id),
             )
+            await self.kworks_promised(chat_id)  # ждал кворков — теперь они делаются сами
             return
         # «по вопросам»: ответы из рассказа стоят как «Сейчас», точка оставляет их
         self._story.pop(chat_id, None)
@@ -1577,6 +1603,7 @@ class BotApp:
             "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(persona.as_text()),
             reply_markup=self.menu(chat_id),
         )
+        await self.kworks_promised(chat_id)
 
     # --- сканирование ---
 
@@ -3466,7 +3493,8 @@ class BotApp:
         text += [
             "",
             "Кворки пока ставятся в рубрику «Разработка и IT → Скрипты, боты и mini apps», примеры — "
-            "в рубрики, которые бот умеет рисовать кодом.",
+            "в рубрики, которые бот умеет рисовать кодом. Кворков на бирже ещё нет? Бот сделает три "
+            "сам — «✨ Сразу 3 кворка».",
         ]
         rows = [
             (
@@ -3480,8 +3508,9 @@ class BotApp:
 
     async def make_market(
         self, kind: MarketKind, chat_id: int, *, replace: str = "", hint: str = ""
-    ) -> None:
-        """Придумать кворк или пример по анкете и показать карточку; ошибка — сообщением в чат."""
+    ) -> bool:
+        """Придумать кворк или пример по анкете и показать карточку; ошибка — сообщением в чат.
+        Возвращает, показана ли карточка."""
         persona = await self.persona(chat_id)
         if not persona.filled:
             await self.say(
@@ -3489,7 +3518,7 @@ class BotApp:
                 f"Сначала заполни анкету — кнопка «📝 Анкета»: {kind.name} придумывается только по "
                 "тому, что ты умеешь.",
             )
-            return
+            return False
         items = await self.market_items(kind, chat_id)
         # новый должен заметно отличаться от уже придуманных — в том числе от того, кого он заменяет
         titles = [self.market_object(kind, item).title for item in items.values()]
@@ -3508,13 +3537,13 @@ class BotApp:
                 f"Модель сейчас перегружена — {kind.name} придумать не получилось. Нажми ещё раз "
                 "через пару минут.",
             )
-            return
+            return False
         except EngineError as exc:
             await self.say(chat_id, f"Не получилось придумать {kind.name}: {esc(humanize(exc))}.")
-            return
+            return False
         if made is None:
             await self.say(chat_id, "Модель ответила не по формату — нажми ещё раз.")
-            return
+            return False
         if kind is KW:
             await self.remember_title(chat_id, made.title)
         items.pop(replace, None)
@@ -3527,6 +3556,65 @@ class BotApp:
         items[item_id] = {kind.field: made.to_dict(), "hint": hint, "created": time.time()}
         await self.market_save(kind, chat_id, items)
         await self.show_market(kind, chat_id, item_id, made, problems)
+        return True
+
+    async def make_kworks(self, chat_id: int, *, announce: str = "") -> int:
+        """Несколько кворков подряд — по анкете, каждый на свою идею и со своей обложкой.
+
+        announce — что сказать перед началом. Возвращает, сколько карточек показано; на первой
+        неудаче останавливается — объяснение человек уже получил. Партия делается пару минут, и
+        вторая для того же человека не начинается, пока эта не кончилась: вернётся 0 — кнопки
+        объясняют сами.
+        """
+        if chat_id in self._kworks_making:
+            return 0
+        self._kworks_making.add(chat_id)
+        try:
+            if announce:
+                await self.say(chat_id, announce)
+            made = 0
+            for _ in range(KWORK_BATCH):
+                if not await self.make_market(KW, chat_id):
+                    break
+                made += 1
+            if made:
+                await self.say(
+                    chat_id,
+                    f"✅ <b>Готово: {kworks_count(made)} решения</b> — все в «🛒 Кворки». На биржу "
+                    "каждый уходит после «📦 Заполнить форму» и «✅ Готово»; не нравится — "
+                    "«🔄 Другой вариант» под карточкой.",
+                    reply_markup=self.menu(chat_id),
+                )
+            return made
+        finally:
+            self._kworks_making.discard(chat_id)
+
+    async def kworks_from_nothing(self, chat_id: int) -> None:
+        """Кворков на бирже нет — бот сделает их сам. Нет и анкеты — сначала человек расскажет о себе,
+        и тогда кворки сделаются сами, без новой кнопки."""
+        persona = await self.persona(chat_id)
+        if persona.filled:
+            await self.make_kworks(chat_id, announce=KWORKS_ANNOUNCE)
+            return
+        self.wizard.pop(chat_id, None)
+        self._tz_mode.pop(chat_id, None)
+        self._story[chat_id] = time.time()
+        self._kworks_wanted.add(chat_id)
+        await self.bot.send_message(
+            chat_id,
+            "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю три услуги по тому, что ты "
+            "умеешь, и нарисую каждому обложку. Но анкеты пока нет — расскажи о себе одним сообщением, "
+            "своими словами: как тебя зовут, что умеешь и чем пользуешься.\n\n"
+            "«стоп» — передумал.",
+            reply_markup=persona_keyboard(),
+        )
+
+    async def kworks_promised(self, chat_id: int) -> None:
+        """Анкета появилась — кворки, которые бот обещал, делаются сразу."""
+        if chat_id not in self._kworks_wanted or not (await self.persona(chat_id)).filled:
+            return
+        self._kworks_wanted.discard(chat_id)
+        await self.make_kworks(chat_id, announce=KWORKS_GOING)
 
     async def kwork_known_titles(self, chat_id: int) -> list[str]:
         """Названия услуг, которые новый кворк не должен повторять: уже на бирже и придуманные раньше."""
@@ -3675,7 +3763,10 @@ class BotApp:
         if action not in MARKET_ACTIONS:
             await callback.answer()
             return
-        if action in {"new", "hint"}:
+        if action in {"new", "hint", "batch"}:
+            if action == "batch" and chat_id in self._kworks_making:
+                await callback.answer("Уже придумываю три кворка — это пара минут", show_alert=True)
+                return
             await callback.answer()
             if action == "hint":
                 self._market_hint[chat_id] = (kind.key, time.time())
@@ -3684,6 +3775,12 @@ class BotApp:
                     f"Напиши одним сообщением, о чём {kind.name}: тема, для кого, что входит — "
                     "хватит пары слов. «стоп» — передумал.",
                 )
+                return
+            if action == "batch":
+                if not (await self.persona(chat_id)).filled:
+                    await self.make_market(KW, chat_id)  # объяснит, что без анкеты не выйдет
+                else:
+                    await self.make_kworks(chat_id, announce=KWORKS_BY_BUTTON)
                 return
             await self.make_market(kind, chat_id)
             return

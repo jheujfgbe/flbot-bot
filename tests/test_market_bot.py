@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -11,6 +12,7 @@ from flbot.core.filters import FilterEngine
 from flbot.core.persona import Persona, save_persona
 from flbot.core.pipeline import Pipeline
 from flbot.db import Database
+from flbot.engine.base import EngineBusy
 from flbot.engine.chain import Chain
 from flbot.market.drafts import KworkDraft
 from flbot.market.publisher import PublishResult
@@ -382,3 +384,64 @@ async def test_invented_project_names_are_not_tools_in_a_sample(tmp_path, monkey
                    category="Разработка и IT", section="Создание сайта", attribute="Новый сайт"),
         "Имя: Саня\nУмею: телеграм боты на python",
     )  # настоящий инструмент, которого нет в анкете, — по-прежнему замечается
+
+
+# --- сразу три кворка ---
+
+
+async def test_three_kworks_button_makes_three_on_different_ideas(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+    note = Note(1, "🛒 Кворки")
+    await app.cmd_kworks(note)
+    assert "kw:batch" in callbacks(note.sheets[0]) and "Кворков на бирже ещё нет" in note.answers[0]
+
+    await app.cb_market(Click(1, "kw:batch"))
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 3
+    assert len(set(engine.kwork_hints)) == 3 and len(app.bot.photos) == 3  # три разных, с обложками
+    assert app.bot.sent[0] == bot_module.KWORKS_BY_BUTTON and "3 кворка ждут решения" in app.bot.sent[-1]
+
+
+async def test_three_kworks_button_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    await save_persona(db, 1, Persona())
+    await app.cb_market(Click(1, "kw:batch"))
+    assert engine.calls == 0 and "Сначала заполни анкету" in app.bot.sent[-1]
+    assert not await db.kv_get("kwork_drafts:1", {})
+
+
+async def test_three_kworks_stop_at_the_first_model_failure(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch, [IDEAS, ANSWER, EngineBusy("перегрузка")])
+    await app.cb_market(Click(1, "kw:batch"))
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 1  # первый успел, на втором модель сорвалась
+    assert "Модель сейчас перегружена" in app.bot.sent[-2] and "1 кворок ждёт решения" in app.bot.sent[-1]
+
+
+async def test_second_press_while_three_kworks_are_being_made_starts_no_second_batch(tmp_path, monkeypatch):
+    class Slow(ByPrompt):
+        """Модель отвечает, только когда разрешат, — как настоящая: партия занимает пару минут."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+            await self.gate.wait()
+            return await super().complete(system, user, timeout_sec=timeout_sec)
+
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = Slow()
+    app.pipeline.chain.engines = [engine]
+    first = asyncio.create_task(app.cb_market(Click(1, "kw:batch")))
+    await asyncio.sleep(0.05)
+    again = Click(1, "kw:batch")
+    await app.cb_market(again)
+    assert "Уже придумываю три кворка" in again.answers[0]  # человек не думает, что кнопка умерла
+    assert app.bot.sent == [bot_module.KWORKS_BY_BUTTON]
+
+    engine.gate.set()
+    await first
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # одна партия, а не две вперемешку
+    await app.cb_market(Click(1, "kw:batch"))  # партия кончилась — кнопка снова делает кворки
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 6
