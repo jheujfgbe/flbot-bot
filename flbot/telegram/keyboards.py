@@ -9,7 +9,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from flbot.config import AutoConfig, BotConfig
+from flbot.config import AutoConfig
 from flbot.core.pipeline import Processed
 from flbot.telegram.access import RENEW, plural_days, subscribed
 
@@ -46,12 +46,12 @@ PAGE_SIZE = 8  # заказов на странице дайджеста
 def main_menu(
     *, is_owner: bool, paused: bool, persona_filled: bool, subscription: bool = False
 ) -> ReplyKeyboardMarkup:
-    """Постоянная панель под полем ввода. Владельцу — управление, остальным — работа.
+    """Постоянная панель под полем ввода. Владельцу — управление, остальным — работа и свой режим.
 
     subscription — в платной копии бота у пользователя есть кнопка «💳 Подписка».
     """
     persona = KeyboardButton(text=BTN_PERSONA_DONE if persona_filled else BTN_PERSONA)
-    last = [KeyboardButton(text=BTN_NOTIFY)]
+    last = [KeyboardButton(text=BTN_NOTIFY), KeyboardButton(text=BTN_MODE)]  # режим — у каждого свой
     if subscription and not is_owner:
         last.append(KeyboardButton(text=BTN_SUBSCRIPTION))
     rows = [
@@ -90,29 +90,26 @@ def _on_off(value: bool) -> str:
     return "вкл ✅" if value else "выкл"
 
 
-def mode_keyboard(config: BotConfig, *, automation: bool = True) -> InlineKeyboardMarkup:
-    """Панель режима. automation=False — только ручной режим и пауза, без переключателей: в платном
-    боте автоматика не работает, там всё делается кнопками (и два бота с одного аккаунта Kwork
-    отправляли бы по отклику каждый)."""
-    mode = "manual" if config.mode == "auto" and not automation else config.mode
-    manual = InlineKeyboardButton(
-        text=f"{'● ' if mode == 'manual' else '▪ '}✋ Ручной", callback_data="mode:manual"
+def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
+    """Панель режима — личная для каждого. auto=None — автоматика в этой копии бота не работает
+    (платный бот): там всё кнопками, и два бота с одного аккаунта Kwork отправляли бы по отклику."""
+    row = [
+        InlineKeyboardButton(
+            text=f"{'● ' if mode == 'manual' else '▪ '}✋ Ручной", callback_data="mode:manual"
+        )
+    ]
+    if auto is not None:
+        row.append(
+            InlineKeyboardButton(
+                text=f"{'● ' if mode == 'auto' else '▪ '}🤖 Авто", callback_data="mode:auto"
+            )
+        )
+    row.append(
+        InlineKeyboardButton(text=f"{'● ' if mode == 'off' else '▪ '}⏸ Пауза", callback_data="mode:off")
     )
-    pause = InlineKeyboardButton(
-        text=f"{'● ' if mode == 'off' else '▪ '}⏸ Пауза", callback_data="mode:off"
-    )
-    if not automation:
-        return InlineKeyboardMarkup(inline_keyboard=[[manual, pause]])
-    auto: AutoConfig = config.auto
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                manual,
-                InlineKeyboardButton(
-                    text=f"{'● ' if mode == 'auto' else '▪ '}🤖 Авто", callback_data="mode:auto"
-                ),
-                pause,
-            ],
+    rows = [row]
+    if auto is not None:
+        rows += [
             [
                 InlineKeyboardButton(
                     text=f"📋 Авто-отклики: {_on_off(auto.auto_replies)}",
@@ -131,7 +128,7 @@ def mode_keyboard(config: BotConfig, *, automation: bool = True) -> InlineKeyboa
                 )
             ],
         ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def digest_keyboard(

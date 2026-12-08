@@ -17,7 +17,7 @@ from flbot.db import Database
 from flbot.platforms import session_store, vault
 from flbot.telegram.access import APPROVED, PENDING, USERS_KEY, AccessGuard
 from flbot.telegram.bot import BotApp
-from flbot.telegram.keyboards import request_access_keyboard
+from flbot.telegram.keyboards import BTN_MODE, main_menu, request_access_keyboard
 from tests.test_sessions_transfer import (
     SETTINGS_PATH,
     TOKEN,
@@ -176,10 +176,15 @@ async def test_paid_bot_does_everything_by_buttons(tmp_path):
         assert not any(
             (app.config.auto.auto_replies, app.config.auto.auto_jobs, app.config.auto.lightning)
         )
-        assert not app.lightning_on() and await app.lightning_line() is None
+        assert await app.auto_line(1) is None  # авто-отправки в этой копии нет
 
-        assert callbacks(app.mode_panel()) == ["mode:manual", "mode:off"]  # ни «Авто», ни переключателей
-        assert "Автоматика в этом боте выключена" in app.mode_text() and "Молния" not in app.mode_text()
+        # ни «Авто», ни переключателей — ни у владельца, ни у пользователя платного бота
+        assert callbacks(await app.mode_panel(1)) == ["mode:manual", "mode:off"]
+        assert callbacks(await app.mode_panel(5)) == ["mode:manual", "mode:off"]
+        assert "Автоматика в этом боте выключена" in await app.mode_text(1)
+        assert "Молния" not in await app.mode_text(1) and "Молния" not in await app.mode_text(5)
+        board = main_menu(is_owner=False, paused=False, persona_filled=True, subscription=True)
+        assert BTN_MODE in [button.text for row in board.keyboard for button in row]  # режим — у каждого
         # кнопки из старого сообщения (их писала основная копия бота) ничего не включают
         click = FakeCallback(1, "mode:auto")
         await app.cb_mode(click)
@@ -199,20 +204,18 @@ async def test_paid_bot_does_everything_by_buttons(tmp_path):
         # круг скана: черновик пишет, а авто-режим и «Молния» не запускаются — что бы ни было в настройках
         await app.cb_mode(FakeCallback(1, "mode:manual"))
         await save_persona(db, 1, PERSONA)
-        auto_runs: list = []
         app.config.mode, app.config.auto.auto_replies = "auto", True  # как будто так в settings.yaml
-
-        async def fake_auto(passed, stats) -> None:
-            auto_runs.append(passed)
-
-        app.apply_auto = fake_auto
+        app.config.auto.lightning = True
+        await db.kv_set("sessions:1", {"kwork": True})
 
         async def fetch(quick=False):
             return [_order()]
 
-        app.registry = SimpleNamespace(statuses={}, fetched={"kwork"}, fetch_orders=fetch)
+        app.registry = SimpleNamespace(
+            statuses={}, fetched={"kwork"}, fetch_orders=fetch, fresh_window=lambda platform: 5.0
+        )
         await app.run_scan()
-        assert engine.calls == 1 and auto_runs == [] and app._outbox.empty()
+        assert engine.calls == 1 and app._outbox.empty() and not app._queued  # ничего не ушло само
 
         # вечерняя сводка не приходит сама — она за кнопкой в «🏠 Главное»
         await app.stats.bump("sent", 3)

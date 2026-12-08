@@ -31,7 +31,7 @@ def _item(platform="kwork", key="1", title="Парсер"):
     return Processed(order, Verdict(True))
 
 
-def test_owner_menu_has_sessions_and_logs_and_user_menu_does_not():
+def test_owner_menu_has_access_and_logs_and_user_menu_does_not():
     owner_rows = [
         button.text for row in main_menu(is_owner=True, paused=False, persona_filled=True).keyboard
         for button in row
@@ -40,10 +40,12 @@ def test_owner_menu_has_sessions_and_logs_and_user_menu_does_not():
         button.text for row in main_menu(is_owner=False, paused=False, persona_filled=True).keyboard
         for button in row
     ]
-    # владелец: управление доступом, режим, пауза, логи
-    for owner_only in ("👥 Доступ", "🎛 Режим", "📋 Логи", "⏸ Пауза"):
+    # владелец: управление доступом, пауза всего бота, логи
+    for owner_only in ("👥 Доступ", "📋 Логи", "⏸ Пауза"):
         assert owner_only in owner_rows, owner_only
         assert owner_only not in user_rows, owner_only
+    # режим — у каждого свой: и у владельца, и у пользователя
+    assert "🎛 Режим" in owner_rows and "🎛 Режим" in user_rows
     # всем: биржи (свой вход), помощь, работы, анкета, фильтры
     for shared in ("❓ Помощь", "🌐 Биржи", "🛠 Работы", "⚙️ Фильтры"):
         assert shared in owner_rows and shared in user_rows, shared

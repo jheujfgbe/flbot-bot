@@ -498,6 +498,43 @@ async def test_waiting_jobs_survive_a_restart(tmp_path, monkeypatch):
         await db.close()
 
 
+async def test_job_cut_by_a_restart_is_started_again_for_the_same_person(tmp_path, monkeypatch):
+    """Бота перезапустили, пока шла работа: в новом процессе её никто не делает, а в базе она
+    навсегда «в работе» — и держит слот. Такая работа продолжается сама и для того же человека."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app, chain = quick_app(monkeypatch, tmp_path, db, JobEngine())
+        chats: list[int] = []
+        original = app.bot.send_message
+
+        async def send_message(chat_id, text, reply_markup=None):
+            chats.append(chat_id)
+            await original(chat_id, text, reply_markup=reply_markup)
+
+        app.bot.send_message = send_message
+        (tmp_path / "kwork-1").mkdir()
+        (tmp_path / "kwork-2").mkdir()
+        await db.add_orders([_order(), _order(external_id="2")])
+        await db.job_upsert("kwork", "1", status="running", folder=str(tmp_path / "kwork-1"))  # старая
+        await db.job_upsert("kwork", "2", status="running", folder=str(tmp_path / "kwork-2"))
+        await db.kv_set(
+            job_wait_key("kwork:2"), {"requester": 5, "auto": True, "issues": [], "tries": 0, "at": 0}
+        )
+        await app.resume_waiting_jobs()
+        await settle(app)
+        assert (await db.job_get("kwork", "1"))["status"] == "ready"  # начата заново и доведена
+        assert (await db.job_get("kwork", "2"))["status"] == "ready"
+        assert any("Продолжаю работу" in text for text in app.bot.sent)
+        assert 1 in chats and 5 in chats  # без записи — для владельца, с записью — для того человека
+
+        # новая работа запоминает, для кого она, — на случай следующего перезапуска
+        await app.start_job(_order(external_id="3"), requester=5, auto=True)
+        record = await db.kv_get(job_wait_key("kwork:3"))
+        assert record["requester"] == 5 and record["auto"] is True
+    finally:
+        await db.close()
+
+
 async def test_fix_button_does_not_start_a_second_copy_of_a_running_job(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:

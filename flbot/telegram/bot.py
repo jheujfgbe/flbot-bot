@@ -32,7 +32,7 @@ from aiogram.types import (
 )
 
 from flbot import updates
-from flbot.config import ROOT, BotConfig, Env
+from flbot.config import ROOT, AutoConfig, BotConfig, Env
 from flbot.core.filters import FilterEngine, FilterRules, Verdict
 from flbot.core.persona import (
     QUESTIONS,
@@ -214,11 +214,10 @@ MSK = timezone(timedelta(hours=3))  # время сводок — московс
 ONESHOT_KV = "oneshot"  # чат → отправка отклика одним касанием, без снимка и подтверждения
 SEND_OK_KV = "send_ok"  # чат → настоящая отправка с этого аккаунта уже подтверждена
 SEND_PROOF_KV = "send_proof"  # надпись, которой Kwork подтверждает отправку (бот учится на первой)
-MAX_LIGHTNING_FAILS = 2  # неудачных автоотправок подряд, после которых «Молния» выключается сама
-LIGHTNING_GAP = 75  # секунд минимум между автоотправками: не очередью, а как человек
-LIGHTNING_JITTER = 45  # случайная добавка к паузе
-LIGHTNING_FRESH_SEC = 20 * 60  # «только что»: заказ замечен между двумя чтениями биржи не дальше этого
-LIGHTNING_HINT_KV = "lightning_hint"  # день, когда «Молния» уже напоминала, что ждёт первую отправку
+MAX_AUTO_FAILS = 2  # неудачных автоотправок подряд, после которых авто-отправка выключается сама
+AUTO_GAP = 75  # секунд минимум между автоотправками: не очередью, а как человек
+AUTO_JITTER = 45  # случайная добавка к паузе
+AUTO_FRESH_SEC = 20 * 60  # «только что»: заказ замечен между двумя чтениями биржи не дальше этого
 SUMMARY_KV = "summary_day"  # день, за который сводка уже ушла
 WEEKDAYS = "понедельник вторник среда четверг пятница суббота воскресенье".split()
 MAX_ARCHIVE_MB = 45  # лимит Telegram на документ — 50 МБ
@@ -271,6 +270,26 @@ AUTO_SWITCHES = {
     "auto_jobs": "Авто-выполнение ТЗ",
     "lightning": "Молния",
 }  # переключатели автоматики: поле AutoConfig → название в боте
+# Кто отправляет отклики сам: «Молния» — лучшие заказы в любом режиме, кроме паузы;
+# «Авто-отклики» — все подходящие, но только в режиме «Авто»
+AUTO_SENT = {
+    "lightning": "⚡ <b>Молния</b> — отклик уже ушёл, заказчик увидит его одним из первых:\n\n",
+    "auto_replies": "🤖 <b>Авто-отклик</b> — уже ушёл на биржу:\n\n",
+}
+AUTO_ON = {
+    "auto_replies": (
+        "📋 Авто-отклики включены: в режиме «Авто» бот сам отправляет отклики от твоего имени "
+        "на подходящие заказы, до {limit} в сутки."
+    ),
+    "auto_jobs": (
+        "🛠 Авто-выполнение ТЗ включено: в режиме «Авто», как только отклик по заказу ушёл, бот "
+        "берёт заказ в работу и выполняет его. Сдача заказчику — твоя."
+    ),
+    "lightning": (
+        "⚡ Молния включена: лучшие заказы бот отправляет сам за пару минут, до {limit} в сутки, "
+        "о каждом пишет."
+    ),
+}
 JOB_ICONS = {
     "running": "⏳",
     "waiting": "⏸",
@@ -357,8 +376,6 @@ class ScanStats:
     new: int = 0
     passed: int = 0
     drafted: int = 0
-    auto_replied: int = 0
-    auto_jobs: int = 0
     delivered: int = 0
 
 
@@ -409,18 +426,19 @@ class BotApp:
         self._scan_lock = asyncio.Lock()
         self._pages: dict[str, dict] = {}  # digest_id -> {chat, pages}
         self._delivery_fails: dict[int, int] = {}
-        self._replies = {"date": "", "count": {}}  # авто-отклики за сутки, по биржам
+        self._replies = {"date": "", "count": {}}  # авто-отклики за сутки: биржа → {чат → сколько}
         self._tasks: set[asyncio.Task] = set()
         self._filter_edit: tuple[int, str] | None = None  # чат -> редактируемый фильтр
         self._tail: deque[str] = tail if tail is not None else deque(maxlen=800)
         self.sessions = Sessions(env.session_key)
         self.stats = Stats(db)
-        self._outbox: asyncio.Queue = asyncio.Queue()  # заказы, ждущие автоматической отправки
-        self._queued: set[tuple[str, str]] = set()  # что уже стоит в очереди
-        self._lightning_fails = 0  # подряд неудачные автоматические отправки
-        self._last_lightning = 0.0  # когда «Молния» отправляла прошлый отклик (monotonic)
+        self._outbox: asyncio.Queue = asyncio.Queue()  # (чат, заказ, кто отправляет) — ждёт автоотправки
+        self._queued: set[tuple[int, str, str]] = set()  # (чат, биржа, id заказа) — что уже стоит в очереди
+        self._auto_fails: dict[int, int] = {}  # чат → подряд неудачные автоотправки
+        self._last_auto = 0.0  # когда уходил прошлый автоотклик (monotonic): пауза общая для всех
         self._last_quick = 0.0  # когда последний раз перечитывали первые страницы (monotonic)
-        self._auto_unconfirmed: set[str] = set()  # автоотправки без подтверждения биржи — ждём ответа
+        # (чат, биржа, id): биржа не подтвердила автоотправку — ждём ответа человека
+        self._auto_unconfirmed: set[tuple[int, str, str]] = set()
         self._pending_send: dict[int, dict] = {}  # чат -> отклик, форму по которому показали и ждут «✅»
         # чат -> (заказ, чем ответила биржа), который биржа отправку не подтвердила
         self._unconfirmed: dict[int, tuple[str, SendResult]] = {}
@@ -606,8 +624,9 @@ class BotApp:
         else:
             text = (
                 "👋 <b>Добро пожаловать</b>\n\n"
-                "🔍 — собрать заказы · 📊 — состояние · 📝 — своя анкета · 🛠 — работы\n"
-                "В списке заказов: «✍️ отклик» — задание и готовый отклик, «🔗» — заказ на бирже.\n\n"
+                "🔍 — собрать заказы · 📊 — состояние · 📝 — своя анкета · 🛠 — работы · "
+                + ("🎛 — режим и автоматика" if self.automation else "🎛 — режим")
+                + "\nВ списке заказов: «✍️ отклик» — задание и готовый отклик, «🔗» — заказ на бирже.\n\n"
             )
         if self.paused:
             text += "⏸ Бот на паузе по решению владельца — заказы не собираются."
@@ -631,19 +650,23 @@ class BotApp:
         chain = self.pipeline.chain
         engine = chain.engines[0] if chain.engines else None
         models = engine.status() if hasattr(engine, "status") else chain.status()
-        auto_line = (
-            f" · 📋 авто-отклики: {'вкл' if self.config.auto.auto_replies else 'выкл'}"
-            f" · 🛠 авто-ТЗ: {'вкл' if self.config.auto.auto_jobs else 'выкл'}"
-            if self.config.mode == "auto"
-            else ""
-        )
-        lightning = await self.lightning_line() if self.is_owner(chat_id) else None
+        mode = await self.person_mode(chat_id)
+        switches = ""
+        if self.automation and mode == "auto":
+            auto = await self.person_auto(chat_id)
+            switches = (
+                f" · 📋 авто-отклики: {'вкл' if auto.auto_replies else 'выкл'}"
+                f" · 🛠 авто-ТЗ: {'вкл' if auto.auto_jobs else 'выкл'}"
+            )
+        sending = await self.auto_line(chat_id)
         counts = {status: await self.db.count_orders(status) for status in ("passed", "skipped", "new")}
         jobs = {status: await self.db.job_count(status) for status in ("running", "ready", "review")}
+        paused_by_owner = self.paused and not self.is_owner(chat_id)
         await message.answer(
             "📊 <b>Состояние</b>\n\n"
-            f"{MODE_ICONS[self.config.mode]} Режим: <b>{MODE_TITLES[self.config.mode]}</b>{auto_line}\n"
-            + (f"{lightning}\n" if lightning else "")
+            f"{MODE_ICONS[mode]} Режим: <b>{MODE_TITLES[mode]}</b>{switches}\n"
+            + (f"{sending}\n" if sending else "")
+            + ("⏸ Бот на паузе по решению владельца.\n" if paused_by_owner else "")
             + f"👤 Анкета: {esc(persona.short)}\n"
             f"🔔 Уведомления: {NOTIFY_TITLES[await self.user_notify_mode(chat_id)]}\n"
             f"{await self.subscription_line(chat_id)}"
@@ -687,6 +710,14 @@ class BotApp:
             "тему), нарисует обложку и заполнит форму на бирже твоим входом; там же — примеры "
             "работ для портфолио. На биржу уходит только после твоего «✅»."
         )
+        if not is_owner:
+            text += (
+                "\n🎛 <b>Режим</b> — твой личный: ✋ ручной, 🤖 авто и ⏸ пауза. Переключатели включают "
+                "авто-отклики, авто-выполнение ТЗ и «Молнию» — бот действует от твоего имени, с твоего "
+                "входа на биржу.\n"
+                if self.automation
+                else "\n🎛 <b>Режим</b> — ✋ ручной или ⏸ пауза (ничего не присылать).\n"
+            )
         if self.paid and not is_owner:
             text += (
                 "\n💳 <b>Подписка</b> — до какого числа работает бот, цена и как продлить "
@@ -697,14 +728,12 @@ class BotApp:
                 "\n\n👑 <b>Только для тебя</b>\n"
                 "👥 <b>Доступ</b> — кто может пользоваться ботом: заявки, одобрение, блок.\n"
                 + (
-                    "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто (сам отбирает и готовит, что включишь "
-                    "переключателями) / ⏸ пауза.\n"
-                    "⚡ <b>Молния</b> — в «🎛 Режим»: лучшие заказы бот отправляет сам за пару "
-                    "минут, до 20 в сутки, о каждом пишет. Начинает после твоего первого отклика "
-                    "кнопкой «📤»."
+                    "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто / ⏸ пауза. Переключатели под ними — что бот "
+                    "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ, ⚡ Молния "
+                    "(лучшие заказы — за пару минут, в любом режиме).\n"
                     if self.automation
-            else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
-                "отклики отправляются и работы запускаются только кнопками."
+                    else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
+                    "отклики отправляются и работы запускаются только кнопками.\n"
                 )
                 + "\n📋 <b>Логи</b> — что бот делает прямо сейчас, ошибки, журналы работ."
             )
@@ -816,54 +845,97 @@ class BotApp:
         )
         return True
 
-    # --- режим и автоматика (владелец) ---
+    # --- режим и автоматика: у каждого свои ---
 
-    def mode_text(self) -> str:
+    async def person_mode(self, chat_id: int) -> str:
+        """Режим этого человека: manual / auto / off.
+
+        Пауза владельца останавливает бота целиком; пауза пользователя — личная, и она же «🔕 Пауза»
+        в уведомлениях. Выбранный рабочий режим (ручной или авто) пауза не стирает.
+        """
+        if self.is_owner(chat_id):
+            return self.config.mode
+        if await self.user_notify_mode(chat_id) == "muted":
+            return "off"
+        return await self.db.kv_get(f"{MODE_KV}:{chat_id}", "manual")
+
+    async def person_auto(self, chat_id: int) -> AutoConfig:
+        """Переключатели автоматики этого человека. Пороги и лимиты — общие, из настроек."""
+        if self.is_owner(chat_id):
+            return self.config.auto
+        saved = await self.db.kv_get(f"{AUTO_KV}:{chat_id}", {})
+        switches = {name: bool(saved.get(name)) for name in AUTO_SWITCHES} if isinstance(saved, dict) else {}
+        return self.config.auto.model_validate({**self.config.auto.model_dump(), **switches})
+
+    async def save_person_auto(self, chat_id: int, auto: AutoConfig) -> None:
+        if self.is_owner(chat_id):
+            self.config.auto = auto
+            await self.db.kv_set(AUTO_KV, auto.model_dump())
+        else:
+            switches = {name: getattr(auto, name) for name in AUTO_SWITCHES}
+            await self.db.kv_set(f"{AUTO_KV}:{chat_id}", switches)
+
+    async def auto_sender_on(self, chat_id: int) -> bool:
+        """Хочет ли этот человек, чтобы отклики за него отправлял бот («Молния» или «Авто-отклики»)."""
+        if not self.automation:
+            return False
+        auto = await self.person_auto(chat_id)
+        return auto.lightning or (auto.auto_replies and await self.person_mode(chat_id) == "auto")
+
+    def pause_meaning(self, chat_id: int) -> str:
+        """Чем оборачивается пауза: владельца — для всего бота, пользователя — только для него."""
+        if self.is_owner(chat_id):
+            return "биржи не сканируются — для всех, кто пользуется ботом"
+        return "тебе ничего не присылается и за тебя ничего не делается"
+
+    async def mode_text(self, chat_id: int) -> str:
+        pause = self.pause_meaning(chat_id)
         if not self.automation:
             return (
                 "🎛 <b>Режим</b>\n\n"
                 "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
-                "⏸ <b>Пауза</b> — биржи не сканируются.\n\n"
+                f"⏸ <b>Пауза</b> — {pause}.\n\n"
                 "Автоматика в этом боте выключена: бот ничего не отправляет и не запускает сам — "
                 "только по кнопкам «📤 Отправить» и «🛠 Выполнить ТЗ»."
             )
-        auto = self.config.auto
-        lightning = (
-            f"⚡ <b>Молния</b> — лучшие заказы (⭐ от {auto.lightning_min_fit}, ясное ТЗ, до "
-            f"{auto.lightning_max_offers} откликов у заказа, замечены только что) отправляет сам "
-            f"за пару минут, до {auto.max_daily_replies} в сутки, о каждом пишет. Начинает после "
-            "твоего первого отклика кнопкой «📤» — так проверяется вход. Работает в любом режиме, "
-            "кроме паузы.\n\n"
-        )
-        return (
-            "🎛 <b>Режим и автоматика</b>\n\n"
+        auto = await self.person_auto(chat_id)
+        text = (
+            "🎛 <b>Режим и автоматика</b> — твой личный\n\n"
             "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
-            "🤖 <b>Авто</b> — бот сам отбирает лучшие заказы (⭐ от "
-            f"{auto.min_fit}/10, ясность ТЗ от {auto.min_clarity}/10, риск low) и делает то, "
-            "что включено переключателями ниже.\n"
-            "⏸ <b>Пауза</b> — биржи не сканируются.\n\n"
-            f"📋 <b>Авто-отклики</b> — сразу присылает готовый текст отклика, до "
-            f"{auto.max_daily_replies} в сутки.\n"
-            f"🛠 <b>Авто-выполнение ТЗ</b> — сам берёт заказ в работу (до {auto.max_daily_jobs} в "
-            f"сутки, не дольше {auto.max_hours:g} ч по оценке) и выполняет на этом компьютере; "
-            "результат приходит архивом на проверку.\n"
-            + lightning
-            + "Переключатели 📋 и 🛠 действуют в режиме «Авто». Сдача работы заказчику — всегда за тобой."
+            "🤖 <b>Авто</b> — бот сам делает то, что включено переключателями «📋» и «🛠».\n"
+            f"⏸ <b>Пауза</b> — {pause}.\n\n"
+            f"📋 <b>Авто-отклики</b> — в режиме «Авто» бот сам отправляет отклик на подходящие заказы "
+            f"(⭐ от {auto.min_fit}/10, ясное ТЗ, без красных флагов), до {auto.max_daily_replies} в сутки.\n"
+            f"🛠 <b>Авто-выполнение ТЗ</b> — в режиме «Авто», как только отклик по заказу ушёл (сам или "
+            "кнопкой), бот берёт заказ в работу и выполняет его; результат приходит архивом на "
+            f"проверку. До {auto.max_daily_jobs} в сутки, одновременно {auto.max_jobs}.\n"
+            f"⚡ <b>Молния</b> — лучшие заказы (⭐ от {auto.lightning_min_fit}/10, ясное ТЗ, до "
+            f"{auto.lightning_max_offers} откликов у заказа) бот отправляет сам за пару минут в любом "
+            f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n\n"
+            "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
+            "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе.\n"
+            "Сдача работы заказчику — всегда твоя кнопка."
         )
+        if (auto.auto_replies or auto.lightning) and not await self.can_send("kwork", chat_id):
+            text += "\n\n🌐 Входа на Kwork нет — отправлять некуда: панель «🌐 Биржи»."
+        return text
 
     async def cmd_mode(self, message: Message) -> None:
-        if not self.is_owner(message.chat.id):
-            await message.answer("Режим меняет владелец бота.")
-            return
-        await message.answer(self.mode_text(), reply_markup=self.mode_panel())
+        chat_id = message.chat.id
+        await message.answer(await self.mode_text(chat_id), reply_markup=await self.mode_panel(chat_id))
 
-    def mode_panel(self) -> InlineKeyboardMarkup:
-        return mode_keyboard(self.config, automation=self.automation)
+    async def mode_panel(self, chat_id: int) -> InlineKeyboardMarkup:
+        """Панель режима этого человека; без автоматики (платный бот) — только ручной и пауза."""
+        auto = await self.person_auto(chat_id) if self.automation else None
+        return mode_keyboard(await self.person_mode(chat_id), auto)
 
     async def _rerender_mode(self, callback: CallbackQuery) -> None:
+        chat_id = callback.from_user.id
         if isinstance(callback.message, Message):
             try:
-                await callback.message.edit_text(self.mode_text(), reply_markup=self.mode_panel())
+                await callback.message.edit_text(
+                    await self.mode_text(chat_id), reply_markup=await self.mode_panel(chat_id)
+                )
             except Exception:  # noqa: BLE001 — сообщение могло устареть
                 log.warning("не перерисовалась панель режима", exc_info=True)
 
@@ -872,17 +944,30 @@ class BotApp:
         if mode not in MODE_TITLES:
             await callback.answer()
             return
+        chat_id = callback.from_user.id
         if mode == "auto" and not self.automation:
             # Кнопку могли нажать в старом сообщении, написанном основной копией бота.
             await callback.answer(NO_AUTOMATION, show_alert=True)
             return
-        self.config.mode = mode
-        await self.db.kv_set(MODE_KV, mode)
+        if self.is_owner(chat_id):
+            self.config.mode = mode
+            await self.db.kv_set(MODE_KV, mode)
+        elif mode == "off":
+            await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "muted")
+        else:
+            await self.db.kv_set(f"{MODE_KV}:{chat_id}", mode)
+            if await self.user_notify_mode(chat_id) == "muted":  # снял с паузы — заказы снова приходят
+                await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "all")
         await self._rerender_mode(callback)
+        note = (
+            "\nОткрытые заказы — кнопка «📚 Заказы»."
+            if mode == "off" and not self.is_owner(chat_id)
+            else ""
+        )
         await self.bot.send_message(
-            callback.from_user.id,
-            f"{MODE_ICONS[mode]} Режим: <b>{MODE_TITLES[mode]}</b>.",
-            reply_markup=self.menu(callback.from_user.id),
+            chat_id,
+            f"{MODE_ICONS[mode]} Режим: <b>{MODE_TITLES[mode]}</b>.{note}",
+            reply_markup=self.menu(chat_id),
         )
         await callback.answer(f"Режим: {MODE_TITLES[mode]}")
         if not self.paused:
@@ -896,38 +981,51 @@ class BotApp:
         if not self.automation:
             await callback.answer(NO_AUTOMATION, show_alert=True)
             return
-        value = not getattr(self.config.auto, field)
-        setattr(self.config.auto, field, value)
-        if field == "lightning" and value:
-            self._lightning_fails = 0  # хозяин включил снова — счёт неудач начинается заново
-        await self.db.kv_set(AUTO_KV, self.config.auto.model_dump())
+        chat_id = callback.from_user.id
+        auto = await self.person_auto(chat_id)
+        value = not getattr(auto, field)
+        setattr(auto, field, value)
+        if value:
+            self._auto_fails[chat_id] = 0  # включил снова — счёт неудач начинается заново
+        await self.save_person_auto(chat_id, auto)
         await self._rerender_mode(callback)
-        if value and field == "lightning":
-            text = (
-                "Молния включена: лучшие заказы отсылаю сам, о каждом пишу. Начну после твоего "
-                "первого отклика кнопкой 📤"
-            )
+        if value:
+            # Что именно теперь будет делать бот от имени этого человека — он должен прочесть.
+            text = AUTO_ON[field].format(limit=auto.max_daily_replies)
+            if field != "lightning" and await self.person_mode(chat_id) != "auto":
+                text += " Переключатель заработает в режиме «Авто»."
+            if field != "auto_jobs" and not await self.can_send("kwork", chat_id):
+                text += " Сначала передай вход на Kwork — панель «🌐 Биржи»."
         else:
-            text = f"{AUTO_SWITCHES[field]}: {'включено' if value else 'выключено'}"
-            if value and self.config.mode != "auto":
-                text += ". Переключатель заработает в режиме «Авто»"
-        await callback.answer(text, show_alert=value and field in {"auto_jobs", "lightning"})
+            text = f"{AUTO_SWITCHES[field]}: выключено"
+        await callback.answer(text, show_alert=value)
 
     async def cmd_pause(self, message: Message) -> None:
-        if not self.is_owner(message.chat.id):
-            await message.answer("Паузу ставит владелец бота.")
+        chat_id = message.chat.id
+        if self.is_owner(chat_id):
+            self.config.mode = "off"
+            await self.db.kv_set(MODE_KV, "off")
+            await message.answer("⏸ Пауза: биржи не сканируются.", reply_markup=self.menu(chat_id))
             return
-        self.config.mode = "off"
-        await self.db.kv_set(MODE_KV, "off")
-        await message.answer("⏸ Пауза: биржи не сканируются.", reply_markup=self.menu(message.chat.id))
+        await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "muted")
+        await message.answer(
+            "⏸ Пауза: тебе ничего не присылаю и за тебя ничего не делаю. Открытые заказы — кнопка "
+            "«📚 Заказы».",
+            reply_markup=self.menu(chat_id),
+        )
 
     async def cmd_resume(self, message: Message) -> None:
-        if not self.is_owner(message.chat.id):
-            await message.answer("Работу возобновляет владелец бота.")
-            return
-        self.config.mode = "manual"
-        await self.db.kv_set(MODE_KV, "manual")
-        await message.answer("▶️ Продолжаю в ручном режиме.", reply_markup=self.menu(message.chat.id))
+        chat_id = message.chat.id
+        if self.is_owner(chat_id):
+            self.config.mode = "manual"
+            await self.db.kv_set(MODE_KV, "manual")
+            await message.answer("▶️ Продолжаю в ручном режиме.", reply_markup=self.menu(chat_id))
+        else:
+            await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "all")
+            mode = await self.person_mode(chat_id)
+            await message.answer(
+                f"▶️ Продолжаю. Режим: <b>{MODE_TITLES[mode]}</b>.", reply_markup=self.menu(chat_id)
+            )
         self.spawn(self.run_scan())
 
     async def notify_all(self, text: str) -> None:
@@ -1538,7 +1636,6 @@ class BotApp:
             recent = await self.db.recent_proposals(persona_key=str(self.owner_id))
             drafts_left = self.config.engine.max_drafts_per_scan
             tz_edits = await self.tz.all(self.owner_id)  # чем хозяин поправил ТЗ — по его версии
-            passed: list[Processed] = []
             flushed = time.monotonic()
             queue = deque(pending)
             queued = {(order.platform, order.external_id) for order in queue}
@@ -1590,15 +1687,12 @@ class BotApp:
                 await self.db.save_decision(
                     order.platform, order.external_id, passed=True, decision=item.to_dict()
                 )
-                passed.append(item)
                 stats.passed += 1
-                if self.lightning_on():
-                    await self.lightning(item)
+                # «Молния» или авто-отклики: подходящий заказ уходит сам, не дожидаясь списка
+                await self.auto_act(self.owner_id, item)
                 if time.monotonic() - flushed >= self.config.digest_flush_sec:
                     stats.delivered += await self.deliver()  # готовое уходит сразу
                     flushed = time.monotonic()
-            if self.automation and self.config.mode == "auto":
-                await self.apply_auto(passed, stats)
             stats.delivered += await self.deliver()
         return stats
 
@@ -1663,16 +1757,16 @@ class BotApp:
                 except Exception:  # noqa: BLE001 — снимок полезен, но не обязателен
                     log.warning("не отправился снимок страницы биржи", exc_info=True)
 
-    # --- автоматический режим ---
+    # --- автоматический режим: бот делает за человека сам ---
 
-    def auto_eligible(self, item: Processed) -> bool:
-        """Заказ, который бот в авто-режиме считает безопасным брать без показа владельцу."""
+    def auto_eligible(self, item: Processed, auto: AutoConfig) -> bool:
+        """Заказ, который бот без показа человеку считает безопасным взять на себя."""
         assessment = item.assessment
-        auto = self.config.auto
         return (
             item.verdict.ok
             and item.declined is None
             and item.verdict.in_scope
+            and item.has_draft
             and assessment is not None
             and assessment.can_execute
             and not assessment.flags
@@ -1682,82 +1776,101 @@ class BotApp:
             and assessment.clarity >= auto.min_clarity
         )
 
-    def job_eligible(self, item: Processed) -> bool:
+    def job_eligible(self, item: Processed, auto: AutoConfig) -> bool:
         """Строже, чем для отклика: работа по силам и не разорительная."""
         assessment = item.assessment
-        if not self.auto_eligible(item) or assessment is None:
+        if not self.auto_eligible(item, auto) or assessment is None:
             return False
         hours = assessment.hours
         budget = item.order.budget_min
-        return (hours is None or hours <= self.config.auto.max_hours) and (budget is None or budget >= 1000)
+        return (hours is None or hours <= auto.max_hours) and (budget is None or budget >= 1000)
 
-    def replies_left(self, platform: str) -> int:
+    def replies_left(self, chat_id: int, platform: str) -> int:
+        """Сколько авто-откликов этому человеку на бирже ещё осталось сегодня."""
         today = datetime.now().strftime("%Y%m%d")
         if self._replies["date"] != today:
             self._replies = {"date": today, "count": {}}
-        return self.config.auto.max_daily_replies - self._replies["count"].get(platform, 0)
+        per_person = self._replies["count"].setdefault(platform, {})
+        return self.config.auto.max_daily_replies - per_person.get(chat_id, 0)
 
-    def count_reply(self, platform: str) -> None:
-        self.replies_left(platform)  # сменился день — счёт начинается заново
-        self._replies["count"][platform] = self._replies["count"].get(platform, 0) + 1
+    def count_reply(self, chat_id: int, platform: str) -> None:
+        self.replies_left(chat_id, platform)  # сменился день — счёт начинается заново
+        per_person = self._replies["count"].setdefault(platform, {})
+        per_person[chat_id] = per_person.get(chat_id, 0) + 1
 
-    async def apply_auto(self, passed: list[Processed], stats: ScanStats) -> None:
-        auto = self.config.auto
-        eligible = [item for item in passed if self.auto_eligible(item)]
-        if auto.auto_replies and self.owner_id is not None:
-            for item in eligible:
-                platform = item.order.platform
-                if (
-                    platform,
-                    item.order.external_id,
-                ) in self._queued or self.replies_left(platform) <= 0:
-                    continue  # стоит в очереди «Молнии» — хозяину о нём напишет она
-                sent = await self.say(
-                    self.owner_id,
-                    "📋 <b>Авто-отклик</b> — текст готов, отправь его на бирже:\n\n"
-                    + order_card(item, markup=True),
-                    reply_markup=await self.card_buttons(item, self.owner_id),
-                )
-                if not sent:
-                    continue
-                self.count_reply(platform)
-                stats.auto_replied += 1
-                await self.db.mark_delivered(self.owner_id, [(platform, item.order.external_id)])
-        if auto.auto_jobs:
-            for item in eligible:
-                if not self.job_eligible(item):
-                    continue
-                if await self.db.jobs_started_today() >= auto.max_daily_jobs:
-                    break
-                if await self.db.job_count("running") >= auto.max_jobs:
-                    break
-                await self.start_job(item.order, requester=self.owner_id, auto=True)
-                stats.auto_jobs += 1
+    async def auto_act(self, chat_id: int, item: Processed) -> str | None:
+        """Решает, отправлять ли отклик за этого человека самому, и ставит заказ в очередь.
 
-    # --- «Молния»: бот сам отправляет отклики на лучших заказах ---
+        Возвращает, кто отправляет — «Молния» или «Авто-отклики»; None — заказ остаётся человеку и
+        придёт карточкой. Отбор идёт по оценке под анкету самого человека, отправка — с его входа.
+        О поставленном в очередь человек узнает из отчёта отправки, а не списком.
+        """
+        order = item.order
+        key = (chat_id, order.platform, order.external_id)
+        if (
+            not self.automation
+            or self.paused
+            or key in self._queued
+            or order.platform not in SEND_PLATFORMS
+            or not await self.can_send(order.platform, chat_id)
+        ):
+            return None
+        auto = await self.person_auto(chat_id)
+        sender = None
+        if auto.lightning and self.lightning_eligible(item, auto):
+            sender = "lightning"
+        elif (
+            auto.auto_replies
+            and await self.person_mode(chat_id) == "auto"
+            and self.auto_eligible(item, auto)
+        ):
+            sender = "auto_replies"
+        if sender is None:
+            return None
+        if (order.platform, order.external_id) in await self.replied_keys(chat_id):
+            return None  # человек уже откликнулся сам
+        if self.replies_left(chat_id, order.platform) <= 0:
+            return None  # лимит за сутки выбран: ждём завтра
+        window = self.registry.fresh_window(order.platform) if self.registry else None
+        if window is None or window > AUTO_FRESH_SEC:
+            return None  # биржу давно не читали: заказ мог висеть часами
+        self._queued.add(key)
+        self._outbox.put_nowait((chat_id, item, sender))
+        return sender
 
-    def lightning_on(self) -> bool:
-        """Переключатель включён, бот не выключил себя сам после неудач — и автоматика в этой
-        копии вообще есть (см. automation)."""
-        return (
-            self.automation
-            and self.config.auto.lightning
-            and self._lightning_fails < MAX_LIGHTNING_FAILS
-        )
+    async def auto_job_after_reply(self, chat_id: int, order, stored: dict | None) -> None:
+        """В режиме «Авто» с включённым «Авто-выполнением ТЗ» ушедший отклик — сигнал взять заказ
+        в работу. Только тот заказ, на который этот человек действительно откликнулся."""
+        if not self.automation or self.paused or not stored or not stored.get("decision"):
+            return
+        auto = await self.person_auto(chat_id)
+        if not auto.auto_jobs or await self.person_mode(chat_id) != "auto":
+            return
+        assessment = Assessment.from_dict(stored["decision"])
+        assessment.proposal = stored["text"] or assessment.proposal
+        item = Processed(order, Verdict(True, "", assessment.risk, (), True), assessment)
+        if not self.job_eligible(item, auto):
+            return
+        current = await self.db.job_get(order.platform, order.external_id)
+        busy = current is not None and current["status"] in {"running", "waiting"}
+        spent = await self.db.jobs_started_today() >= auto.max_daily_jobs
+        if busy or spent or await self.db.job_count("running") >= auto.max_jobs:
+            return
+        await self.start_job(order, requester=chat_id, auto=True)
 
-    def lightning_eligible(self, item: Processed) -> bool:
-        """Заказ, на который «Молния» может ответить сама — без показа хозяину.
+    # --- авто-отправка откликов: «Молния» и «Авто-отклики» ---
 
-        Строже авто-режима: соответствие анкете от lightning_min_fit, мало конкурентов,
+    def lightning_eligible(self, item: Processed, auto: AutoConfig) -> bool:
+        """Заказ, на который «Молния» может ответить сама — без показа человеку.
+
+        Строже авто-откликов: соответствие анкете от lightning_min_fit, мало конкурентов,
         бюджет не копеечный.
         """
-        assessment, order, auto = item.assessment, item.order, self.config.auto
+        assessment, order = item.assessment, item.order
         if (
-            not self.lightning_on()
-            or assessment is None
-            or not item.has_draft
+            assessment is None
             or order.platform not in SEND_PLATFORMS
-            or not self.auto_eligible(item)
+            or not self.auto_eligible(item, auto)
         ):
             return False
         offers = order.raw.get("offers")
@@ -1768,132 +1881,118 @@ class BotApp:
             and order.budget_min >= auto.lightning_min_budget
         )
 
-    async def lightning(self, item: Processed) -> None:
-        """Отобрать заказ для «Молнии»: поставить в очередь отправки или напомнить, чего она ждёт.
-
-        Стартует только после первого отклика, который хозяин отправил сам: тогда проверено, что
-        вход на биржу жив и форма заполняется. Берёт лишь заказы, замеченные между двумя недавними
-        чтениями биржи, — после простоя скопившиеся не уходят очередью.
-        """
-        order = item.order
-        owner, key = self.owner_id, (item.order.platform, item.order.external_id)
-        if (
-            not self.lightning_eligible(item)
-            or owner is None
-            or self.paused
-            or key in self._queued
-            or not await self.can_send(order.platform, owner)
-        ):
-            return
-        if not await self.db.kv_get(f"{SEND_OK_KV}:{owner}", False):
-            await self.lightning_hint(item)
-            return
-        window = self.registry.fresh_window(order.platform)
-        if (
-            window is None
-            or window > LIGHTNING_FRESH_SEC
-            or self.replies_left(order.platform) <= 0
-            or key in await self.replied_keys(owner)
-        ):
-            return
-        self._queued.add(key)
-        self._outbox.put_nowait(item)
-
-    async def lightning_hint(self, item: Processed) -> None:
-        """Раз в сутки: «Молния» включена, отобрала заказ, но ждёт первый настоящий отклик хозяина."""
-        day = datetime.now(MSK).strftime("%Y%m%d")
-        if await self.db.kv_get(LIGHTNING_HINT_KV) == day:
-            return
-        await self.db.kv_set(LIGHTNING_HINT_KV, day)
-        await self.say(
-            self.owner_id,
-            order_card(item, markup=True)
-            + "\n\n⚡ «Молния» включена и отобрала этот заказ, но ждёт тебя: отправь свой первый "
-            "отклик сам — кнопка «📤» под карточкой. Так проверится, что вход на Kwork жив и форма "
-            "заполняется, а дальше лучшие заказы я отсылаю сам за пару минут и пишу о каждом.",
-            reply_markup=await self.card_buttons(item, self.owner_id),
-        )
-
     async def sender_loop(self) -> None:
-        """Разбирает очередь «Молнии» по одному заказу, с паузами между отправками как у человека."""
+        """Разбирает очередь автоотправок по одному заказу, с паузами между отправками как у человека."""
         while True:
-            item = await self._outbox.get()
-            key = (item.order.platform, item.order.external_id)
+            chat_id, item, sender = await self._outbox.get()
+            key = (chat_id, item.order.platform, item.order.external_id)
             try:
-                idle = time.monotonic() - self._last_lightning
-                wait = LIGHTNING_GAP + random.uniform(0, LIGHTNING_JITTER) - idle
-                if self._last_lightning and wait > 0:
+                idle = time.monotonic() - self._last_auto
+                wait = AUTO_GAP + random.uniform(0, AUTO_JITTER) - idle
+                if self._last_auto and wait > 0:
                     await asyncio.sleep(wait)
-                await self.lightning_send(item)
+                await self.auto_send(chat_id, item, sender)
             except Exception:  # noqa: BLE001 — одна неудача не должна остановить очередь
-                log.exception("«Молния» не справилась с заказом %s", key)
+                log.exception("автоотправка не справилась с заказом %s", key[1:])
                 try:
-                    await self.lightning_failed(item, "сбой внутри бота — подробности в /logs")
+                    await self.auto_failed(chat_id, item, sender, "сбой внутри бота — подробности в /logs")
                 except Exception:  # noqa: BLE001 — рассказать о неудаче важнее, чем упасть
-                    log.exception("не получилось рассказать о неудаче «Молнии»")
+                    log.exception("не получилось рассказать о неудаче автоотправки")
             finally:
                 self._queued.discard(key)
 
-    async def lightning_send(self, item: Processed) -> None:
-        """Одна автоотправка. Удача — хозяину карточка и отчёт; неудача — карточка и что не так."""
-        owner = self.owner_id
+    async def auto_send(self, chat_id: int, item: Processed, sender: str) -> None:
+        """Одна автоотправка. Удача — человеку карточка и отчёт; неудача — карточка и что не так."""
         platform, external_id = item.order.platform, item.order.external_id
         key = (platform, external_id)
         order = await self.db.get_order(platform, external_id)
-        if order is None or self.pipeline.gone(order) or key in await self.replied_keys(owner):
-            return  # закрылся, пока ждал, или хозяин уже отправил сам
-        if self.replies_left(platform) <= 0:
+        if order is None or self.pipeline.gone(order) or key in await self.replied_keys(chat_id):
+            return  # закрылся, пока ждал, или человек уже отправил сам
+        if self.replies_left(chat_id, platform) <= 0:
             return  # лимит за сутки выбран: это не неудача, молча ждём завтра
-        stored, problem = await self.draft_for_send(order, owner)
+        auto = await self.person_auto(chat_id)
+        mode = await self.person_mode(chat_id)
+        allowed = auto.lightning if sender == "lightning" else auto.auto_replies and mode == "auto"
+        if not allowed or self.paused or mode == "off":
+            return  # пока ждал в очереди — человек выключил
+        stored, problem = await self.draft_for_send(order, chat_id)
         if stored is None:
-            await self.lightning_failed(item, problem or "не получилось подготовить текст отклика")
-            return
-        self._last_lightning = time.monotonic()
-        result = await self.send_offer(owner, order, stored["text"])
-        if result.sent:
-            self._lightning_fails = 0
-            self.count_reply(platform)
-            await self.mark_replied(owner, platform, external_id, auto=True)
-            await self.db.mark_delivered(owner, [key])
-            await self.say(
-                owner,
-                "⚡ <b>Молния</b> — отклик уже ушёл, заказчик увидит его одним из первых:\n\n"
-                + order_card(item, markup=True),
-                reply_markup=await self.card_buttons(item, owner),
+            await self.auto_failed(
+                chat_id, item, sender, problem or "не получилось подготовить текст отклика"
             )
+            return
+        self._last_auto = time.monotonic()
+        result = await self.send_offer(chat_id, order, stored["text"])
+        if result.sent:
+            self._auto_fails[chat_id] = 0
+            self.count_reply(chat_id, platform)
+            await self.mark_replied(chat_id, platform, external_id, auto=True)
+            await self.db.mark_delivered(chat_id, [key])
+            await self.say(
+                chat_id,
+                AUTO_SENT[sender] + order_card(item, markup=True),
+                reply_markup=await self.card_buttons(item, chat_id),
+            )
+            await self.send_shot(chat_id, result)  # снимок формы: что реально ушло на биржу
+            await self.auto_job_after_reply(chat_id, order, stored)
             return
         if result.unconfirmed:
-            # Кнопку нажали, а чем Kwork подтверждает отправку, бот не понял — решает хозяин.
-            self._auto_unconfirmed.add(f"{platform}:{external_id}")
-            await self.report_send(owner, order, result)
+            # Кнопку нажали, а чем Kwork подтверждает отправку, бот не понял — решает человек.
+            self._auto_unconfirmed.add((chat_id, platform, external_id))
+            await self.report_send(chat_id, order, result)
             return
-        await self.send_shot(owner, result)
-        await self.lightning_failed(item, result.text)
+        await self.send_shot(chat_id, result)
+        await self.auto_failed(chat_id, item, sender, result.text)
 
-    async def lightning_failed(self, item: Processed, reason: str) -> None:
-        """Автоотправка не удалась: заказ остаётся хозяину с кнопками — отправит сам или разберётся."""
-        self._lightning_fails += 1
+    async def auto_failed(self, chat_id: int, item: Processed, sender: str, reason: str) -> None:
+        """Автоотправка не удалась: заказ остаётся человеку с кнопками — отправит сам или разберётся.
+
+        Две неудачи подряд — авто-отправка этого человека выключается: молотить вслепую нельзя.
+        """
+        fails = self._auto_fails.get(chat_id, 0) + 1
+        self._auto_fails[chat_id] = fails
         text = (
-            f"⚠️ <b>Молния не смогла отправить отклик</b> — «{esc(item.order.title[:70])}»:\n"
-            f"{esc(reason[:300])}"
+            f"⚠️ <b>{AUTO_SWITCHES[sender]} не "
+            f"{'смогла' if sender == 'lightning' else 'смогли'} отправить отклик</b> — "
+            f"«{esc(item.order.title[:70])}»:\n{esc(reason[:300])}"
         )
-        if not self.lightning_on():
+        if fails >= MAX_AUTO_FAILS:
+            auto = await self.person_auto(chat_id)
+            auto.lightning = auto.auto_replies = False
+            await self.save_person_auto(chat_id, auto)
             text += (
-                f"\n\nЭто {self._lightning_fails}-я неудача подряд — выключаюсь. Посмотри, что не так, "
-                "и включи обратно в «🎛 Режим»."
+                f"\n\nЭто {fails}-я неудача подряд — выключил авто-отправку («Молнию» и "
+                "«Авто-отклики»). Посмотри, что не так, и включи обратно в «🎛 Режим»."
             )
-        await self.say(self.owner_id, text, reply_markup=await self.card_buttons(item, self.owner_id))
+        await self.say(chat_id, text, reply_markup=await self.card_buttons(item, chat_id))
 
-    async def lightning_line(self) -> str | None:
-        """Состояние «Молнии» одной строкой — для «🏠 Главное» и «📊 Состояние»; None — выключена."""
-        if not self.automation or not self.config.auto.lightning:
+    async def auto_line(self, chat_id: int) -> str | None:
+        """Состояние авто-отправки этого человека одной строкой — для «🏠 Главное» и «📊 Состояние»."""
+        if not self.automation:
             return None
-        if not self.lightning_on():
-            return f"⚡ Молния: выключилась после {MAX_LIGHTNING_FAILS} неудач подряд — включить: «🎛 Режим»"
-        if self.owner_id is None or not await self.db.kv_get(f"{SEND_OK_KV}:{self.owner_id}", False):
-            return "⚡ Молния: ждёт твой первый отклик кнопкой «📤» — дальше работаю сама"
-        sent = self.config.auto.max_daily_replies - self.replies_left("kwork")
-        return f"⚡ Молния: работает · сегодня отправлено {sent} из {self.config.auto.max_daily_replies}"
+        auto = await self.person_auto(chat_id)
+        switched = {
+            "lightning": auto.lightning,
+            "auto_replies": auto.auto_replies and await self.person_mode(chat_id) == "auto",
+        }
+        names = [
+            title
+            for name, title in (("lightning", "Молния"), ("auto_replies", "Авто-отклики"))
+            if switched[name]
+        ]
+        if not names:
+            return None
+        limit = self.config.auto.max_daily_replies
+        joined = " и ".join(names)
+        if not await self.can_send("kwork", chat_id):
+            waiting = "ждёт" if len(names) == 1 else "ждут"
+            return f"⚡ {joined}: {waiting} входа на Kwork — панель «🌐 Биржи»"
+        sent = limit - self.replies_left(chat_id, "kwork")
+        if self.paused or await self.person_mode(chat_id) == "off":
+            state = "стоит на паузе"
+        else:
+            state = "работает" if len(names) == 1 else "работают"
+        return f"⚡ {joined}: {state} · сегодня отправлено {sent} из {limit}"
 
     # --- раздача списков ---
 
@@ -1934,9 +2033,9 @@ class BotApp:
             else "✍️ Готовых к отправке нет — нажми «✍️ отклик» у заказа, черновик пишется минуту."
         )
         lines.append(f"📤 Твои отклики: {len(await self.replied_keys(chat_id))}")
-        lightning = await self.lightning_line() if self.is_owner(chat_id) else None
-        if lightning:
-            lines.append(lightning)
+        auto = await self.auto_line(chat_id)
+        if auto:
+            lines.append(auto)
         jobs = {status: await self.db.job_count(status) for status in ("running", "ready", "review")}
         lines.append(
             f"🛠 Работы: {jobs['running']} в работе · {jobs['ready']} готовы · "
@@ -2000,9 +2099,13 @@ class BotApp:
             rows = await self.db.undelivered(chat_id, self.config.deliver_hours)
             if not rows:
                 continue
-            if chat_id == self.owner_id and self._queued:
-                # Стоит в очереди «Молнии»: о нём хозяин узнает из её отчёта, а не списком.
-                rows = [row for row in rows if (row["platform"], row["external_id"]) not in self._queued]
+            if self._queued:
+                # Стоит в очереди автоотправки: о нём человек узнает из отчёта отправки, а не списком.
+                rows = [
+                    row
+                    for row in rows
+                    if (chat_id, row["platform"], row["external_id"]) not in self._queued
+                ]
                 if not rows:
                     continue
             # За время паузы или перегрузки модели заказ мог закрыться, а пользователь мог его
@@ -2095,29 +2198,41 @@ class BotApp:
 
     async def draft_for_user(self, chat_id: int, rows: list[dict], *, best: bool) -> int:
         """Черновики под анкету пользователя — по очереди, свежими вперёд, в пределах лимитов.
-        Возвращает, сколько карточек с готовым откликом отправлено.
+        Возвращает, сколько заказов уже объяснены карточкой с откликом или встали в очередь
+        автоотправки (о тех человек узнает из отчёта).
 
         Список заказов ему уже ушёл, поэтому перегруженная модель не молчит в ответ, а просто
         оставляет карточку без черновика: его напишет кнопка «✍️». В режиме «только лучшие» список
-        не шлётся — карточка приходит лишь при оценке не ниже 6.
+        не шлётся — карточка приходит лишь при оценке не ниже 6. У кого включена авто-отправка,
+        подходящий заказ уходит сам — с его входа, под его анкету.
         """
         persona = await self.persona(chat_id)
         if not persona.filled or not self.pipeline.chain.ready:
             return 0
         budget = min(self.config.engine.user_drafts_per_scan, await self.user_drafts_left(chat_id))
-        shown = 0
+        sending = await self.auto_sender_on(chat_id)  # включена ли для него авто-отправка
+        shown = queued = 0
         for row in sorted(rows, key=lambda row: priority(order_from_row(row))):
-            if budget <= 0 or self.paused:
+            if self.paused:
                 break
             order = order_from_row(row)
-            if self.pipeline.gone(order) or await self.has_own_draft(chat_id, order):
+            if self.pipeline.gone(order):
                 continue
-            budget -= 1
-            await self.count_user_draft(chat_id)
+            ready = await self.has_own_draft(chat_id, order)
+            if ready and not sending:
+                continue
+            if not ready:
+                if budget <= 0:
+                    continue  # лимит черновиков на этот круг выбран
+                budget -= 1
+                await self.count_user_draft(chat_id)
             done = await self.draft_for(order, chat_id, persona, redo=False)
             if isinstance(done, str):
                 log.info("пользователю %s черновик не написался: %s", chat_id, done[:90])
                 continue
+            if await self.auto_act(chat_id, done):
+                queued += 1
+                continue  # отправляю сам — о нём он узнает из отчёта отправки
             if best and (done.assessment is None or done.assessment.fit < 6 or done.declined):
                 continue
             edit = await self.tz.get(chat_id, order.platform, order.external_id)
@@ -2131,7 +2246,7 @@ class BotApp:
                 log.warning("не ушла карточка с черновиком чату %s", chat_id, exc_info=True)
                 continue
             shown += 1
-        return shown
+        return shown + queued
 
     async def ready_keys(self, chat_id: int, items: list[Processed]) -> set[str]:
         """Заказы, чей черновик уже написан под анкету этого пользователя.
@@ -2229,7 +2344,7 @@ class BotApp:
             and item.declined is None
             and not item.assessment.problems
             and (item.order.platform, item.order.external_id) not in replied
-            and (item.order.platform, item.order.external_id) not in self._queued  # «Молния» уже шлёт
+            and (chat_id, item.order.platform, item.order.external_id) not in self._queued  # шлёт сам
         }
 
     async def _send_page(self, digest_id: str, page: int) -> None:
@@ -2833,12 +2948,20 @@ class BotApp:
     async def start_job(self, order, *, requester: int, auto: bool = False, issues=None) -> None:
         folder = ROOT / "workspace" / "jobs" / f"{order.platform}-{order.external_id}"
         folder.mkdir(parents=True, exist_ok=True)
-        order, _names = await self.prepare_job(order, folder, None if auto else requester)
+        order, _names = await self.prepare_job(order, folder, requester)
         await self.db.job_upsert(order.platform, order.external_id, status="running", folder=str(folder))
-        await self.db.set_order_status(order.platform, order.external_id, "taken", taken=True)
         key = (order.platform, order.external_id)
-        for chat_id in await self.audience():
-            await self.db.mark_delivered(chat_id, [key])
+        # Для кого работа и была ли она авто: переживает перезапуск — прерванную продолжат тому же.
+        await self.db.kv_set(
+            job_wait_key(f"{order.platform}:{order.external_id}"),
+            {"requester": requester, "auto": auto, "issues": issues or [], "tries": 0, "at": time.time()},
+        )
+        if not auto:
+            # Запущенное кнопкой: заказ снимается со списков — его взяли. Авто-работа личная:
+            # заказ остаётся открытым для остальных, они отвечают со своих аккаунтов.
+            await self.db.set_order_status(order.platform, order.external_id, "taken", taken=True)
+            for chat_id in await self.audience():
+                await self.db.mark_delivered(chat_id, [key])
         targets = await self.job_audience(requester, auto)
         for chat_id in targets:
             await self.say(
@@ -2849,9 +2972,10 @@ class BotApp:
         self.spawn(self._run_job(order, folder, requester, issues or [], auto))
 
     async def job_audience(self, requester: int | None, auto: bool) -> list[int]:
-        """Кому сообщать о работе: в авто-режиме — всем, иначе — владельцу и заказчику работы."""
+        """Кому сообщать о работе. Авто-работу бот заказал себе тот, чей отклик по ней ушёл, —
+        только ему; запущенную кнопкой — владельцу и заказчику работы."""
         if auto:
-            return await self.audience()
+            return [requester] if requester is not None else []
         return sorted({self.owner_id, requester} - {None})
 
     async def prepare_job(
@@ -3152,12 +3276,13 @@ class BotApp:
             text = "✅ Отклик отправлен на Kwork" + label
             if first and not self.paid:
                 text += "\n\n🎉 Отправка проверена." + (
-                    " «Молния» заработала: лучшие заказы теперь отсылаю сам, до "
-                    f"{self.config.auto.max_daily_replies} в сутки."
-                    if self.config.auto.lightning
-                    else " Теперь можно включить «⚡ Молнию» в «🎛 Режим» — лучшие заказы буду отсылать сам."
+                    " Следующие отклики уходят одним касанием."
+                    if await self.oneshot_setting(chat_id)
+                    else ""
                 )
             await self.say(chat_id, text)
+            stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
+            await self.auto_job_after_reply(chat_id, order, stored)
             return
         text = esc(result.text) + label
         if result.unconfirmed:
@@ -3177,7 +3302,7 @@ class BotApp:
         chat_id = callback.from_user.id
         kept = self._unconfirmed.get(chat_id)
         if action == "sentok" and kept is not None and kept[0] == f"{platform}:{external_id}":
-            auto = kept[0] in self._auto_unconfirmed
+            auto = (chat_id, platform, external_id) in self._auto_unconfirmed
             phrase = learn_success(kept[1].after_text)
             if phrase:
                 await self.db.kv_set(SEND_PROOF_KV, phrase)
@@ -3188,18 +3313,22 @@ class BotApp:
                 else "✅ Отклик отмечен отправленным."
             )
             if auto:
-                self.count_reply(platform)
+                self.count_reply(chat_id, platform)
                 await self.db.mark_delivered(chat_id, [(platform, external_id)])
             if phrase:
                 text += f" Теперь подтверждение Kwork узнаю по надписи «{esc(phrase)}»."
             else:
                 text += " Как Kwork подтверждает отправку, я не понял — в следующий раз снова спрошу."
             await callback.answer("Отмечено как отправленный")
+            order = await self.db.get_order(platform, external_id)
+            if order is not None:
+                stored = await self.db.get_proposal(platform, external_id, str(chat_id))
+                await self.auto_job_after_reply(chat_id, order, stored)
         else:
             text = "Понял: отклик не ушёл. Нажми «📤» ещё раз, когда захочешь отправить."
             await callback.answer("Понял, не отправлено")
         self._unconfirmed.pop(chat_id, None)
-        self._auto_unconfirmed.discard(f"{platform}:{external_id}")
+        self._auto_unconfirmed.discard((chat_id, platform, external_id))
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_text(text)
@@ -3224,6 +3353,9 @@ class BotApp:
             return
         if (platform, external_id) in await self.replied_keys(chat_id):
             await callback.answer("Отклик по этому заказу уже отправлен", show_alert=True)
+            return
+        if (chat_id, platform, external_id) in self._queued:
+            await callback.answer("Уже отправляю сам — сейчас пришлю отчёт", show_alert=True)
             return
         await callback.answer("Готовлю текст отклика…")
         stored, problem = await self.draft_for_send(order, chat_id)
@@ -3871,7 +4003,8 @@ class BotApp:
         persona = await self.persona(requester)
         started = time.monotonic()
         try:
-            order, names = await self.prepare_job(order, folder, None if auto else requester)
+            # работа — по ТЗ, как его видит этот человек: его правка и его файлы
+            order, names = await self.prepare_job(order, folder, requester)
             notify = self._job_wait_notifier(order, requester, auto)
             runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text(), notify, files=names)
             report, review = await runner.execute(issues)
@@ -4016,10 +4149,31 @@ class BotApp:
         self.spawn(self._run_job(order, Path(job["folder"]), requester, issues, auto))
 
     async def resume_waiting_jobs(self) -> None:
-        """После перезапуска вернуть в очередь работы, которые ждали модель."""
-        for job in await self.db.jobs_with_status("waiting"):
+        """После перезапуска вернуть в очередь работы, которые ждали модель, — и работы, прерванные
+        перезапуском: в новом процессе их никто не делает, а слот они держат и висят «в работе»."""
+        queued = [(job, "ждала модель до перезапуска") for job in await self.db.jobs_with_status("waiting")]
+        for job in await self.db.jobs_with_status("running"):  # бот только что поднялся: исполнителей нет
             key = f"{job['platform']}:{job['external_id']}"
-            log.info("работа %s ждала модель до перезапуска — продолжаю", key)
+            if job["folder"]:
+                await self.db.job_upsert(job["platform"], job["external_id"], status="waiting")
+                if not isinstance(await self.db.kv_get(job_wait_key(key)), dict):
+                    # старая запись без «для кого»: продолжаем для владельца
+                    await self.db.kv_set(
+                        job_wait_key(key),
+                        {
+                            "requester": self.owner_id,
+                            "auto": False,
+                            "issues": [],
+                            "tries": 0,
+                            "at": time.time(),
+                        },
+                    )
+                queued.append((job, "прервана перезапуском — начинаю заново"))
+            else:
+                await self.db.job_upsert(job["platform"], job["external_id"], status="failed")
+        for job, why in queued:
+            key = f"{job['platform']}:{job['external_id']}"
+            log.info("работа %s %s", key, why)
             self.spawn(self._retry_job_later(key, JOB_RESUME_DELAY))
 
     async def announce_job(
@@ -4032,7 +4186,7 @@ class BotApp:
         requester: int | None = None,
         title: str = "",
     ) -> None:
-        """Итог работы: текст, архив с файлами и кнопки. В авто-режиме — всем, иначе — заказчику работы."""
+        """Итог работы: текст, архив с файлами и кнопки. Кому — см. job_audience."""
         for chat_id in await self.job_audience(requester, auto):
             await self.say(chat_id, text)
             if folder is not None:

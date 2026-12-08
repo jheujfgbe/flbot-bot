@@ -325,33 +325,44 @@ async def test_lightning_takes_only_clear_orders_with_few_rivals(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await lightning_app(db)
-        assert app.lightning_eligible(best())
-        assert not app.lightning_eligible(best(offers=40))  # конкурентов уже полно
-        assert not app.lightning_eligible(best(budget_min=1500, budget_max=2000))  # не окупится
-        assert not app.lightning_eligible(best(fit=6))  # соответствие анкете ниже порога
+        assert await app.auto_act(1, best()) == "lightning"
+        assert await app.auto_act(1, best("2", offers=40)) is None  # конкурентов уже полно
+        assert not app.lightning_eligible(best(budget_min=1500, budget_max=2000), app.config.auto)
+        assert not app.lightning_eligible(best(fit=6), app.config.auto)  # соответствие анкете ниже порога
         uncertain = best()
         uncertain.assessment.risk = "medium"
-        assert not app.lightning_eligible(uncertain)
+        assert not app.lightning_eligible(uncertain, app.config.auto)
+        assert await app.auto_act(1, uncertain) is None
         elsewhere = best()
         elsewhere.order.platform = "flru"  # отправка подключена только для Kwork
-        assert not app.lightning_eligible(elsewhere)
+        assert not app.lightning_eligible(elsewhere, app.config.auto)
         app.config.auto.lightning = False
-        assert not app.lightning_eligible(best())
+        assert await app.auto_act(1, best()) is None  # переключатель выключен — ничего не шлёт
     finally:
         await db.close()
 
 
-async def test_lightning_starts_only_after_the_owner_sent_a_reply_himself(tmp_path):
+async def test_lightning_sends_without_waiting_for_a_manual_first_reply(tmp_path, monkeypatch):
+    """Раньше «Молния» ждала первого отклика руками: владелец включал авто-режим, а бот просил
+    отправить отклик самому. Теперь первая настоящая отправка может быть авто."""
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await lightning_app(db, checked=False)
-        await app.lightning(best())
-        assert not app._queued and app._outbox.empty()
-        assert len(app.bot.sent) == 1 and "ждёт тебя" in app.bot.sent[0]
-        assert_well_formed(app.bot.sent)
-        await app.lightning(best("2"))
-        assert len(app.bot.sent) == 1  # напоминание — раз в сутки, не на каждый заказ
-        assert "Молния: ждёт твой первый отклик" in await app.lightning_line()
+        await stored(db, best())
+        sent: list[tuple[int, str]] = []
+
+        async def send(chat_id, order, text):
+            sent.append((chat_id, order.external_id))
+            return SendResult(True, "ок")
+
+        monkeypatch.setattr(app, "send_offer", send)
+        app.spawn(app.sender_loop())
+        assert await app.auto_act(1, best()) == "lightning"
+        await drained(app)
+        assert sent == [(1, "1")]
+        assert not any("ждёт тебя" in text for text in app.bot.sent)
+        assert await db.kv_get("send_ok:1") is True  # вход проверен автоотправкой, а не руками
+        assert "Молния</b> — отклик уже ушёл" in app.bot.sent[0]
     finally:
         await db.close()
 
@@ -359,18 +370,20 @@ async def test_lightning_starts_only_after_the_owner_sent_a_reply_himself(tmp_pa
 async def test_lightning_leaves_alone_what_is_old_or_already_answered(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
-        for window in (None, bot_module.LIGHTNING_FRESH_SEC + 1):
+        for window in (None, bot_module.AUTO_FRESH_SEC + 1):
             app = await lightning_app(db, window=window)
-            await app.lightning(best())
-            assert not app._queued  # биржу долго не читали: заказ мог висеть часами
+            assert await app.auto_act(1, best()) is None  # биржу давно не читали: заказ висел часами
         app = await lightning_app(db)
         await db.kv_set("replied:1", [["kwork", "1"]])
-        await app.lightning(best())
-        assert not app._queued  # хозяин уже откликнулся сам
-        await app.lightning(best("2"))
-        await app.lightning(best("2"))
-        assert app._queued == {("kwork", "2")} and app._outbox.qsize() == 1
+        assert await app.auto_act(1, best()) is None  # хозяин уже откликнулся сам
+        assert await app.auto_act(1, best("2")) == "lightning"
+        assert await app.auto_act(1, best("2")) is None  # уже стоит в очереди — второго раза не надо
+        assert app._queued == {(1, "kwork", "2")} and app._outbox.qsize() == 1
         assert app.bot.sent == []  # о поставленном в очередь хозяину пишет отправка, а не отбор
+        app._queued.clear()
+        for _ in range(app.config.auto.max_daily_replies):
+            app.count_reply(1, "kwork")
+        assert await app.auto_act(1, best("2")) is None  # лимит за сутки выбран
     finally:
         await db.close()
 
@@ -389,22 +402,22 @@ async def test_lightning_sends_reports_and_counts_it_as_its_own(tmp_path, monkey
 
         monkeypatch.setattr(app, "send_offer", send)
         app.spawn(app.sender_loop())
-        await app.lightning(item)
+        await app.auto_act(1, item)
         await drained(app)
         assert sent == [(1, "1", REPLY)]
         assert ("kwork", "1") in await app.replied_keys(1)
         assert await db.count_delivered(1) == 1  # списком этот заказ больше не приходит
-        assert app.replies_left("kwork") == app.config.auto.max_daily_replies - 1
+        assert app.replies_left(1, "kwork") == app.config.auto.max_daily_replies - 1
         numbers = (await app.stats.snapshot())["today"]
         assert numbers["auto"] == 1 and numbers["sent"] == 0
         assert any("Молния</b> — отклик уже ушёл" in text for text in app.bot.sent)
         assert_well_formed(app.bot.sent)
-        assert "Молния: работает · сегодня отправлено 1 из" in await app.lightning_line()
+        assert "Молния: работает · сегодня отправлено 1 из" in await app.auto_line(1)
     finally:
         await db.close()
 
 
-async def test_lightning_stops_itself_after_two_failures_in_a_row(tmp_path, monkeypatch):
+async def test_auto_sending_stops_itself_after_two_failures_in_a_row(tmp_path, monkeypatch):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await lightning_app(db)
@@ -417,16 +430,19 @@ async def test_lightning_stops_itself_after_two_failures_in_a_row(tmp_path, monk
             return SendResult(False, "Kwork не открыл страницу заказа")
 
         monkeypatch.setattr(app, "send_offer", send)
-        await app.lightning_send(best("1"))
-        assert attempts == ["1"] and app.lightning_on()  # одна неудача — не повод выключаться
+        await app.auto_send(1, best("1"), "lightning")
+        assert attempts == ["1"] and app.config.auto.lightning  # одна неудача — не повод выключаться
         assert not await app.replied_keys(1)  # неудачная отправка откликом не считается
-        await app.lightning_send(best("2"))
+        await app.auto_send(1, best("2"), "lightning")
         assert attempts == ["1", "2"]
-        assert not app.lightning_on()  # две подряд — выключилась сама
-        assert "2-я неудача подряд — выключаюсь" in app.bot.sent[-1]
+        assert not app.config.auto.lightning  # две подряд — выключилась сама
+        assert (await db.kv_get(bot_module.AUTO_KV))["lightning"] is False  # и осталась выключенной
+        assert "2-я неудача подряд" in app.bot.sent[-1]
         assert (await app.stats.snapshot())["today"]["auto"] == 0
         assert_well_formed(app.bot.sent)
-        assert "выключилась" in await app.lightning_line()
+        assert await app.auto_line(1) is None
+        await app.cb_auto(FakeCallback(1, "cfg:lightning"))
+        assert app.config.auto.lightning and app._auto_fails[1] == 0  # включил снова — счёт заново
     finally:
         await db.close()
 
@@ -438,19 +454,19 @@ async def test_daily_limit_and_a_crash_are_told_apart(tmp_path, monkeypatch):
         await stored(db, best("1"))
         await stored(db, best("2"))
         for _ in range(app.config.auto.max_daily_replies):
-            app.count_reply("kwork")  # лимит за сутки выбран
-        await app.lightning_send(best("1"))
-        assert app._lightning_fails == 0 and app.bot.sent == []  # лимит — не неудача, молча ждём
+            app.count_reply(1, "kwork")  # лимит за сутки выбран
+        await app.auto_send(1, best("1"), "lightning")
+        assert app._auto_fails.get(1, 0) == 0 and app.bot.sent == []  # лимит — не неудача
 
         async def boom(chat_id, order, text):
             raise RuntimeError("браузер упал")
 
         monkeypatch.setattr(app, "send_offer", boom)
-        app._replies["count"]["kwork"] = 0
+        app._replies["count"]["kwork"] = {}
         app.spawn(app.sender_loop())
-        await app.lightning(best("2"))
+        await app.auto_act(1, best("2"))
         await drained(app)
-        assert app._lightning_fails == 1 and app.lightning_on()  # одна авария — ещё работает
+        assert app._auto_fails.get(1, 0) == 1 and app.config.auto.lightning  # одна авария — ещё работает
         assert "сбой внутри бота" in app.bot.sent[-1]
     finally:
         await db.close()
@@ -473,13 +489,13 @@ async def test_lightning_asks_the_owner_when_kwork_did_not_confirm(tmp_path, mon
             )
 
         monkeypatch.setattr(app, "send_offer", send)
-        await app.lightning_send(item)
-        assert app._lightning_fails == 0  # вопрос хозяину — не неудача
+        await app.auto_send(1, item, "lightning")
+        assert app._auto_fails.get(1, 0) == 0  # вопрос хозяину — не неудача
         assert not await app.replied_keys(1)
         await app.cb_sent_answer(FakeCallback(1, "sentok:kwork:1"))
         assert ("kwork", "1") in await app.replied_keys(1)
         assert (await app.stats.snapshot())["today"]["auto"] == 1  # заслуга «Молнии», не человека
-        assert app.replies_left("kwork") == app.config.auto.max_daily_replies - 1
+        assert app.replies_left(1, "kwork") == app.config.auto.max_daily_replies - 1
         # надпись Kwork выучена: следующую отправку бот узнает сам
         assert await db.kv_get(bot_module.SEND_PROOF_KV) == "Ваше предложение успешно отправлено"
         assert "узнаю по надписи" in app.bot.sent[-1]
@@ -493,20 +509,20 @@ async def test_lightning_switch_is_saved_and_the_paid_bot_never_sends_on_its_own
     try:
         app = await lightning_app(db)
         app.config.auto.lightning = False
-        app._lightning_fails = bot_module.MAX_LIGHTNING_FAILS
+        app._auto_fails[1] = bot_module.MAX_AUTO_FAILS
         await app.cb_auto(FakeCallback(1, "cfg:lightning"))
-        assert app.config.auto.lightning and app._lightning_fails == 0  # включил снова — счёт заново
+        assert app.config.auto.lightning and app._auto_fails[1] == 0  # включил снова — счёт заново
         assert (await db.kv_get(bot_module.AUTO_KV))["lightning"] is True
-        assert "cfg:lightning" in callbacks(app.mode_panel())
-        assert "Молния" in app.mode_text()
+        assert "cfg:lightning" in callbacks(await app.mode_panel(1))
+        assert "Молния" in await app.mode_text(1)
 
         paid = make_app(db)
         paid.env = Env(telegram_bot_token=TOKEN, payment_text="Подписка: 15 000 ₽ в месяц")
         paid.owner_id = 1
         paid.config.auto.lightning = True
-        assert paid.paid and not paid.lightning_on()  # с одного аккаунта Kwork не отправляют два бота
-        assert "cfg:lightning" not in callbacks(paid.mode_panel())
-        assert "Молния" not in paid.mode_text() and await paid.lightning_line() is None
+        assert paid.paid and not paid.automation  # с одного аккаунта Kwork не отправляют два бота
+        assert "cfg:lightning" not in callbacks(await paid.mode_panel(1))
+        assert "Молния" not in await paid.mode_text(1) and await paid.auto_line(1) is None
     finally:
         await db.close()
 
@@ -528,9 +544,12 @@ async def test_order_waiting_for_lightning_is_not_offered_for_a_second_reply(tmp
         app = await lightning_app(db)
         await stored(db, best())
         assert await app.sendable_keys(1, [best()]) == {"kwork:1"}
-        app._queued.add(("kwork", "1"))
+        app._queued.add((1, "kwork", "1"))
         assert await app.sendable_keys(1, [best()]) == set()
-        assert await app.deliver() == 0 and app.bot.sent == []  # о нём напишет «Молния»
+        assert await app.deliver() == 0 and app.bot.sent == []  # о нём напишет автоотправка
+        click = FakeCallback(1, "send:kwork:1")
+        await app.cb_send(click)  # кнопкой второй раз не отправить, пока заказ в очереди
+        assert "Уже отправляю сам" in click.answers[-1]
         app._queued.clear()
         assert await app.deliver() == 1
     finally:
@@ -560,7 +579,7 @@ async def test_the_very_first_reply_is_shown_before_it_goes(tmp_path, monkeypatc
         await app.cb_send_go(FakeCallback(1, "sendgo:kwork:1"))
         assert submitted == [REPLY]
         assert (await app.stats.snapshot())["today"]["sent"] == 1
-        assert "Молния" in app.bot.sent[-1]  # первая отправка открыла «Молнию» — об этом сказано
+        assert "Отправка проверена" in app.bot.sent[-1] and "одним касанием" in app.bot.sent[-1]
         assert_well_formed(app.bot.sent)
 
         await app.cb_send(FakeCallback(1, "send:kwork:2"))
@@ -586,7 +605,7 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
         assert muted
         assert "Уведомления: пауза" in text
         assert "Открытых заказов: 1" in text and "Готовы к отклику: 1" in text
-        assert "Молния: ждёт твой первый отклик" in text
+        assert "Молния: работает · сегодня отправлено 0 из" in text
         assert_well_formed([text])
         msg, shown = message(1)
         await app.cmd_home(msg)

@@ -69,7 +69,7 @@ from flbot.telegram.keyboards import (  # noqa: E402
 )
 from tests.sample_files import tiny_docx  # noqa: E402
 
-OWNER, SUBSCRIBER, EXPIRED, NEWCOMER, GUEST = 1, 5, 6, 7, 8
+OWNER, SUBSCRIBER, EXPIRED, NEWCOMER, GUEST, MEMBER = 1, 5, 6, 7, 8, 9  # MEMBER — пользователь основного бота
 TZ_TEXT = "Только первый экран и форма, корзина не нужна"  # чем человек заменяет ТЗ в туре
 STORY = "Меня зовут QA. Делаю ботов на python и парсеры сайтов. Хочу от 3000 за заказ, 4 часа в день."
 THEME = "бот записи для барбершопа"  # тема, которой человек задаёт кворк текстом
@@ -619,6 +619,8 @@ async def seed(db: Database, app: BotApp, scenario: Scenario, folder: Path) -> N
     await db.kv_set(f"send_ok:{actor}", True)
     if scenario.actor == SUBSCRIBER:
         await db.kv_set(USERS_KEY, {str(SUBSCRIBER): {"status": APPROVED, "until": subscription_end()}})
+    elif scenario.actor == MEMBER:  # доступ открыл владелец, без подписки
+        await db.kv_set(USERS_KEY, {str(MEMBER): {"status": APPROVED}})
     elif scenario.actor == EXPIRED:
         expired = subscription_end(time.time() - 40 * 86_400)
         await db.kv_set(USERS_KEY, {str(EXPIRED): {"status": APPROVED, "until": expired}})
@@ -674,7 +676,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         if scenario.inside:
             menu = sorted(
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
-                 BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS,
+                 BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS, BTN_MODE,
                  *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
             catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние
@@ -928,6 +930,18 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             home = next((m for m in stage.out if (m.text or "").startswith("🏠")), None)
             if ("home:summary" in callbacks_of(home)) != scenario.paid:
                 bug("автоматика", "кнопка сводки не там, где должна быть", str(callbacks_of(home)))
+        if scenario.inside and actor != OWNER:
+            # У пользователя свой режим: в основном боте — с автоматикой, в платном — без неё,
+            # и режим всего бота (владельца) от его кнопок не меняется.
+            panel = next((m for m in stage.out if (m.text or "").startswith("🎛")), None)
+            keys = callbacks_of(panel)
+            has_auto = "mode:auto" in keys
+            if not keys or has_auto == scenario.paid:
+                bug("режим", "панель режима пользователя не такая, как в его боте", str(keys))
+            if not scenario.paid and "cfg:lightning" not in keys:
+                bug("режим", "у пользователя основного бота нет переключателей автоматики", str(keys))
+            if app.config.mode != "manual":
+                bug("чужое", "пользователь сменил режим всего бота", app.config.mode)
     finally:
         bot_module.ROOT = real_root
         for task in list(app._tasks):
@@ -940,6 +954,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
 SCENARIOS = (
     Scenario("владелец — основной бот", OWNER),
     Scenario("владелец — платный бот", OWNER, paid=True),
+    Scenario("пользователь — основной бот", MEMBER),
     Scenario("подписчик — платный бот", SUBSCRIBER, paid=True),
     Scenario("подписчик с истёкшей подпиской", EXPIRED, paid=True, inside=False),
     Scenario("новичок — платный бот", NEWCOMER, paid=True, inside=False),
