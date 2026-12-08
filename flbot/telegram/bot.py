@@ -64,6 +64,7 @@ from flbot.core.tz import (
 )
 from flbot.db import Database, order_from_row
 from flbot.engine.base import EngineBusy, EngineError, humanize
+from flbot.engine.chain import patience
 from flbot.engine.proposal import Assessment, assess_and_propose, suggest_days
 from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
@@ -241,6 +242,8 @@ KWORKS_GOING = (
 KWORKS_BY_BUTTON = (
     "Придумываю три кворка по твоей анкете — у каждого своя идея и своя обложка. Это пара минут."
 )
+# Говорит «до пяти минут» — столько в chain.PATIENT_WAIT_SEC: запрос по кнопке пережидает модель сам.
+MODEL_WAITING = "Модель сейчас перегружена — не нажимай больше: подожду и сделаю сам, это до пяти минут."
 KIND_TITLES = {
     "bot": "переписка с ботом",
     "landing": "сайт",
@@ -530,6 +533,11 @@ class BotApp:
         except Exception:  # noqa: BLE001 — пользователь мог заблокировать бота
             log.warning("не отправилось сообщение чату %s", chat_id, exc_info=True)
             return False
+
+    def waiting_for_model(self, chat_id: int):
+        """Для запроса по кнопке человека: перегрузку модели пережидать, а не отсылать «нажми ещё
+        раз»; о ожидании сказать один раз."""
+        return patience(lambda: self.say(chat_id, MODEL_WAITING))
 
     async def audience(self) -> list[int]:
         """Владелец и все одобренные пользователи."""
@@ -1378,7 +1386,10 @@ class BotApp:
             )
             return
         try:
-            drafted = await persona_from_story(self.pipeline.chain, text, await self.persona(chat_id))
+            async with self.waiting_for_model(chat_id):
+                drafted = await persona_from_story(
+                    self.pipeline.chain, text, await self.persona(chat_id)
+                )
         except EngineBusy:
             self._story[chat_id] = time.time()
             await message.answer(
@@ -1425,7 +1436,8 @@ class BotApp:
             return
         if not kworks:  # черновики кабинета услугами не считаются
             # На бирже пусто — и брать нечего: тогда бот делает кворки сам, а не отсылает к анкете.
-            await self.db.kv_set(f"{EXISTING_KV}:{chat_id}", [])
+            # Прежний список услуг не стирается: пустым кабинет мог получиться и из-за медленной
+            # страницы, а по этому списку новые кворки не повторяют то, что уже стоит на бирже.
             await self.kworks_from_nothing(chat_id)
             return
         # придумыватель кворков не должен повторять то, что уже стоит на бирже
@@ -1435,9 +1447,10 @@ class BotApp:
         self._tz_mode.pop(chat_id, None)
         self._story.pop(chat_id, None)
         try:
-            drafted = await persona_from_story(
-                self.pipeline.chain, as_story(kworks), await self.persona(chat_id)
-            )
+            async with self.waiting_for_model(chat_id):
+                drafted = await persona_from_story(
+                    self.pipeline.chain, as_story(kworks), await self.persona(chat_id)
+                )
         except EngineBusy:
             await self.say(
                 chat_id, "Кворки прочитал, но модель сейчас перегружена — нажми «📥 Взять с Kwork» позже."
@@ -2603,7 +2616,8 @@ class BotApp:
             await callback.answer("Сначала заполни анкету — кнопка «📝 Анкета»", show_alert=True)
             return
         await callback.answer("Готовлю отклик…")
-        result = await self.draft_for(order, chat_id, persona, redo=action == "redo")
+        async with self.waiting_for_model(chat_id):
+            result = await self.draft_for(order, chat_id, persona, redo=action == "redo")
         if isinstance(result, str):
             await self.say(chat_id, result)
             return
@@ -3385,7 +3399,8 @@ class BotApp:
             await callback.answer("Уже отправляю сам — сейчас пришлю отчёт", show_alert=True)
             return
         await callback.answer("Готовлю текст отклика…")
-        stored, problem = await self.draft_for_send(order, chat_id)
+        async with self.waiting_for_model(chat_id):
+            stored, problem = await self.draft_for_send(order, chat_id)
         if stored is None:
             await self.say(chat_id, problem or "Нет черновика — нажми «✍️ Написать отклик»")
             return
@@ -3524,13 +3539,13 @@ class BotApp:
         titles = [self.market_object(kind, item).title for item in items.values()]
         if kind is KW:  # …и от придуманных раньше, и от услуг, которые уже стоят на бирже
             titles += await self.kwork_known_titles(chat_id)
-            if not hint:  # без своей темы — следующая идея по анкете: конкретная тема даёт конкретный кворк
-                hint = await self.next_idea(chat_id, persona, titles)
         maker = draft_kwork if kind is KW else draft_sample
+        known = self.known_tools(chat_id)
         try:
-            made, problems = await maker(
-                self.pipeline.chain, persona.as_text(), titles, hint, self.known_tools(chat_id)
-            )
+            async with self.waiting_for_model(chat_id):
+                if kind is KW and not hint:  # без своей темы — следующая идея по анкете
+                    hint = await self.next_idea(chat_id, persona, titles)
+                made, problems = await maker(self.pipeline.chain, persona.as_text(), titles, hint, known)
         except EngineBusy:
             await self.say(
                 chat_id,
@@ -3546,6 +3561,8 @@ class BotApp:
             return False
         if kind is KW:
             await self.remember_title(chat_id, made.title)
+        # перечитать: пока ждали модель, человек мог убрать или поправить другую карточку
+        items = await self.market_items(kind, chat_id)
         items.pop(replace, None)
         if len(items) >= MARKET_LIMIT:  # самое старое уступает место новому
             for key, item in sorted(items.items(), key=lambda pair: pair[1].get("created", 0)):

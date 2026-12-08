@@ -14,11 +14,13 @@ from flbot.core.filters import FilterEngine, FilterRules
 from flbot.core.persona import save_persona
 from flbot.core.pipeline import OVERLOAD_NOTE, Pipeline
 from flbot.db import Database
+from flbot.engine import chain as chain_module
 from flbot.engine import openai_compat
 from flbot.engine.base import EngineBusy, EngineError, humanize
-from flbot.engine.chain import Chain
+from flbot.engine.chain import Chain, patience
 from flbot.executor import runner as runner_module
 from flbot.executor.runner import JobRunner, fake_message
+from flbot.platforms.browser import SendResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import JOB_RETRY_STEPS, job_wait_key
 from tests.test_bot_parts import GOOD_PARTS, GOOD_REPLY, PERSONA, MemoryDB, StubEngine, _order, stub_chain
@@ -232,6 +234,148 @@ async def test_real_breakdown_keeps_the_long_pause_and_the_plain_error():
     assert not chain.busy and chain.down_for.total_seconds() > 60
     with pytest.raises(EngineError, match="недоступна"):
         await chain.complete("система", "вопрос")
+
+
+# --- запрос по кнопке человека ---
+
+
+def quick_waits(monkeypatch) -> list[float]:
+    """Ожидание перегруженной модели в запросе по кнопке проходит мгновенно; паузы записываются."""
+    pauses: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr(chain_module, "_sleep", fake_sleep)
+    monkeypatch.setattr(chain_module, "MIN_INTERVAL", 0.0)
+    return pauses
+
+
+class SomedayEngine(StubEngine):
+    """Модель оживает с N-го запроса, до этого — «перегружена»."""
+
+    def __init__(self, busy: int, answer: object = "готово") -> None:
+        super().__init__(None)
+        self.busy, self.good = busy, answer
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        self.calls += 1
+        if self.calls <= self.busy:
+            raise EngineBusy("сервис модели перегружен")
+        return self.good if isinstance(self.good, str) else json.dumps(self.good, ensure_ascii=False)
+
+
+def person_chain(busy: int, answer: object = "готово") -> tuple[Chain, SomedayEngine]:
+    engine = SomedayEngine(busy, answer)
+    chain = Chain(Env(llm_api_key=""), timeout_sec=5)
+    chain.engines = [engine]
+    return chain, engine
+
+
+async def test_a_persons_request_waits_out_the_overload_and_gets_its_answer(monkeypatch):
+    pauses = quick_waits(monkeypatch)
+    notes: list[int] = []
+
+    async def note() -> None:
+        notes.append(1)
+
+    chain, engine = person_chain(busy=2)
+    async with patience(note):
+        assert await chain.complete("система", "вопрос") == "готово"
+        assert await chain.complete("система", "вопрос") == "готово"  # модель ожила — дальше без ожидания
+    assert engine.calls == 4 and pauses == [chain_module.PATIENT_STEP] * 2
+    assert notes == [1]  # о ожидании сказали один раз, а не перед каждой попыткой
+    assert not chain.busy  # ответ модели снял и общую паузу цепочки
+
+
+async def test_a_persons_request_waits_no_longer_than_five_minutes(monkeypatch):
+    pauses = quick_waits(monkeypatch)
+    chain, engine = person_chain(busy=1000)
+    async with patience():
+        with pytest.raises(EngineBusy):
+            await chain.complete("система", "вопрос")
+    assert sum(pauses) == chain_module.PATIENT_WAIT_SEC == 5 * 60
+    assert max(pauses) == chain_module.PATIENT_STEP and engine.calls == 11  # попытка каждые полминуты
+    with pytest.raises(EngineBusy):  # терпение не расходуется на фоновые запросы
+        await chain.complete("система", "вопрос")
+    assert sum(pauses) == chain_module.PATIENT_WAIT_SEC
+
+
+async def test_a_persons_request_is_not_held_by_the_chains_own_pause(monkeypatch):
+    """После перегрузки цепочка минуту не дёргает модель — но человек, нажавший кнопку, ждёт ответа."""
+    quick_waits(monkeypatch)
+    chain, engine = person_chain(busy=1)
+    with pytest.raises(EngineBusy):  # фоновый запрос: неудача — и минутная пауза для таких же
+        await chain.complete("система", "вопрос")
+    assert chain.busy and engine.calls == 1
+    async with patience():
+        assert await chain.complete("система", "вопрос") == "готово"  # человека не отсылают «ещё раз»
+    assert engine.calls == 2 and not chain.busy
+
+
+async def test_a_broken_model_is_not_waited_for_even_by_a_person(monkeypatch):
+    quick_waits(monkeypatch)
+    chain, engine = stub_chain(EngineError("ключ модели не подходит (LLM_API_KEY)"))
+    for _ in range(3):
+        chain._last_call = None
+        with pytest.raises(EngineError):
+            await chain.complete("система", "вопрос")
+    async with patience():
+        with pytest.raises(EngineError, match="недоступна"):
+            await chain.complete("система", "вопрос")
+    assert engine.calls == 3  # сломанный двигатель не терзают повторами
+
+
+async def test_draft_button_waits_for_the_model_instead_of_sending_the_person_away(tmp_path, monkeypatch):
+    """Журнал сервера: «черновик не написался … нажми ещё раз» — шесть раз за полчаса одному человеку."""
+    pauses = quick_waits(monkeypatch)
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        chain, engine = person_chain(2, GOOD_PARTS)
+        app = make_app(db, chain)
+        app.owner_id = 1
+        await save_persona(db, 1, PERSONA)
+        await db.add_orders([_order()])
+
+        await app.cb_draft(FakeCallback(1, "draft:kwork:1"))
+
+        assert engine.calls == 3 and pauses == [chain_module.PATIENT_STEP] * 2
+        assert app.bot.sent[0] == bot_module.MODEL_WAITING
+        assert app.bot.sent.count(bot_module.MODEL_WAITING) == 1  # не перед каждой попыткой
+        assert GOOD_REPLY[:40] in app.bot.sent[-1]  # карточка с откликом пришла — без новых нажатий
+        assert "пяти минут" in bot_module.MODEL_WAITING  # обещание сходится с chain.PATIENT_WAIT_SEC
+    finally:
+        await db.close()
+
+
+async def test_send_button_waits_for_the_model_to_write_the_reply(tmp_path, monkeypatch):
+    """«📤» на карточке без черновика: текст пишет модель, и перегрузка не должна останавливать отправку."""
+    pauses = quick_waits(monkeypatch)
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        chain, engine = person_chain(2, GOOD_PARTS)
+        app = make_app(db, chain)
+        app.owner_id = 1
+        await save_persona(db, 1, PERSONA)
+        await db.add_orders([_order()])
+        await db.kv_set("sessions:1", {"kwork": True})
+        # первым откликом человек уже пользовался — значит, отправка в одно касание
+        await db.kv_set("send_ok:1", True)
+        sent: list[tuple[int, str, str]] = []
+
+        async def send(chat_id, order, text):
+            sent.append((chat_id, order.external_id, text))
+            return SendResult(True, "ок")
+
+        monkeypatch.setattr(app, "send_offer", send)
+
+        await app.cb_send(FakeCallback(1, "send:kwork:1"))
+
+        assert engine.calls == 3 and pauses == [chain_module.PATIENT_STEP] * 2
+        assert len(sent) == 1 and GOOD_REPLY[:40] in sent[0][2]
+        assert app.bot.sent.count(bot_module.MODEL_WAITING) == 1
+    finally:
+        await db.close()
 
 
 # --- исполнитель ---

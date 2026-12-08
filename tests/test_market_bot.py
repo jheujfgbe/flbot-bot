@@ -13,12 +13,13 @@ from flbot.core.persona import Persona, save_persona
 from flbot.core.pipeline import Pipeline
 from flbot.db import Database
 from flbot.engine.base import EngineBusy
-from flbot.engine.chain import Chain
+from flbot.engine.chain import PATIENT_STEP, PATIENT_WAIT_SEC, Chain
 from flbot.market.drafts import KworkDraft
 from flbot.market.publisher import PublishResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_market import ANSWER, SAMPLE, Scripted
+from tests.test_model_patience import quick_waits
 from tests.test_tz_files import TOKEN, Click, FakeBot, Note, callbacks
 
 SETTINGS_PATH = ROOT / "config" / "settings.yaml"
@@ -412,10 +413,63 @@ async def test_three_kworks_button_without_a_questionnaire_only_explains(tmp_pat
 
 
 async def test_three_kworks_stop_at_the_first_model_failure(tmp_path, monkeypatch):
+    pauses = quick_waits(monkeypatch)  # перегрузку пережидают, но не вечно: человек ждёт
     app, db, _engine = await market_app(tmp_path, monkeypatch, [IDEAS, ANSWER, EngineBusy("перегрузка")])
     await app.cb_market(Click(1, "kw:batch"))
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 1  # первый успел, на втором модель сорвалась
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 1  # первый успел, второго модель так и не дала
+    assert sum(pauses) == PATIENT_WAIT_SEC and app.bot.sent.count(bot_module.MODEL_WAITING) == 1
     assert "Модель сейчас перегружена" in app.bot.sent[-2] and "1 кворок ждёт решения" in app.bot.sent[-1]
+
+
+class Flaky(ByPrompt):
+    """Как настоящая модель в часы перегрузки: на перечисленные по счёту запросы — «перегружена»."""
+
+    def __init__(self, busy_at: list[int]) -> None:
+        super().__init__()
+        self.busy_at = busy_at
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        if self.calls + 1 in self.busy_at:
+            self.calls += 1
+            self.prompts.append(user)
+            raise EngineBusy("сервис модели перегружен")
+        return await super().complete(system, user, timeout_sec=timeout_sec)
+
+
+async def test_kworks_wait_out_the_overloaded_model_and_the_person_presses_nothing(tmp_path, monkeypatch):
+    """Журнал сервера: идея придумалась, а на кворке — «лимит запросов», и человек ушёл с пустыми руками."""
+    pauses = quick_waits(monkeypatch)
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = Flaky(busy_at=[3])  # идеи и первый кворк — сразу, второй — со второй попытки
+    app.pipeline.chain.engines = [engine]
+    await app.cb_market(Click(1, "kw:batch"))
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 3 and len(app.bot.photos) == 3
+    assert pauses == [PATIENT_STEP] and app.bot.sent.count(bot_module.MODEL_WAITING) == 1
+    assert "3 кворка ждут решения" in app.bot.sent[-1] and "не получилось" not in "".join(app.bot.sent)
+
+
+async def test_a_card_dropped_while_the_model_was_busy_stays_dropped(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+    await app.cb_market(Click(1, "kw:new"))
+    dropped = await stored_id(db)
+    held, entered = asyncio.Event(), asyncio.Event()
+    answer = engine.complete
+
+    async def holding(system: str, user: str, *, timeout_sec: int = 90) -> str:
+        entered.set()
+        await held.wait()  # модель думает — минуты, если перегружена
+        return await answer(system, user, timeout_sec=timeout_sec)
+
+    engine.complete = holding
+    making = asyncio.create_task(app.cb_market(Click(1, "kw:new")))
+    await entered.wait()
+    await app.cb_market(Click(1, f"kw:drop:{dropped}"))  # человек убрал карточку, не дожидаясь
+    held.set()
+    await making
+    drafts = await db.kv_get("kwork_drafts:1", {})
+    assert dropped not in drafts and len(drafts) == 1  # убранное не воскресло вместе с новым
 
 
 async def test_second_press_while_three_kworks_are_being_made_starts_no_second_batch(tmp_path, monkeypatch):

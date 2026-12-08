@@ -7,12 +7,20 @@
 Перегруженная бесплатная модель — не поломка: после такого сбоя цепочка делает короткую
 паузу (заказы едут дальше, без черновиков) и пробует снова. Когда двигатель падает подряд
 несколько раз по-настоящему, пауза длинная — чтобы не долбить API на каждом заказе.
+
+Запрос по кнопке человека — другой случай: он ждёт результата, а не совета нажать ещё раз.
+Внутри `patience(...)` такие запросы пережидают перегрузку сами и общую паузу цепочки
+не слушаются.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +34,33 @@ FAILURES_BEFORE_PAUSE = 3
 PAUSE_AFTER_FAILURES = timedelta(minutes=10)
 BUSY_PAUSE = timedelta(seconds=60)  # перегрузка проходит быстро: длинная пауза тут ни к чему
 MIN_INTERVAL = 2.0  # секунд между началами двух запросов
+PATIENT_WAIT_SEC = 300.0  # сколько запрос по кнопке человека пережидает перегруженную модель
+PATIENT_STEP = 30.0  # пауза между попытками, пока модель перегружена
+_sleep = asyncio.sleep  # ожидание перегрузки; тесты подменяют
+
+
+@dataclass
+class Patience:
+    """Запрос по кнопке человека: перегрузку пережидают, а не отсылают «нажми ещё раз»."""
+
+    budget: float = PATIENT_WAIT_SEC
+    on_wait: Callable[[], Awaitable[None]] | None = None  # сказать один раз, что бот ждёт модель
+    said: bool = False
+
+
+_patient: ContextVar[Patience | None] = ContextVar("flbot_patient", default=None)
+
+
+@asynccontextmanager
+async def patience(on_wait: Callable[[], Awaitable[None]] | None = None) -> AsyncIterator[None]:
+    """Запросы к модели внутри блока — по кнопке человека: перегрузку они пережидают, а не
+    отсылают «нажми ещё раз», и общую паузу цепочки не слушаются — человек ждёт результата.
+    on_wait — сказать один раз, что бот ждёт модель."""
+    token = _patient.set(Patience(on_wait=on_wait))
+    try:
+        yield
+    finally:
+        _patient.reset(token)
 
 
 def parse_models(env: Env) -> list[str]:
@@ -101,12 +136,35 @@ class Chain:
         """Полный запрос (для агента с инструментами). Возвращает сообщение модели:
         поле content с текстом и/или tool_calls со списком вызовов.
 
-        Модель не ответила — EngineError; перегружена (пройдёт само) — EngineBusy.
+        Модель не ответила — EngineError; перегружена (пройдёт само) — EngineBusy. Внутри
+        `patience` перегрузку пережидают — по PATIENT_STEP секунд, до PATIENT_WAIT_SEC.
         """
+        patient = _patient.get()
+        if patient is None:
+            return await self._chat(messages, tools)
+        waited = 0.0
+        while True:
+            try:
+                return await self._chat(messages, tools, insist=True)
+            except EngineBusy:
+                if waited >= patient.budget:
+                    raise
+                if not patient.said:
+                    patient.said = True
+                    if patient.on_wait is not None:
+                        await patient.on_wait()
+                nap = min(PATIENT_STEP, patient.budget - waited)
+                await _sleep(nap)
+                waited += nap
+
+    async def _chat(self, messages: list[dict], tools: list[dict] | None, *, insist: bool = False) -> Any:
+        """Сам запрос. insist — не считаться с общей паузой после перегрузки: человек ждёт."""
         if self.down_for is not None:
             if self._down_kind == "busy":
-                raise EngineBusy("модель перегружена, попробуй через пару минут")
-            raise EngineError(f"модель недоступна до {self._down_until:%H:%M}")
+                if not insist:
+                    raise EngineBusy("модель перегружена, попробуй через пару минут")
+            else:
+                raise EngineError(f"модель недоступна до {self._down_until:%H:%M}")
 
         async with self._call_lock:
             if self._last_call is not None:

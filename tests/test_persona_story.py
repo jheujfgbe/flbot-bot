@@ -9,9 +9,11 @@ from flbot.core.persona_story import merge_story, persona_from_story, story_miss
 from flbot.core.pipeline import Pipeline
 from flbot.db import Database
 from flbot.engine.base import EngineBusy
+from flbot.engine.chain import PATIENT_STEP, PATIENT_WAIT_SEC
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_bot_parts import _order, stub_chain
+from tests.test_model_patience import SomedayEngine, quick_waits
 from tests.test_tz_files import TOKEN, Click, FakeBot, Note, callbacks
 
 SETTINGS_PATH = ROOT / "config" / "settings.yaml"
@@ -129,21 +131,28 @@ async def test_questions_after_the_story_show_its_answers_as_current(tmp_path, m
 
 
 async def test_short_story_is_asked_to_be_longer_and_busy_model_keeps_the_mode(tmp_path, monkeypatch):
+    pauses = quick_waits(monkeypatch)
     app, db, engine = await make(tmp_path, monkeypatch, ANSWER)
     try:
         await app.cmd_persona(Note(1, ""))
         short = Note(1, "Саня, боты")
         await app.on_text(short)
         assert "слишком коротко" in short.answers[0] and app.story_active(1)
+
+        # перегрузка затянулась: пять минут ожидания — и рассказ никуда не делся
         engine.answer = EngineBusy("сервис модели перегружен")
         busy = Note(1, STORY)
         await app.on_text(busy)
         assert "перегружена" in busy.answers[0] and app.story_active(1)
-        engine.answer = ANSWER
-        app.pipeline.chain._down_until = app.pipeline.chain._down_kind = None  # минутная пауза прошла
+        assert sum(pauses) == PATIENT_WAIT_SEC and app.bot.sent.count(bot_module.MODEL_WAITING) == 1
+
+        # модель перегружена один раз: бот пережидает сам — рассказ присылать заново не нужно
+        app.pipeline.chain.engines = [SomedayEngine(1, ANSWER)]
         told = Note(1, STORY)
         await app.on_text(told)
         assert "Вот что получилось" in told.answers[0] and not app.story_active(1)  # рассказ принят
+        assert sum(pauses) == PATIENT_WAIT_SEC + PATIENT_STEP
+        assert app.bot.sent.count(bot_module.MODEL_WAITING) == 2  # по одному сообщению на каждый рассказ
     finally:
         await db.close()
 

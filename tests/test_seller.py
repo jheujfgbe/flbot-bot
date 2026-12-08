@@ -6,12 +6,15 @@ from __future__ import annotations
 import json
 
 from flbot.core.persona import load_persona
+from flbot.engine.base import EngineBusy
+from flbot.engine.chain import PATIENT_STEP
 from flbot.market import seller
 from flbot.market.seller import SellerKwork, as_story, parse_groups
 from flbot.telegram import bot as bot_module
 from flbot.telegram.keyboards import persona_keyboard
 from tests.test_market import Scripted
 from tests.test_market_bot import ByPrompt, market_app
+from tests.test_model_patience import quick_waits
 from tests.test_tz_files import Click, Note
 
 RAW = json.dumps(
@@ -248,8 +251,36 @@ async def test_no_kworks_on_kwork_and_the_bot_makes_them_itself(tmp_path, monkey
     assert app.bot.sent[0] == bot_module.KWORKS_ANNOUNCE and len(app.bot.photos) == 3
     assert "Готово: 3 кворка ждут решения" in app.bot.sent[-1]
     assert len(set(engine.kwork_hints)) == 3  # каждый на свою идею, а не три копии
-    assert await db.kv_get(f"{seller.EXISTING_KV}:1") == []  # на бирже пусто — нечего не повторять
     assert (await load_persona(db, 1)).as_text() == before  # анкету бот не трогал
+
+
+async def test_an_empty_read_does_not_erase_the_services_remembered_earlier(tmp_path, monkeypatch):
+    """Кабинет мог прочитаться пустым из-за медленной страницы — прежние услуги остаются в памяти,
+    и придуманные кворки их не повторяют."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+    await db.kv_set(f"{seller.EXISTING_KV}:1", ["Боты для соц сетей"])
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # кворки бот всё равно делает сам
+    assert await db.kv_get(f"{seller.EXISTING_KV}:1") == ["Боты для соц сетей"]
+    asked = [prompt for prompt in engine.prompts if "Придумай один кворк" in prompt]
+    assert len(asked) == 3 and all("— Боты для соц сетей" in prompt for prompt in asked)
+
+
+async def test_persona_from_kwork_waits_out_the_overloaded_model(tmp_path, monkeypatch):
+    pauses = quick_waits(monkeypatch)
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader(KWORKS))
+    app.pipeline.chain.engines = [Scripted([EngineBusy("перегрузка"), ANSWER])]
+
+    await app.cb_persona(Click(1, "pers:kwork"))
+
+    assert pauses == [PATIENT_STEP] and app.bot.sent[:-1] == [bot_module.MODEL_WAITING]
+    assert "Прочитал твои кворки на Kwork" in app.bot.sent[-1]  # «нажми позже» не прозвучало
 
 
 class StoryThenKworks(ByPrompt):
