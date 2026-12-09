@@ -95,6 +95,7 @@ class WorkzillaAdapter(PlatformAdapter):
         super().__init__(http)
         self.profile_dir = profile_dir
         self.token = token  # им открываются файлы сессий пользователей
+        self.owner_id: int | None = None  # чьим входом читается лента: только владельца бота
 
     async def fetch_orders(self) -> list[Order]:
         rows = await asyncio.to_thread(self._fetch_sync)
@@ -103,9 +104,13 @@ class WorkzillaAdapter(PlatformAdapter):
 
     @contextmanager
     def _context(self, playwright):
-        """Лента видна вошедшим: берём свежий файл сессии любого пользователя, а нет его —
-        профиль компьютера (только Windows: профиль на сервер не переносится)."""
-        session = session_store.latest(self.id, self.token)
+        """Лента видна вошедшим: берём вход самого владельца бота, а нет его — профиль
+        компьютера (только Windows: профиль на сервер не переносится).
+
+        Входом пользователя его не читаем: лента у вошедшего личная, и чужой аккаунт бот
+        открывает только для дел этого человека — отклика, чатов, кабинета.
+        """
+        session = session_store.read(self.id, self.owner_id, self.token)
         if session is not None:
             with session_window(playwright, session) as context:
                 yield context

@@ -538,6 +538,31 @@ def test_failure_reasons_are_short_and_hide_addresses():
     assert "Call log" not in kc._head(error("x\nCall log:\n  - hidden"))
 
 
+def test_offers_are_read_once_the_list_stops_growing(monkeypatch):
+    """В момент готовности данных на странице бывает один отклик, а через мгновение — все:
+    читать надо не первый взгляд."""
+    lengths = iter([1, 4, 12, 12])
+    waits: list[int] = []
+    every = [
+        {"wantId": str(number), "status": "active", "want": {"id": str(number), "name": f"Заказ {number}"}}
+        for number in range(12)
+    ]
+
+    class Page:
+        def wait_for_function(self, js, timeout=None):
+            return True
+
+        def evaluate(self, js):
+            return next(lengths) if js == kc._OFFERS_LEN_JS else every
+
+        def wait_for_timeout(self, ms):
+            waits.append(ms)
+
+    monkeypatch.setattr(kc, "_counters", lambda page: {"lastPage": 1})
+    offers = kc.read_offers(Page(), deep=False)
+    assert len(offers) == 12 and waits == [300, 300, 300]  # список вырос — ждём, пока не замрёт
+
+
 def test_cabinet_page_opens_before_it_is_fully_loaded_and_a_lost_login_is_seen():
     opened: dict = {}
 

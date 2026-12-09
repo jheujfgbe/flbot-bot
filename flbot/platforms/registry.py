@@ -80,6 +80,12 @@ class Registry:
         ):
             self.statuses[adapter.id] = PlatformStatus(adapter)
 
+    def set_owner(self, chat_id: int | None) -> None:
+        """Кто владелец бота — тем входом биржа с общей лентой (Workzilla) её и читает."""
+        for status in self.statuses.values():
+            if hasattr(status.adapter, "owner_id"):
+                status.adapter.owner_id = chat_id
+
     async def fetch_orders(self, quick: bool = False) -> list[Order]:
         """Заказы со всех бирж, которые сейчас в строю. Упавшая биржа получает паузу.
 

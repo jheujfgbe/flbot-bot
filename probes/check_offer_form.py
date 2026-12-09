@@ -7,14 +7,15 @@
 название, если поле есть). Кнопку «Предложить» скрипт не нажимает никогда: после заполнения
 страница просто закрывается, отклик никуда не уходит.
 
-Вход на Kwork — из последнего сохранения состояния сервера (ветка state); токен читается из
-.env и никуда не выводится. Снимки заполненных форм — во временной папке flbot_check/form.
+Вход на Kwork — вход владельца из последнего сохранения состояния сервера (ветка state); токен
+читается из .env и никуда не выводится. Снимки заполненных форм — во временной папке flbot_check/form.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -65,7 +66,11 @@ def _token() -> str:
 
 
 def live_session() -> dict | None:
-    """Самый свежий вход на Kwork из сохранения сервера — в памяти, без копий на диске."""
+    """Вход владельца на Kwork из сохранения сервера — в памяти, без копий на диске.
+
+    Только владельца: в состоянии лежат и входы других людей, пользующихся ботом, — их аккаунт
+    бот открывает лишь для их собственных дел, а не для проб хозяина.
+    """
     token = _token()
     subprocess.run(
         ["git", "-C", str(ROOT), "fetch", "--quiet", "--depth=1", "origin", STATE_BRANCH],
@@ -75,14 +80,26 @@ def live_session() -> dict | None:
     packed = subprocess.run(
         ["git", "-C", str(ROOT), "show", "FETCH_HEAD:state.bin"], capture_output=True, check=True
     ).stdout
-    newest = None
+    owner = ""
+    files: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(vault.unseal(packed, token)), mode="r:gz") as archive:
         for member in archive.getmembers():
-            if member.name.startswith("data/sessions/kwork-") and member.name.endswith(".flbot"):
-                session = session_store.parse(archive.extractfile(member).read(), token)
-                if session is not None and (newest is None or session["saved_at"] > newest["saved_at"]):
-                    newest = session
-    return newest
+            name = member.name.rsplit("/", 1)[-1]
+            if member.name.startswith("data/sessions/kwork-") and name.endswith(".flbot"):
+                who = name.removesuffix(".flbot").removeprefix("kwork-")
+                files[who] = archive.extractfile(member).read()
+            elif member.name == "data/flbot.db":
+                with tempfile.TemporaryDirectory(prefix="flbot-owner-") as folder:
+                    copy = Path(folder) / "bot.db"
+                    copy.write_bytes(archive.extractfile(member).read())
+                    conn = sqlite3.connect(copy)
+                    try:
+                        rows = conn.execute("SELECT value FROM kv WHERE key = 'owner_chat_id'").fetchall()
+                    finally:
+                        conn.close()
+                owner = str(rows[0][0]).strip('"') if rows else ""
+    raw = files.get(owner)
+    return session_store.parse(raw, token) if raw else None
 
 
 def _context(launched, session: dict):

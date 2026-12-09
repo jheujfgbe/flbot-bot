@@ -4513,6 +4513,7 @@ class BotApp(CabinetMixin):
     async def run(self, registry, poll_interval_sec: int, poll_jitter_sec: int) -> None:
         self.registry = registry
         self.owner_id = await self.db.kv_get(OWNER_KEY)
+        self.registry.set_owner(self.owner_id)  # чей вход годится для общих лент бирж
         await self.restore_state()
         await self.adopt_legacy_persona()
         me = await self.bot.get_me()

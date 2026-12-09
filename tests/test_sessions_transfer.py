@@ -224,6 +224,42 @@ def test_latest_session_feeds_shared_reading(tmp_path, monkeypatch):
     assert session_store.latest("workzilla", TOKEN)["chat_id"] == 5
 
 
+def test_shared_feed_is_read_with_the_owners_session_only(tmp_path, monkeypatch):
+    """Лента Workzilla общая — читать её можно только входом владельца: вход пользователя бот
+    открывает лишь для его собственных дел (отклик, чаты, кабинет), а не для всех подряд."""
+    from contextlib import contextmanager
+
+    import pytest
+
+    from flbot.platforms import workzilla
+    from flbot.platforms.base import PlatformError
+    from flbot.platforms.http_utils import HttpClient
+    from flbot.platforms.registry import Registry
+
+    use_test_key(monkeypatch)
+    monkeypatch.setattr(session_store, "SESSION_DIR", tmp_path / "sessions")
+    session_store.save("workzilla", 5, {"cookies": [], "origins": []}, "user")
+    session_store.save("workzilla", 1, {"cookies": [], "origins": []}, "owner")
+    seen: list[str] = []
+
+    @contextmanager
+    def window(playwright, session):
+        seen.append(session["user_agent"])
+        yield object()
+
+    monkeypatch.setattr(workzilla, "session_window", window)
+    monkeypatch.setattr(workzilla, "ON_WINDOWS", False)
+    registry = Registry(HttpClient(), workzilla_profile=tmp_path / "profile", workzilla_token=TOKEN)
+    adapter = registry.statuses["workzilla"].adapter
+    with pytest.raises(PlatformError):  # владелец ещё не известен — ничьим входом не читаем
+        with adapter._context(None):
+            pass
+    registry.set_owner(1)
+    with adapter._context(None):
+        pass
+    assert seen == ["owner"]  # вход пользователя свежее, но лента для всех — не его дело
+
+
 # --- состояние: зашифрованный архив на ветке ---
 
 

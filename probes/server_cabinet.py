@@ -1,13 +1,14 @@
 """Чем отвечает Kwork чтению кабинета с этой машины — диагноз без единой отправки.
 
     python -m probes.server_cabinet          # на сервере: после восстановления состояния
-    python -m probes.server_cabinet --live   # на компьютере: вход — самый свежий из ветки state
+    python -m probes.server_cabinet --live   # на компьютере: вход владельца из ветки state
 
 Открывает вход владельца так же, как бот, на нескольких страницах биржи — каталог, настройки,
 «Мои отклики», «Чат» — и печатает, что из этого вышло: открылась ли страница, какой статус
-ответа, её путь без параметров, на месте ли данные. Затем — настоящий код бота целиком.
-В выводе только диагноз: без cookies, имён заказчиков и идентификаторов. Ничего не отправляет
-и ничего не сохраняет. Журнал публичного репозитория читают все — это здесь учтено.
+ответа, её путь без параметров, на месте ли данные и как наполняется список откликов. Затем —
+настоящий код бота целиком. В выводе только диагноз: без cookies, имён заказчиков и
+идентификаторов. Ничего не отправляет и ничего не сохраняет. Журнал публичного репозитория
+читают все — это здесь учтено.
 """
 
 from __future__ import annotations
@@ -114,6 +115,14 @@ class Live:
             browser.close()
 
 
+def _offers(page) -> int:
+    """Сколько откликов в данных страницы прямо сейчас; -1 — страница не ответила."""
+    try:
+        return int(page.evaluate(kc._OFFERS_LEN_JS))
+    except Exception:  # noqa: BLE001 — страница перерисовывается
+        return -1
+
+
 def visit(sessions, chat_id: int, label: str, url: str, ready: str, *, wait_until: str) -> None:
     """Одна страница во свежем браузере — тем же способом, каким её открывает бот."""
     from playwright.sync_api import sync_playwright
@@ -147,15 +156,18 @@ def visit(sessions, chat_id: int, label: str, url: str, ready: str, *, wait_unti
             data = "данные на месте"
         except Exception as exc:  # noqa: BLE001
             data = f"данных нет ({exc.__class__.__name__})"
+        growth = [_offers(page)]  # сколько откликов в данных в момент готовности
+        for pause in (300, 700):  # и через 0,3 и 1 с: список наполняется не одним махом
+            page.wait_for_timeout(pause)
+            growth.append(_offers(page))
         seconds = time.monotonic() - started
         state = page.evaluate(
-            "() => ({ready: document.readyState, name: (window.stateData || {}).pageName || '',"
-            " offers: ((window.stateData || {}).offers || []).length})"
+            "() => ({ready: document.readyState, name: (window.stateData || {}).pageName || ''})"
         )
         print(
-            f"{label} [{wait_until}]: {outcome} · {data} · {seconds:.0f} с · путь {path_of(page.url)}"
+            f"{label} [{wait_until}]: {outcome} · {data} · {seconds:.1f} с · путь {path_of(page.url)}"
             f" · документ {documents} · страница «{state['ready']}» · pageName «{state['name']}»"
-            f" · откликов в данных {state['offers']}",
+            f" · откликов в данных {' → '.join(map(str, growth))}",
             flush=True,
         )
         try:

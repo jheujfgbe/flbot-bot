@@ -347,6 +347,24 @@ _CONVERSATION_READY = """
 """
 
 
+_OFFERS_LEN_JS = "() => (((window.stateData || {}).offers) || []).length"
+
+
+def _settle(page) -> None:
+    """Подождать, пока список откликов перестанет расти: Kwork наполняет его не одним махом —
+    бывает, что в момент готовности данных на странице один отклик, а через мгновение все."""
+    last = None
+    for _ in range(6):
+        try:
+            length = page.evaluate(_OFFERS_LEN_JS)
+        except Exception:  # noqa: BLE001 — страница перерисовывается
+            length = None
+        if length is not None and length == last:
+            return
+        last = length
+        page.wait_for_timeout(300)
+
+
 def read_offers(page, deep: bool = True) -> list[OfferState]:
     """«Мои отклики» продавца, чей вход открыт в этом окне, — свежие первыми.
 
@@ -354,11 +372,13 @@ def read_offers(page, deep: bool = True) -> list[OfferState]:
     в светлом круге хватает первой: на ней самые свежие отклики, с ними и происходят события.
     """
     page.wait_for_function(_OFFERS_READY, timeout=25_000)
+    _settle(page)
     offers = [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
     pages = min(_int(_counters(page).get("lastPage")), OFFERS_PAGES) if deep else 1
     for number in range(2, pages + 1):
         page.goto(f"{OFFERS_URL}?page={number}", wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_function(_OFFERS_READY, timeout=25_000)
+        _settle(page)
         offers += [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
     return offers
 
