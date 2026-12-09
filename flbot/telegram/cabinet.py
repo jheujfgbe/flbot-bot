@@ -62,6 +62,8 @@ CABINET_PEOPLE = 6  # сколько кабинетов читать за оди
 CABINET_FIRST_SEC = 40  # после запуска первый круг по кабинетам — не сразу вместе со сканом
 CABINET_GAP_SEC = 240  # между кругами: заказчик не ждёт ответа дольше нескольких минут
 CABINET_DEEP_EVERY = 5  # каждый пятый круг — полный: все страницы откликов и список чатов
+CABINET_REMIND_EVERY = 15  # столько кругов подряд не читается (около часа) — напомнить владельцу
+CABINET_NAG_EVERY = 45  # столько кругов (около трёх часов) — напомнить самому человеку
 HISTORY = 12  # сколько последних сообщений переписки видит модель
 OWN_TTL_SEC = 30 * 60  # режим «своими словами» гаснет, если человек пропал на полчаса
 ARCHIVE_MAX = 25 * 1024 * 1024  # архив заказчику больше — слишком велик для вложения в чат
@@ -97,6 +99,13 @@ def _clip(text: str, limit: int) -> str:
     room = text[: limit + 1]
     cut = max(room.rfind("\n"), room.rfind(". "))
     return (room[:cut] if cut > limit // 2 else room[:limit]).rstrip() + "…"
+
+
+def _rounds(count: int) -> str:
+    """«1 круг», «2 круга», «5 кругов» — сколько подряд кабинет не читался."""
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} круг"
+    return f"{count} {'круга' if count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14} else 'кругов'}"
 
 
 async def write_chat_reply(chain, persona: str, offer: OfferState | None, history: list[ChatMessage]) -> str:
@@ -166,7 +175,9 @@ class CabinetMixin:
         self._chat_inbox: dict[tuple[int, str], dict] = {}  # … → отклик и переписка, на которые отвечают
         self._chat_own: dict[int, tuple[str, float]] = {}  # чат → (заказчик, когда): ждёт своих слов
         self._chat_pending: dict[int, dict] = {}  # чат → набранное в чате Kwork, ждёт «✅»
-        self._cabinet_error: dict[int, str] = {}  # чат → ошибка, о которой уже рассказали
+        self._cabinet_fails: dict[int, int] = {}  # чат → сколько кругов подряд кабинет не читается
+        self._cabinet_told: dict[int, tuple[str, int]] = {}  # … → (о чём рассказали, каким был круг)
+        self._cabinet_warned: dict[int, tuple[str, int]] = {}  # … → (о чём предупредили его самого, круг)
         self._delivering: set[int] = set()  # чаты, у которых работа уходит заказчику прямо сейчас
         self._cabinet_round = 0  # каким по счёту был круг по кабинетам
 
@@ -226,32 +237,66 @@ class CabinetMixin:
         лишь при непрочитанных; так аккаунт на бирже дёргается вчетверо реже."""
         cabinet = await read_cabinet(self.sessions, chat_id, deep=deep)
         if cabinet.error:
-            if self._cabinet_error.get(chat_id) != cabinet.error:  # о каждой поломке — один раз
-                whose = (
-                    "твой кабинет Kwork"
-                    if chat_id == self.owner_id
-                    else f"кабинет Kwork пользователя {chat_id}"
-                )
-                if problems is not None:
-                    problems.append((whose, cabinet.error))
-                if AUTH_LOST in cabinet.error:
-                    await self.say(
-                        chat_id,
-                        "🔒 Вход на Kwork перестал работать — передай его заново в панели «🌐 Биржи».",
-                    )
-            self._cabinet_error[chat_id] = cabinet.error
+            await self.cabinet_failed(chat_id, cabinet.error, problems)
             # Не прочиталась половина (например, только чаты) — вторая всё равно считается.
             if cabinet.offers:
                 await self.track_offers(chat_id, cabinet.offers)
             if cabinet.chats and cabinet.actor_id:
                 await self.track_chats(chat_id, cabinet.chats, cabinet.actor_id)
             return
-        self._cabinet_error.pop(chat_id, None)
+        await self.cabinet_recovered(chat_id)
         if await self.db.kv_get(f"{OFFERS_KV}:{chat_id}") is None:
             await self.db.kv_set(f"{OFFERS_KV}:{chat_id}", {})  # с пустым кабинетом — тоже один раз
             await self.say(chat_id, CABINET_HELLO)  # человек должен знать, что вход читает и кабинет
         await self.track_offers(chat_id, cabinet.offers)
         await self.track_chats(chat_id, cabinet.chats, cabinet.actor_id)
+
+    async def cabinet_failed(self, chat_id: int, error: str, problems: list | None) -> None:
+        """Кабинет не читается (само чтение уже пробовало трижды): счёт кругов, владельцу — сводка.
+
+        О каждой поломке — один раз, а затянувшуюся — напоминать: иначе единственное сообщение о
+        поломке на всю ночь легко принять за случайность. Самому человеку — о потерянном входе
+        сразу (он один может его вернуть), о прочем — когда не читается второй круг подряд:
+        единичный сбой бот пережидает сам, тревожить человека рано.
+        """
+        fails = self._cabinet_fails.get(chat_id, 0) + 1
+        self._cabinet_fails[chat_id] = fails
+        lost = AUTH_LOST in error
+        mine = chat_id == self.owner_id
+        told = self._cabinet_told.get(chat_id)
+        if told is None or told[0] != error or fails % CABINET_REMIND_EVERY == 0:
+            self._cabinet_told[chat_id] = (error, fails)
+            if problems is not None:
+                whose = "твой кабинет Kwork" if mine else f"кабинет Kwork пользователя {chat_id}"
+                streak = f" — не читается {_rounds(fails)} подряд" if fails > 1 else ""
+                problems.append((whose, error + streak))
+        if lost:
+            if fails == 1 or fails % CABINET_NAG_EVERY == 0:
+                await self.say(
+                    chat_id,
+                    "🔒 Вход на Kwork перестал работать — передай его заново в панели «🌐 Биржи».",
+                )
+        elif not mine and fails >= 2:
+            warned = self._cabinet_warned.get(chat_id)
+            if warned is None or warned[0] != error or fails % CABINET_NAG_EVERY == 0:
+                self._cabinet_warned[chat_id] = (error, fails)
+                await self.say(
+                    chat_id,
+                    "⚠️ <b>Кабинет Kwork пока не читается</b> — сообщения заказчиков могут прийти "
+                    "с опозданием. От тебя ничего не нужно: бот пробует сам и напишет, когда получится.",
+                )
+
+    async def cabinet_recovered(self, chat_id: int) -> None:
+        """Снова читается: тем, кто знал о поломке, — короткая весть, что всё прошло."""
+        fails = self._cabinet_fails.pop(chat_id, None)
+        self._cabinet_told.pop(chat_id, None)
+        warned = self._cabinet_warned.pop(chat_id, None) is not None
+        if fails is None or fails < 2:
+            return  # единичный сбой: о нём знал только владелец и не ждал продолжения
+        if warned:
+            await self.say(chat_id, "✅ Кабинет Kwork снова читается.")
+        whose = "" if chat_id == self.owner_id else f" пользователя {chat_id}"
+        await self.say(self.owner_id, f"✅ Кабинет Kwork{whose} снова читается.")
 
     # --- отклики ---
 

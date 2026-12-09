@@ -6,7 +6,12 @@ name: cabinet-check
 # печатает диагноз. Запуск — кнопка Run workflow.
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      load:
+        description: "Заодно читать кабинет под одновременным обходом каталога — как в работающем боте"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -37,4 +42,5 @@ jobs:
       - name: Прочитать кабинет Kwork (только чтение)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: python -m probes.server_cabinet
+          LOAD: ${{ inputs.load }}
+        run: python -m probes.server_cabinet ${{ inputs.load == true && '--load' || '' }}

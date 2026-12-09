@@ -15,6 +15,7 @@ Kwork вкладывает всё нужное в сами страницы: «�
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from contextlib import ExitStack
@@ -36,6 +37,8 @@ from flbot.platforms.browser import (
     _type_text,
 )
 from flbot.platforms.kwork import CATEGORY_TITLES, FILE_MAX_BYTES, _published
+
+log = logging.getLogger(__name__)
 
 OFFERS_URL = "https://kwork.ru/offers"
 INBOX_URL = "https://kwork.ru/inbox"
@@ -298,6 +301,8 @@ _COUNTERS_JS = (
     " orders: s.workerActiveOrdersCount, unread: s.unreadDialogCount}; }"
 )
 OFFERS_PAGES = 3  # сколько страниц «Моих откликов» читать: по 12 откликов на странице, свежие первыми
+CABINET_TRIES = 3  # заходов на кабинет: моргнувшая сеть и защита биржи редко повторяются
+CABINET_RETRY_SEC = (4, 12)  # паузы перед повторными заходами
 
 
 def _counters(page) -> dict:
@@ -414,6 +419,31 @@ def download(context, url: str, limit: int = FILE_MAX_BYTES) -> bytes | None:
 # --- работа с входом конкретного человека ---
 
 
+def _head(exc: Exception) -> str:
+    """Первая строка ошибки браузера — без внутренних вызовов, а адреса страниц только путём:
+    журнал сервера публичный, имена заказчиков и параметры адресов ему не нужны."""
+    head = re.sub(r"\s+", " ", str(exc) or "").strip().split("Call log")[0].strip()
+    head = re.sub(r"https?://[^/\s]+(/[^?\s]*)?(?:\?\S*)?", r"\1", head)
+    return re.sub(r"(inbox/)[^\s\"']+", r"\1<u>", head)[:240]
+
+
+def _why(exc: Exception) -> str:
+    """Чем не открылась страница — коротко и по-человечески: этот текст читают в Telegram."""
+    head = _head(exc)
+    lowered = head.lower()
+    if "interrupted by another navigation" in lowered:
+        return "биржа перекинула на другую страницу"
+    found = re.search(r"net::(ERR_[A-Z_]+)", head)
+    if found:
+        return f"сеть: {found.group(1)}"
+    found = re.search(r"Timeout (\d+)ms exceeded", head)
+    if found:
+        return f"не дождался за {int(found.group(1)) // 1000} с"
+    if "failed to launch" in lowered or "browser has been closed" in lowered:
+        return "браузер не запустился"
+    return head[:120] or exc.__class__.__name__
+
+
 def _open_cabinet(stack: ExitStack, playwright, sessions: Sessions, chat_id: int, url: str):
     """Страница кабинета с входом этого человека: (источник, контекст, страница) или текст неудачи."""
     failure = f"нет входа на Kwork — {HOWTO}"
@@ -421,20 +451,26 @@ def _open_cabinet(stack: ExitStack, playwright, sessions: Sessions, chat_id: int
         try:
             context = stack.enter_context(sessions.open_context(playwright, "kwork", chat_id, source))
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-            page.wait_for_timeout(1_200)
+            # Ждём только ответа биржи, а не всей страницы: кабинет тяжёлый, и его данные читает
+            # тот, кто вызвал. Так перезагрузка защиты биржи уже не обрывает ожидание.
+            page.goto(url, wait_until="commit", timeout=60_000)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=30_000)
+            except Exception:  # noqa: BLE001 — страница перезагружается; данные ниже всё равно ждут
+                pass
             if any(part in page.url for part in ("/login", "/register", "/signin")):
                 raise SessionError(f"{AUTH_LOST}: сохранённая сессия не сработала")
             return source, context, page
         except SessionError as exc:
             failure = str(exc)
         except Exception as exc:  # noqa: BLE001 — страница могла не открыться по многим причинам
-            failure = f"Кабинет Kwork не открылся: {exc.__class__.__name__}"
+            log.warning("кабинет Kwork не открылся (чат %s): %s", chat_id, _head(exc))
+            failure = f"Кабинет Kwork не открылся: {_why(exc)}"
         stack.close()  # закрыть неудачный контекст и попробовать следующий источник
     return failure
 
 
-def _read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabinet:
+def _cabinet_once(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabinet:
     """Кабинет одним заходом. Светлый круг (deep=False) — первая страница «Моих откликов», а
     чаты — только если биржа говорит, что есть непрочитанные: аккаунт без нужды не дёргаем.
     Полный круг — все страницы откликов и список чатов."""
@@ -455,12 +491,14 @@ def _read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabin
             cabinet.active_orders = _int(counters.get("orders"))
             quiet = not deep and counters.get("unread") == 0  # счётчик известен и равен нулю
         except Exception as exc:  # noqa: BLE001
-            cabinet.error = f"«Мои отклики» не прочитались: {exc.__class__.__name__}"
+            log.warning("«Мои отклики» не прочитались (чат %s): %s", chat_id, _head(exc))
+            cabinet.error = f"«Мои отклики» не прочитались: {_why(exc)}"
         if not quiet:
             try:
                 cabinet.actor_id, cabinet.chats = read_inbox(page)
             except Exception as exc:  # noqa: BLE001
-                cabinet.error = cabinet.error or f"Чаты Kwork не прочитались: {exc.__class__.__name__}"
+                log.warning("чаты Kwork не прочитались (чат %s): %s", chat_id, _head(exc))
+                cabinet.error = cabinet.error or f"Чаты Kwork не прочитались: {_why(exc)}"
         if not cabinet.error:
             # Биржа может продлевать сессию при заходе — обновлённую сохраняем, как после отправки
             # отклика. С ошибкой не сохраняем: вдруг вход уже потерян, файл с хорошей сессией не трогаем.
@@ -468,6 +506,26 @@ def _read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabin
     if not cabinet.actor_id:  # чатов нет — продавец всё равно известен из откликов
         cabinet.actor_id = next((offer.seller_id for offer in cabinet.offers if offer.seller_id), "")
     return cabinet
+
+
+def _richer(candidate: Cabinet, kept: Cabinet) -> bool:
+    """Какое чтение полезнее: без ошибки, а из неудачных — где отклики всё же прочитались."""
+    return not candidate.error or (bool(candidate.offers) and not kept.offers)
+
+
+def _read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabinet:
+    """Кабинет; не открылся — зайти ещё раз с паузой: у моргнувшей сети и защиты биржи не выходит
+    повторяться трижды подряд. Потерянный вход повторять нечем — его передают заново."""
+    kept = _cabinet_once(sessions, chat_id, deep)
+    for attempt in range(2, CABINET_TRIES + 1):
+        if not kept.error or AUTH_LOST in kept.error:
+            return kept
+        log.info("кабинет Kwork (чат %s) не прочитался, попытка %d: %s", chat_id, attempt - 1, kept.error)
+        time.sleep(CABINET_RETRY_SEC[attempt - 2])
+        again = _cabinet_once(sessions, chat_id, deep)
+        if _richer(again, kept):
+            kept = again
+    return kept
 
 
 def _read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
@@ -482,7 +540,8 @@ def _read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
         try:
             return ChatRead(messages=read_conversation(page, login))
         except Exception as exc:  # noqa: BLE001
-            return ChatRead(error=f"Чат Kwork не прочитался: {exc.__class__.__name__}")
+            log.warning("чат Kwork не прочитался (чат %s): %s", chat_id, _head(exc))
+            return ChatRead(error=f"Чат Kwork не прочитался: {_why(exc)}")
 
 
 def _download_all(
@@ -763,7 +822,7 @@ def _run_chat_message(
         except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
             return SendResult(
                 False,
-                f"Ошибка во время отправки сообщения: {exc.__class__.__name__}",
+                f"Ошибка во время отправки сообщения: {_why(exc)}",
                 _screenshot(page, "kwork-chat-error"),
             )
         finally:

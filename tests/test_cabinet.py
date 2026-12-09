@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 from flbot.core.filters import Verdict
@@ -467,11 +467,111 @@ def test_light_round_reads_chats_only_when_kwork_says_there_are_unread(monkeypat
     assert seen["inbox"] == 3
     assert saved == [("kwork", 1, "state")] * 4  # сессия обновляется после каждого удачного чтения
 
+    sleeps: list = []
+    monkeypatch.setattr(kc.time, "sleep", sleeps.append)
     monkeypatch.setattr(kc, "read_inbox", lambda page: (_ for _ in ()).throw(RuntimeError("timeout")))
     broken = kc._read_cabinet(sessions, 1, deep=True)
-    assert (
-        "Чаты Kwork не прочитались: RuntimeError" in broken.error and len(saved) == 4
-    )  # файл с сессией не тронут
+    assert "Чаты Kwork не прочитались: timeout" in broken.error and len(saved) == 4  # сессию не трогаем
+    assert sleeps == [4, 12] and len(broken.offers) == 1  # три захода с паузами; отклики — от первого
+
+
+def test_cabinet_is_entered_again_after_a_failure_but_not_after_a_lost_login(monkeypatch):
+    """Страница не открылась — бот заходит ещё раз; потерянный вход повторять нечем."""
+    once = kc._cabinet_once
+    reads = [
+        kc.Cabinet(error="Кабинет Kwork не открылся: сеть: ERR_CONNECTION_RESET"),
+        kc.Cabinet(offers=[offer(kc.SENT, seller_id=ME)], error="Чаты Kwork не прочитались: timeout"),
+        kc.Cabinet(offers=[offer(kc.SENT, seller_id=ME)], chats=[conversation()], actor_id=ME),
+    ]
+    calls: list[bool] = []
+
+    def read(sessions, chat_id, deep=False):
+        calls.append(deep)
+        return reads[len(calls) - 1]
+
+    sleeps: list = []
+    monkeypatch.setattr(kc.time, "sleep", sleeps.append)
+    monkeypatch.setattr(kc, "_cabinet_once", read)
+
+    saved = kc._read_cabinet(SimpleNamespace(), 1, True)
+    assert saved.error == "" and len(saved.offers) == 1 and len(saved.chats) == 1
+    assert calls == [True, True, True] and sleeps == [4, 12]
+
+    # Повторы прочитались хуже: остаются отклики первого захода и его слова об ошибке
+    calls.clear()
+    reads[:] = [
+        kc.Cabinet(offers=[offer(kc.SENT, seller_id=ME)], error="Чаты Kwork не прочитались: timeout"),
+        kc.Cabinet(error="Кабинет Kwork не открылся: timeout"),
+        kc.Cabinet(error="Кабинет Kwork не открылся: timeout"),
+    ]
+    kept = kc._read_cabinet(SimpleNamespace(), 1)
+    assert len(kept.offers) == 1 and "Чаты Kwork не прочитались" in kept.error
+
+    monkeypatch.setattr(kc, "_cabinet_once", once)
+    monkeypatch.setattr(kc, "_open_cabinet", lambda *args: "Kwork просит войти: сессия не сработала")
+    lost = kc._read_cabinet(SimpleNamespace(), 1)
+    assert "Kwork просит войти" in lost.error and sleeps == [4, 12, 4, 12]  # вход не вернуть повтором
+
+
+def test_failure_reasons_are_short_and_hide_addresses():
+    def error(text: str) -> RuntimeError:
+        return RuntimeError(text)
+
+    why = kc._why
+    # Причина — по словам самой ошибки браузера, а не её класс: «Error» человеку ничего не говорит
+    assert why(error("Page.goto: net::ERR_CONNECTION_RESET at https://kwork.ru/offers")) == (
+        "сеть: ERR_CONNECTION_RESET"
+    )
+    assert why(error('Navigation to "https://kwork.ru/offers" is interrupted by another navigation')) == (
+        "биржа перекинула на другую страницу"
+    )
+    assert why(error("Page.goto: Timeout 60000ms exceeded.\nCall log:\n  - waiting")) == "не дождался за 60 с"
+    assert why(error("browserType.launch: Failed to launch: Error: spawn chrome ENOMEM")) == (
+        "браузер не запустился"
+    )
+    assert why(error("timeout")) == "timeout" and why(error("")) == "RuntimeError"
+
+    # Журнал сервера публичный: адреса — только путём, без имён собеседников, параметров и вызовов
+    head = kc._head(error("Page.goto: net::ERR_X at https://kwork.ru/inbox/some_customer?token=1"))
+    assert head == "Page.goto: net::ERR_X at /inbox/<u>"
+    assert "Call log" not in kc._head(error("x\nCall log:\n  - hidden"))
+
+
+def test_cabinet_page_opens_before_it_is_fully_loaded_and_a_lost_login_is_seen():
+    opened: dict = {}
+
+    class Page:
+        url = "https://kwork.ru/offers"
+
+        def goto(self, url, wait_until, timeout):
+            opened["wait_until"] = wait_until
+
+        def wait_for_load_state(self, state, timeout):
+            opened["load"] = state
+            raise RuntimeError("Navigation interrupted")  # защита биржи перезагрузила страницу
+
+    class Context:
+        def new_page(self):
+            return Page()
+
+    class Sessions:
+        def sources(self, platform, chat_id):
+            return ["state"]
+
+        def open_context(self, playwright, platform, chat_id, source):
+            @contextmanager
+            def window():
+                yield Context()
+
+            return window()
+
+    with ExitStack() as stack:
+        source, _context, page = kc._open_cabinet(stack, None, Sessions(), 1, kc.OFFERS_URL)
+    assert source == "state" and opened == {"wait_until": "commit", "load": "domcontentloaded"}
+
+    Page.url = "https://kwork.ru/login"
+    failure = kc._open_cabinet(ExitStack(), None, Sessions(), 1, kc.OFFERS_URL)
+    assert "Kwork просит войти" in failure
 
 
 async def test_rounds_go_light_and_every_fifth_is_full(tmp_path, monkeypatch):
@@ -675,7 +775,60 @@ async def test_cabinet_that_fails_to_read_is_reported_once(tmp_path, monkeypatch
         await app.check_cabinets()
         monkeypatch.setattr(cabinet, "read_cabinet", broken)
         await app.check_cabinets()
-        assert len(app.bot.sent) == count + 2  # починилось и снова сломалось — рассказано заново
+        # починилось (владелец знал о поломке — услышал, что прошло) и снова сломалось — рассказано заново
+        assert len(app.bot.sent) == count + 3
+        assert "снова читается" in app.bot.sent[count][1]
+    finally:
+        await db.close()
+
+
+async def test_cabinet_that_stays_broken_reminds_and_warns_the_person(tmp_path, monkeypatch):
+    """Затянувшаяся поломка не обходится одним сообщением: владельцу — напоминание через час,
+    самому пользователю — со второго круга, что заказчики могут писать «в пустоту»."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await cabinet_app(db, tmp_path)
+        await db.kv_set(f"sessions:{OWNER}", {"kwork": False})  # читается только кабинет пользователя
+        await db.kv_set(f"sessions:{USER}", {"kwork": True})
+        await db.kv_set(f"offers:{USER}", {})  # слежку за кабинетом бот уже объявил
+
+        async def broken(sessions, chat_id, deep=False):
+            return kc.Cabinet(error="Кабинет Kwork не открылся: сеть: ERR_CONNECTION_RESET")
+
+        monkeypatch.setattr(cabinet, "read_cabinet", broken)
+        await app.check_cabinets()  # первый круг: только сводка владельцу
+        assert len(app.bot.sent) == 1 and app.bot.sent[0][0] == OWNER
+        assert "пользователя" in app.bot.sent[0][1] and "подряд" not in app.bot.sent[0][1]
+        await app.check_cabinets()  # второй: пользователю — что бот в курсе
+        assert [chat for chat, _ in app.bot.sent] == [OWNER, USER]
+        assert "Кабинет Kwork пока не читается" in app.bot.sent[1][1]
+        for _ in range(12):
+            await app.check_cabinets()
+        assert len(app.bot.sent) == 2  # молчит, пока не пришло время напоминания
+        await app.check_cabinets()  # пятнадцатый круг — около часа: владельцу напоминание
+        assert len(app.bot.sent) == 3 and "не читается 15 кругов подряд" in app.bot.sent[2][1]
+        for _ in range(14):
+            await app.check_cabinets()
+        assert len(app.bot.sent) == 3
+        await app.check_cabinets()  # тридцатый — прошёл ещё час: напоминание снова
+        assert len(app.bot.sent) == 4 and "не читается 30 кругов подряд" in app.bot.sent[3][1]
+        for _ in range(14):
+            await app.check_cabinets()
+        assert len(app.bot.sent) == 4
+        await app.check_cabinets()  # сорок пятый: напомнить и пользователю
+        assert len(app.bot.sent) == 6 and app.bot.sent[4][0] == USER and app.bot.sent[5][0] == OWNER
+
+        async def fine(sessions, chat_id, deep=False):
+            return kc.Cabinet(actor_id=ME)
+
+        monkeypatch.setattr(cabinet, "read_cabinet", fine)
+        await app.check_cabinets()
+        assert app.bot.sent[6][0] == USER and "снова читается" in app.bot.sent[6][1]
+        assert app.bot.sent[7][0] == OWNER and "пользователя" in app.bot.sent[7][1]
+        monkeypatch.setattr(cabinet, "read_cabinet", broken)
+        for _ in range(2):
+            await app.check_cabinets()
+        assert len(app.bot.sent) == 10  # считали заново: о поломке — снова сводка и предупреждение
     finally:
         await db.close()
 
@@ -698,7 +851,6 @@ async def test_person_is_told_once_that_their_cabinet_is_now_read(tmp_path, monk
             return kc.Cabinet(error="нет входа на Kwork")
 
         monkeypatch.setattr(cabinet, "read_cabinet", broken)
-        app._cabinet_error.clear()
         await app.check_cabinets()
         assert not any("Бот читает твой кабинет" in text for _, text in app.bot.sent[1:])
     finally:

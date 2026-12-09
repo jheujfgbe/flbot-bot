@@ -166,6 +166,60 @@ def visit(sessions, chat_id: int, label: str, url: str, ready: str, *, wait_unti
         print(f"    заголовок: «{mask(shown)}» · слова заглушки: {marks or '—'}", flush=True)
 
 
+def under_load(sessions, chat_id: int, rounds: int = 10) -> None:
+    """Как в работающем боте: кабинет читается, пока браузер без входа листает каталог биржи.
+
+    Каждый круг — один заход без повторов (как бот читал бы без запасных попыток), чтобы увидеть,
+    повторяется ли неудача из-за соседнего обхода.
+    """
+    import threading
+
+    from playwright.sync_api import sync_playwright
+
+    from flbot.platforms.browser_launch import launch_browser
+
+    stop = threading.Event()
+    notes: list[str] = []
+
+    def scan() -> None:
+        number = 0
+        try:
+            with sync_playwright() as playwright:
+                page = launch_browser(playwright).new_page(
+                    locale="ru-RU", viewport={"width": 1366, "height": 900}
+                )
+                while not stop.is_set():
+                    page.goto(
+                        f"https://kwork.ru/projects?c={(41, 11, 7, 5)[number % 4]}",
+                        wait_until="domcontentloaded",
+                        timeout=60_000,
+                    )
+                    page.wait_for_timeout(2_000)
+                    number += 1
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"обход остановился после {number} страниц: {reason(exc)}")
+
+    worker = threading.Thread(target=scan)
+    worker.start()
+    failed = 0
+    try:
+        for number in range(1, rounds + 1):
+            started = time.monotonic()
+            cabinet = kc._cabinet_once(sessions, chat_id, number % 3 == 0)
+            failed += bool(cabinet.error)
+            print(
+                f"круг {number} ({'полный' if number % 3 == 0 else 'светлый'}): ошибка"
+                f" «{mask(cabinet.error)}» · откликов {len(cabinet.offers)} · чатов {len(cabinet.chats)}"
+                f" · {time.monotonic() - started:.0f} с",
+                flush=True,
+            )
+            time.sleep(6)
+    finally:
+        stop.set()
+        worker.join(90)
+    print(f"под обходом каталога: из {rounds} чтений не удалось {failed} · {notes or 'обход не спотыкался'}")
+
+
 def run(sessions, chat_id: int) -> None:
     print(f"машина: {platform.platform()} · Python {platform.python_version()}", flush=True)
     for label, url, ready, _ in PAGES:
@@ -181,6 +235,8 @@ def run(sessions, chat_id: int) -> None:
             f" · {time.monotonic() - started:.0f} с",
             flush=True,
         )
+    if "--load" in sys.argv:
+        under_load(sessions, chat_id)
 
 
 async def owner_id() -> int | None:
