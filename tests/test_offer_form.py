@@ -34,8 +34,13 @@ class FakeLocator:
     def all(self):
         return [FakeLocator(self.page, self.selector, [element]) for element in self.elements]
 
-    def filter(self, has_text=None):
-        kept = [element for element in self.elements if has_text is None or has_text.search(element["text"])]
+    def filter(self, has_text=None, has_not_text=None):
+        kept = [
+            element
+            for element in self.elements
+            if (has_text is None or has_text.search(element["text"]))
+            and (has_not_text is None or not has_not_text.search(element["text"]))
+        ]
         return FakeLocator(self.page, self.selector, kept)
 
     def count(self):
@@ -58,7 +63,7 @@ class FakeLocator:
     def input_value(self, timeout=None):
         return self._one()["value"]
 
-    def get_attribute(self, name):
+    def get_attribute(self, name, timeout=None):
         return self._one()["attrs"].get(name)
 
     def wait_for(self, state=None, timeout=None):
@@ -312,8 +317,9 @@ def test_deadline_list_that_did_not_open_is_tried_again():
 
 
 def test_pricier_orders_have_no_title_field_and_that_is_fine():
-    """У дорогих заказов в форме нет «Названия заказа» (там блок оплаты и портфолио) — поле
-    необязательное, пропускать его нельзя считать неудачей."""
+    """Поля «Название заказа» в форме может не быть вовсе — оно необязательное, и пропускать его
+    нельзя считать неудачей. (На дорогих заказах оно скрыто, пока не выбран порядок оплаты, —
+    это отдельный случай, ниже.)"""
     page = form_page()
     kwork_shows_the_choice(page)
     page.elements[browser.TITLE_EDITOR] = [element(visible=False)]
@@ -321,6 +327,116 @@ def test_pricier_orders_have_no_title_field_and_that_is_fine():
     assert missing == ""
     page.elements[browser.TITLE_EDITOR] = []  # или его нет вовсе
     assert browser._fill_form(page, "Текст отклика", 9000, 5, "Название")[0] == ""
+
+
+FULL = "Целиком, когда заказ выполнен"
+STAGES = "По мере выполнения задач"
+
+
+def kwork_asks_how_to_pay(page: FakePage, *, obey: bool = True) -> None:
+    """Дорогой заказ: Kwork спрашивает «Желаемый порядок оплаты» и прячет «Название заказа», пока
+    порядок не выбран; выбранному варианту ставит класс active."""
+    full, stages = element(FULL), element(STAGES)
+    full["attrs"]["class"], stages["attrs"]["class"] = "offer-payment-type__item", "offer-payment-type__item"
+    page.elements[browser.PAYMENT_BLOCK] = [element("Желаемый порядок оплаты")]
+    page.elements[browser.PAYMENT_OPTION] = [full, stages]
+    page.elements[browser.TITLE_EDITOR] = [element(visible=False)]
+
+    def choose(text: str) -> None:
+        for option in page.elements[browser.PAYMENT_OPTION]:
+            chosen = " active" if option["text"] == text else ""
+            option["attrs"]["class"] = "offer-payment-type__item" + chosen
+        page.elements[browser.TITLE_EDITOR][0]["visible"] = text == FULL
+
+    page.hooks[browser.PAYMENT_OPTION] = choose if obey else (lambda text: None)
+
+
+def payment_clicks(page: FakePage) -> list[str]:
+    return [action[2] for action in page.actions if action[:2] == ("click", browser.PAYMENT_OPTION)]
+
+
+def test_expensive_order_is_always_paid_in_full_after_the_order_is_done():
+    """Жалоба владельца 2026-12-09: на заказе с ценой побольше Kwork спрашивает, как оплатить заказ,
+    и без выбора «Предложить» не отправляет. Всегда «Целиком, когда заказ выполнен»."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page)
+    missing, _ = browser._fill_form(page, "Текст отклика", 7000, 3, "Парсер резервной копии")
+    assert missing == ""
+    assert payment_clicks(page) == [FULL]
+    assert page.elements[browser.PAYMENT_OPTION][0]["attrs"]["class"].endswith("active")
+    assert not page.elements[browser.PAYMENT_OPTION][1]["attrs"]["class"].endswith("active")
+    assert page.elements[browser.TITLE_EDITOR][0]["text"] == "Парсер резервной копии"  # название появилось
+
+
+def test_when_kwork_does_not_take_the_choice_the_person_is_told_what_is_missing():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page, obey=False)
+    missing, _ = browser._fill_form(page, "Текст отклика", 7000, 3, "Парсер резервной копии")
+    assert missing == "порядок оплаты (целиком или по частям)"  # человек увидит, что именно не вышло
+
+
+def test_an_ordinary_order_is_not_asked_about_payment_at_all():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    assert browser._fill_form(page, "x" * 60, 2000, 2, "Т")[0] == ""
+    assert payment_clicks(page) == []
+
+
+def test_the_full_payment_option_is_found_even_if_its_wording_changes():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page)
+    page.elements[browser.PAYMENT_OPTION][0]["text"] = "Вся сумма по готовности"
+    page.elements[browser.PAYMENT_OPTION][1]["text"] = "По мере задач"
+    assert browser._fill_form(page, "x" * 60, 7000, 3, "Т")[0] == ""
+    assert payment_clicks(page) == ["Вся сумма по готовности"]
+
+
+def test_the_stages_option_is_never_taken_even_if_it_comes_first():
+    """«Только после завершения — всегда»: стояй оплата по частям первой, бот всё равно возьмёт
+    «Целиком»; а если он узнаёт только «по частям» — ничего не выберет и скажет об этом."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page)
+    page.elements[browser.PAYMENT_OPTION] = [element(STAGES), element(FULL)]
+    assert browser._pay_in_full(page) is True
+    assert payment_clicks(page) == [FULL]
+    page.elements[browser.PAYMENT_OPTION] = [element("Этапами, по задачам"), element("Вариант Б")]
+    assert browser._pay_in_full(page) is False
+    assert payment_clicks(page) == [FULL]  # во второй раз клика не было
+
+
+def test_unknown_payment_options_are_never_guessed():
+    """«Только после завершения — всегда»: если подписи изменились так, что не понять, где что,
+    бот ничего не выбирает и говорит, чего не хватает, — лучше не отправить, чем выбрать части."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page)
+    page.elements[browser.PAYMENT_OPTION][0]["text"] = "Вариант А"
+    page.elements[browser.PAYMENT_OPTION][1]["text"] = "Вариант Б"
+    assert browser._fill_form(page, "x" * 60, 7000, 3, "Т")[0] == "порядок оплаты (целиком или по частям)"
+    assert payment_clicks(page) == []
+
+
+def test_a_hidden_payment_block_is_no_question_at_all():
+    """Блок есть в разметке, но спрятан (как у недорогого заказа): обычный заказ уходит как прежде."""
+    page = form_page()
+    kwork_shows_the_choice(page)
+    page.elements[browser.PAYMENT_BLOCK] = [element("Желаемый порядок оплаты", visible=False)]
+    page.elements[browser.PAYMENT_OPTION] = [element(FULL, visible=False), element(STAGES, visible=False)]
+    assert browser._fill_form(page, "x" * 60, 2000, 2, "Т")[0] == ""
+    assert payment_clicks(page) == []
+
+
+def test_a_choice_already_made_is_not_clicked_again():
+    page = form_page()
+    kwork_shows_the_choice(page)
+    kwork_asks_how_to_pay(page)
+    page.elements[browser.PAYMENT_OPTION][0]["attrs"]["class"] = "offer-payment-type__item active"
+    page.elements[browser.TITLE_EDITOR][0]["visible"] = True
+    assert browser._pay_in_full(page) is True and payment_clicks(page) == []
 
 
 def test_form_is_filled_the_way_kwork_expects():

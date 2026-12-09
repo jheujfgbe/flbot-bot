@@ -363,8 +363,18 @@ DEADLINES = {
     60: "2 месяца",
 }
 DEADLINE_DEFAULT = 3  # когда срок не указан
+# Дорогой заказ: Kwork спрашивает «Желаемый порядок оплаты», и без выбора «Предложить» не отправляет.
+# Всегда «Целиком, когда заказ выполнен» — оплата после всего заказа, без разбивки на задачи.
+PAYMENT_BLOCK = ".offer-payment-type"
+PAYMENT_BLOCK_SHOWN = PAYMENT_BLOCK + ":visible"  # блок есть в разметке, но спрятан — вопроса нет
+PAYMENT_OPTION = ".offer-payment-type__item"
+PAY_IN_FULL = re.compile(  # «Целиком, когда заказ выполнен» и близкие подписи
+    r"^\s*(Целиком|Полностью|Вся сумма|После выполн|По готовности)", re.IGNORECASE
+)
+# вариант с оплатой по частям — не наш, каким бы словом он ни назывался
+PAY_BY_STAGES = re.compile(r"^\s*(По мере|Частями|По частям|Поэтапн|Этапами)", re.IGNORECASE)
 SUBMIT_BUTTON = re.compile(r"^\s*Предложить\s*$")  # «Предложить услугу» — заголовок и кнопка на заказе
-FORM_ERRORS = ".form-item__error:visible"  # красные подписи Kwork под полями
+FORM_ERRORS = ".form-item__error:visible, .offer-individual__error:visible"  # красные подписи Kwork
 PRICE_RANGE = re.compile(r"(\d[\d\s\u00a0]*?)\s*[-–]\s*(\d[\d\s\u00a0]*)")  # «2 000 - 30 000» в поле цены
 FORM_VIEWPORT = {"width": 1280, "height": 2100}  # форма целиком влезает в один снимок
 # Отправка подтверждается только адресом личного кабинета или видимой надписью биржи:
@@ -556,9 +566,36 @@ def _same_deadline(label: str, chosen: str) -> bool:
     return label.strip() == chosen.strip() or _days(label) == _days(chosen)
 
 
+def _pay_in_full(page) -> bool:
+    """Дорогой заказ: Kwork спрашивает порядок оплаты — всегда «Целиком, когда заказ выполнен».
+
+    Пока порядок не выбран, биржа не показывает «Название заказа» и не отправляет отклик.
+    Возвращает True, если выбора не требовалось или «Целиком» стоит выбранным.
+    """
+    try:
+        if not page.locator(PAYMENT_BLOCK_SHOWN).count():
+            return True  # недорогой заказ — вопроса на странице нет
+        options = page.locator(PAYMENT_OPTION)
+        # Выбираем только тот пункт, в котором узнаём оплату после выполнения; подпись изменилась
+        # до неузнаваемости — не отправляем: это лучше, чем молча выбрать оплату по частям.
+        full = options.filter(has_text=PAY_IN_FULL).filter(has_not_text=PAY_BY_STAGES)
+        if not full.count():
+            return False
+
+        def chosen() -> bool:
+            return "active" in (full.first.get_attribute("class", timeout=5_000) or "").split()
+
+        if not chosen():
+            full.first.click(timeout=5_000)
+            page.wait_for_timeout(500)
+        return chosen()
+    except Exception:  # noqa: BLE001 — блок есть, а выбрать не вышло: так и скажем
+        return False
+
+
 def _title_field(page, wait_ms: int = 2_000) -> bool:
-    """Есть ли в этом оформлении формы поле «Название заказа»: оно есть только у дешёвых заказов
-    и появляется после выбора срока."""
+    """Есть ли в этом оформлении формы поле «Название заказа»: появляется после выбора срока
+    (а на дорогих заказах — ещё и после выбора порядка оплаты)."""
     try:
         page.locator(TITLE_EDITOR).first.wait_for(state="visible", timeout=wait_ms)
     except Exception:  # noqa: BLE001 — поля нет: оно необязательное
@@ -587,6 +624,8 @@ def _fill_form(page, comment: str, price: float | None, days: int | None, title:
             missing.append("поле цены")
     if not _pick_deadline(page, days):
         missing.append("срок выполнения (список на странице)")
+    if not _pay_in_full(page):
+        missing.append("порядок оплаты (целиком или по частям)")
     if _title_field(page) and not _type_text(page, TITLE_EDITOR, title[:TITLE_MAX]):
         missing.append("название заказа")
     return "; ".join(missing), "; ".join(notes)

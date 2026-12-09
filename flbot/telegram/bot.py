@@ -21,10 +21,11 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramConflictError
+from aiogram.exceptions import TelegramBadRequest, TelegramConflictError
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
+    ErrorEvent,
     FSInputFile,
     InlineKeyboardMarkup,
     Message,
@@ -178,6 +179,7 @@ from flbot.telegram.keyboards import (
     story_keyboard,
     tz_keyboard,
 )
+from flbot.telegram.logtail import TAIL_LINES, TailHandler
 
 log = logging.getLogger(__name__)
 _sleep = asyncio.sleep  # паузы очереди работ; тесты подменяют
@@ -210,6 +212,9 @@ HANDOUT_CAPTION = (
 )
 MAX_DELIVERY_FAILS = 3  # неудач подряд, после которых заказы чату помечают отправленными
 CLOSED_ANSWER = "Заказ уже закрыт на бирже — откликываться поздно"
+SCAN_RUNNING = "🔍 Круг уже идёт: новое приедет само, ждать не нужно."
+SCAN_PAUSED_RUNNING = "🔍 Круг уже идёт."
+SCAN_NOTHING = "🔍 Готово: новых подходящих заказов нет."
 FRESH_SEC = 600  # быстрый обход берёт только заказы, появившиеся не раньше этого срока
 MSK = timezone(timedelta(hours=3))  # время сводок — московское
 ONESHOT_KV = "oneshot"  # чат → отправка отклика одним касанием, без снимка и подтверждения
@@ -431,7 +436,7 @@ class BotApp:
         db: Database,
         pipeline: Pipeline,
         *,
-        tail: deque[str] | None = None,
+        tail: deque[str] | TailHandler | None = None,
     ) -> None:
         self.env = env
         self.config = config
@@ -453,7 +458,10 @@ class BotApp:
         self._replies = {"date": "", "count": {}}  # авто-отклики за сутки: биржа → {чат → сколько}
         self._tasks: set[asyncio.Task] = set()
         self._filter_edit: tuple[int, str] | None = None  # чат -> редактируемый фильтр
-        self._tail: deque[str] = tail if tail is not None else deque(maxlen=800)
+        # setup_logging отдаёт обработчик журнала, строки у него внутри; тесты могут дать сам буфер
+        if isinstance(tail, TailHandler):
+            tail = tail.buffer
+        self._tail: deque[str] = tail if tail is not None else deque(maxlen=TAIL_LINES)
         self.sessions = Sessions(env.session_key)
         self.stats = Stats(db)
         self._outbox: asyncio.Queue = asyncio.Queue()  # (чат, заказ, кто отправляет) — ждёт автоотправки
@@ -631,13 +639,13 @@ class BotApp:
         # не считаем это ошибкой бота.
         self.dp.errors.register(self.on_callback_too_old)
 
-    async def on_callback_too_old(self, event, data) -> bool:
-        from aiogram.exceptions import TelegramBadRequest
-
-        if isinstance(event, TelegramBadRequest) and "query is too old" in str(event):
+    async def on_callback_too_old(self, event: ErrorEvent) -> bool:
+        """Обработчику ошибок aiogram отдаёт одно событие с исключением внутри. Чужую ошибку
+        пробрасываем: ответ «не моё» aiogram принял бы за «обработано» и спрятал бы поломку."""
+        if isinstance(event.exception, TelegramBadRequest) and "query is too old" in str(event.exception):
             log.info("нажата кнопка из старого сообщения — игнорирую")
             return True
-        return False
+        raise event.exception
 
     # --- меню ---
 
@@ -718,7 +726,8 @@ class BotApp:
             "❓ <b>Как пользоваться</b>\n\n"
             "🏠 <b>Главное</b> — что ждёт тебя сейчас: открытые заказы, что готово к отклику, "
             "твои отклики, работы.\n"
-            "🔍 <b>Сканировать</b> — собрать заказы со всех бирж прямо сейчас. Дальше бот ходит "
+            "🔍 <b>Сканировать</b> — собрать заказы со всех бирж прямо сейчас; нового нет — покажет, "
+            "что открыто сейчас. Дальше бот ходит "
             "по биржам сам: всё подряд каждые 4–5 минут, самое новое на Kwork — за 1–2 минуты.\n"
             "📚 <b>Заказы</b> — что открыто на биржах прямо сейчас: закрытые и старше суток "
             "бот убирает из списка сам.\n"
@@ -1626,9 +1635,15 @@ class BotApp:
             await message.answer("⏸ Бот на паузе по решению владельца.", reply_markup=self.menu(chat_id))
             return
         if self._scan_lock.locked():
+            # Круг уже идёт, и он занимает минуты: модель пишет черновики. Ждать непонятно сколько
+            # нельзя — показываем сразу то, что открыто сейчас; новое за этим кругом приедет само,
+            # дайджестом — с черновиком под анкету этого человека. На паузе дайджест не придёт,
+            # поэтому тому, кто на паузе, — всё открытое сразу.
+            muted = await self.user_notify_mode(chat_id) == "muted"
             await message.answer(
-                "🔍 Уже собираю — результат придёт через минуту.", reply_markup=self.menu(chat_id)
+                SCAN_PAUSED_RUNNING if muted else SCAN_RUNNING, reply_markup=self.menu(chat_id)
             )
+            await self.show_live_orders(chat_id, message.answer, seen_only=not muted)
             return
         notice = await message.answer("🔍 Собираю заказы с бирж…", reply_markup=self.menu(chat_id))
         stats = await self.run_scan()
@@ -1638,14 +1653,15 @@ class BotApp:
                 f"с черновиком {stats.drafted}."
             )
         else:
-            text = "🔍 Готово: новых подходящих заказов пока нет. Следующий обход — сам."
+            text = SCAN_NOTHING
         try:
             await notice.edit_text(text)
         except Exception:  # noqa: BLE001 — не редактируем, а шлём итог новым сообщением
             log.warning("не обновилось сообщение о сканировании — шлю итог отдельно")
             await message.answer(text, reply_markup=self.menu(chat_id))
-        if await self.user_notify_mode(chat_id) == "muted":
-            # На паузе дайджест не придёт — открытые заказы показываем сразу списком.
+        if not stats.passed or await self.user_notify_mode(chat_id) == "muted":
+            # Нового нет (или уведомления на паузе и дайджест не придёт) — открытые заказы
+            # показываем сразу списком: кнопка не оставляет человека с пустым ответом.
             await self.show_live_orders(chat_id, message.answer)
 
     async def run_scan(self, quick: bool = False) -> ScanStats:
@@ -2531,15 +2547,20 @@ class BotApp:
         await callback.answer()
         await self.bot.send_message(chat_id, stored["text"])
 
-    async def live_orders(self, chat_id: int, limit: int = 60) -> list[Processed]:
+    async def live_orders(
+        self, chat_id: int, limit: int = 60, *, seen_only: bool = False
+    ) -> list[Processed]:
         """Отобранные заказы, которые биржи показывают прямо сейчас, — свежие вперёд.
 
         Мёртвые — закрытые или с найденным исполнителем — и старше суток с даты публикации
         в список не попадают: иначе половина ссылок ведёт в никуда. Скрытые тоже не попадают.
+        seen_only — только то, что этому человеку уже показывали.
         """
         hidden = {tuple(key) for key in await self.db.kv_get(f"hidden:{chat_id}", [])}
         items: list[Processed] = []
         for row in await self.db.current_orders(chat_id, limit=limit * 4):
+            if seen_only and not row.get("delivered"):
+                continue  # ещё не показывали: человек узнает о заказе из дайджеста, с черновиком
             order = order_from_row(row)
             key = (order.platform, order.external_id)
             if key in hidden or self.pipeline.gone(order) or self.pipeline.outdated(order):
@@ -2551,9 +2572,12 @@ class BotApp:
                 break
         return items
 
-    async def show_orders(self, chat_id: int, answer, *, ready_only: bool = False) -> None:
-        """Прислать список открытых сейчас заказов — все или только те, что готовы к отправке."""
-        items = await self.live_orders(chat_id)
+    async def show_orders(
+        self, chat_id: int, answer, *, ready_only: bool = False, seen_only: bool = False
+    ) -> None:
+        """Прислать список открытых сейчас заказов — все, только готовые к отправке или только
+        уже показанные этому человеку (остальное он узнает из дайджеста)."""
+        items = await self.live_orders(chat_id, seen_only=seen_only)
         if ready_only:
             sendable = await self.sendable_keys(chat_id, items)
             items = [item for item in items if order_key(item) in sendable]
@@ -2561,8 +2585,8 @@ class BotApp:
             await answer(
                 "📚 Заказов, готовых к отправке, сейчас нет. Черновик пишется по кнопке «✍️ отклик»."
                 if ready_only
-                else "📚 Открытых заказов сейчас нет. Бот смотрит биржи каждые 1–2 минуты — нажми "
-                "«🔍 Сканировать» или загляни чуть позже."
+                else "📚 Открытых заказов сейчас нет. Бот смотрит биржи каждые 1–2 минуты — "
+                "новое приедет само."
             )
             return
         muted = await self.user_notify_mode(chat_id) == "muted"
@@ -2592,9 +2616,9 @@ class BotApp:
             sum((item.order.platform, item.order.external_id) in unseen for item in items),
         )
 
-    async def show_live_orders(self, chat_id: int, answer) -> None:
+    async def show_live_orders(self, chat_id: int, answer, *, seen_only: bool = False) -> None:
         """Прислать список открытых сейчас заказов; если таких нет — сказать об этом коротко."""
-        await self.show_orders(chat_id, answer)
+        await self.show_orders(chat_id, answer, seen_only=seen_only)
 
     async def cmd_orders(self, message: Message) -> None:
         """📚 Заказы: что открыто на биржах прямо сейчас — списком со страницами."""

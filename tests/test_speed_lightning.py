@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from playwright.sync_api import Error as PlaywrightError
 
-from flbot.config import Env
+from flbot.config import Env, load_config
 from flbot.core.filters import Verdict
 from flbot.core.persona import save_persona
 from flbot.core.pipeline import Processed, digest_line
@@ -36,7 +36,13 @@ from tests.test_bot_parts import (
     varied_chain,
 )
 from tests.test_live_orders import message
-from tests.test_sessions_transfer import TOKEN, FakeCallback, callbacks, make_app
+from tests.test_sessions_transfer import (
+    SETTINGS_PATH,
+    TOKEN,
+    FakeCallback,
+    callbacks,
+    make_app,
+)
 from tests.test_subscription import assert_well_formed
 
 REPLY = "Нужно собрать цены из каталога. Пишу парсер на Python и выгружаю в Excel. Срок два дня."
@@ -205,6 +211,19 @@ def test_quick_pass_reads_first_pages_of_chosen_categories_only():
     assert adapter.plan() == [(41, 1), (41, 2), (41, 3), (11, 1), (11, 2), (11, 3), (5, 1), (5, 2)]
     assert adapter.plan(quick=True) == [(41, 1), (11, 1)]
     assert KworkAdapter(http, {41: 2}).plan(quick=True) == [(41, 1)]  # без списка — все первые
+
+
+def test_real_settings_read_sites_in_the_quick_pass_and_know_every_category():
+    """Замер по настоящей базе 2026-12-09: конкуренты на Kwork набирают десятки откликов за час, а
+    «Создание сайта» и «Доработка сайта» ждали полного обхода (4–10 минут) — родительская рубрика
+    «Разработка и IT» покрывает лишь часть их заказов. Теперь они в быстром обходе; рубрики
+    «Мобильные приложения», «Тесты» и «Сервера» читаются тоже — раньше их заказы бот не видел."""
+    settings = load_config(SETTINGS_PATH)
+    adapter = KworkAdapter(SimpleNamespace(), settings.kwork.categories, quick=settings.kwork.quick)
+    quick_pages = {category for category, _ in adapter.plan(quick=True)}
+    assert {41, 11, 37, 38, 5} <= quick_pages <= set(settings.kwork.categories)
+    assert {39, 81, 255} <= set(settings.kwork.categories)
+    assert all(category in kwork_module.CATEGORY_TITLES for category in settings.kwork.categories)
 
 
 async def test_a_broken_category_page_stops_only_its_own_pages(monkeypatch):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from flbot.executor.tools import DANGEROUS, Tools
 from flbot.platforms.browser import PLATFORMS, SessionError, Sessions, logged_in
 from flbot.telegram.keyboards import (
@@ -146,6 +148,97 @@ def test_tail_handler_keeps_last_lines():
         logger.removeHandler(handler)
     assert len(handler.buffer) == 3
     assert handler.buffer[0].endswith("событие 2") and handler.buffer[-1].endswith("событие 4")
+
+
+def journal_app(db, tail=None):
+    from flbot.config import Env, load_config
+    from flbot.core.filters import FilterEngine
+    from flbot.core.pipeline import Pipeline
+    from flbot.telegram.bot import BotApp
+    from tests.test_sessions_transfer import SETTINGS_PATH, TOKEN
+
+    config = load_config(SETTINGS_PATH)
+    pipeline = Pipeline(db, FilterEngine(config.filters), object())
+    app = BotApp(Env(telegram_bot_token=TOKEN), config, db, pipeline, tail=tail)
+    app.owner_id = 1
+    return app
+
+
+async def test_logs_button_reads_what_the_real_journal_keeps(tmp_path):
+    """Журнал сервера 2026-12-09: «📋 Логи» падала с TypeError — бот держал обработчик журнала вместо
+    строк, которые тот накопил. Путь как на сервере: setup_logging → бот → кнопка."""
+    from flbot.db import Database
+    from flbot.telegram.logtail import setup_logging
+    from tests.test_sessions_transfer import FakeCallback, FakeSender
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    try:
+        tail = setup_logging()  # ставит свой обработчик вместо всех остальных — потом вернём
+        logging.getLogger("flbot-test-real-journal").info("сканирую биржи")
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in handlers:
+            root.addHandler(handler)
+        root.setLevel(level)
+    assert tail.buffer, "журнал должен писать в буфер"
+
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = journal_app(db, tail=tail)
+        app.bot = FakeSender()
+        await app.cb_logs(FakeCallback(1, "log:tail"))
+        assert len(app.bot.sent) == 1, app.bot.sent
+        assert "сканирую биржи" in app.bot.sent[0]
+        await app.cb_logs(FakeCallback(1, "log:errors"))
+        assert "ошибок и предупреждений в журнале нет" in app.bot.sent[-1]
+    finally:
+        await db.close()
+
+
+def _press(data: str):
+    from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+    message = Message(message_id=5, date=0, chat=Chat(id=1, type="private"))
+    owner = User(id=1, is_bot=False, first_name="Владелец")
+    query = CallbackQuery(id="1", from_user=owner, chat_instance="x", data=data, message=message)
+    return Update(update_id=7, callback_query=query)
+
+
+async def test_old_button_press_is_ignored_and_other_errors_stay_visible(tmp_path, caplog):
+    """Журнал сервера 2026-12-09: обработчик ошибок падал сам (aiogram отдаёт ему одно событие, а не
+    исключение с данными). Проверяем через настоящий диспетчер: старая кнопка — тишина, поломка — видна."""
+    from aiogram import F
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import AnswerCallbackQuery
+
+    from flbot.db import Database
+
+    async def too_old(callback):
+        raise TelegramBadRequest(
+            method=AnswerCallbackQuery(callback_query_id="1"),
+            message="Bad Request: query is too old and thus response can't be queried",
+        )
+
+    async def broken(callback):
+        raise RuntimeError("поломка")
+
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = journal_app(db)
+        app.register()  # обработчики и страж доступа — как на сервере; в сеть тест не ходит
+        app.dp.callback_query(F.data == "stale")(too_old)
+        app.dp.callback_query(F.data == "boom")(broken)
+        caplog.set_level(logging.INFO, logger="flbot.telegram.bot")
+
+        assert await app.dp.feed_update(app.bot, _press("stale")) is True
+        assert "нажата кнопка из старого сообщения — игнорирую" in caplog.text
+
+        with pytest.raises(RuntimeError, match="поломка"):
+            await app.dp.feed_update(app.bot, _press("boom"))
+    finally:
+        await db.close()
 
 
 def test_access_panel_buttons_follow_user_state(tmp_path):

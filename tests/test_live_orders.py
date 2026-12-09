@@ -12,7 +12,7 @@ from flbot.db import Database
 from flbot.engine.proposal import Assessment
 from flbot.models import Order
 from flbot.platforms.freelancercom import parse_page
-from flbot.telegram.bot import ScanStats
+from flbot.telegram.bot import SCAN_NOTHING, SCAN_PAUSED_RUNNING, SCAN_RUNNING, ScanStats
 from flbot.telegram.keyboards import card_keyboard
 from tests.test_bot_parts import _order
 from tests.test_sessions_transfer import SETTINGS_PATH, FakeCallback, callbacks, make_app
@@ -243,9 +243,132 @@ async def test_scan_button_shows_the_list_to_a_paused_user(tmp_path):
         app.run_scan = scan
         await app.cmd_scan(SimpleNamespace(chat=SimpleNamespace(id=1), answer=answer))
         assert "Готово" in answers[-1]
-        # дайджест на паузе не приходит — открытые заказы показываем сразу списком
+        # дайджест на паузе не придёт — открытые заказы показываем сразу списком
         _, text, _ = app.bot.messages[-1]
         assert "Заказы — открыты сейчас" in text and "Первый" in text and PAUSED_NOTE in text
+    finally:
+        await db.close()
+
+
+def scan_button():
+    """Нажатие «🔍 Сканировать»: что кнопка ответила в чат (answers) — списки идут через бот."""
+    answers: list[str] = []
+
+    class Notice:
+        async def edit_text(self, text: str, reply_markup=None) -> None:
+            answers.append(text)
+
+    async def answer(text: str, reply_markup=None) -> Notice:
+        answers.append(text)
+        return Notice()
+
+    return SimpleNamespace(chat=SimpleNamespace(id=1), answer=answer), answers
+
+
+async def scanable_app(db, *keys: str):
+    """Бот с владельцем и открытым заказом под каждым ключом; биржу только что читали."""
+    app = make_app(db)
+    app.bot, app.owner_id = Sender(), 1
+    app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+    for key in keys:
+        await keep(db, kwork(key, f"Заказ {key}"), datetime.now(UTC))
+    return app
+
+
+def scan_returning(stats: ScanStats):
+    """Подмена обхода: ничего не делает, считает вызовы и возвращает заданный итог."""
+
+    async def scan() -> ScanStats:
+        scan.calls += 1
+        return stats
+
+    scan.calls = 0
+    return scan
+
+
+async def test_scan_button_shows_open_orders_when_nothing_is_new(tmp_path):
+    """Жалоба владельца 2026-12-09: с поиском трудно работать. Кнопка «🔍» отвечала «новых нет» —
+    и на этом всё. Теперь вслед за этим сразу список того, что открыто сейчас."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await scanable_app(db, "1", "2")
+        app.run_scan = scan_returning(ScanStats())
+        press, answers = scan_button()
+        await app.cmd_scan(press)
+        assert answers[-1] == SCAN_NOTHING
+        _, text, _ = app.bot.messages[-1]
+        assert "Заказы — открыты сейчас" in text and "Заказ 1" in text and "Заказ 2" in text
+    finally:
+        await db.close()
+
+
+async def test_scan_button_while_a_round_is_running_shows_orders_at_once(tmp_path):
+    """Круг уже идёт (он занимает минуты: модель пишет черновики) — раньше человек получал
+    «результат придёт через минуту» и больше ничего. Теперь уже показанные открытые заказы — сразу,
+    без второго круга; то, что круг отберёт, приедет дайджестом с черновиком, а не этим списком."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await scanable_app(db, "1", "2")
+        await db.mark_delivered(1, [("kwork", "1")])  # первый заказ человеку уже показывали
+        app.run_scan = scan_returning(ScanStats())
+        await app._scan_lock.acquire()
+        try:
+            press, answers = scan_button()
+            await app.cmd_scan(press)
+        finally:
+            app._scan_lock.release()
+        assert answers == [SCAN_RUNNING]
+        assert app.run_scan.calls == 0
+        _, text, _ = app.bot.messages[-1]
+        assert "Заказ 1" in text and "Заказ 2" not in text
+    finally:
+        await db.close()
+
+
+async def test_scan_button_while_a_round_is_running_shows_everything_to_a_paused_user(tmp_path):
+    """На паузе дайджест не придёт — тому, кто на паузе, сразу всё открытое, и список об этом говорит."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await scanable_app(db, "1", "2")
+        await db.kv_set("user_mode:1", "muted")
+        app.run_scan = scan_returning(ScanStats())
+        await app._scan_lock.acquire()
+        try:
+            press, answers = scan_button()
+            await app.cmd_scan(press)
+        finally:
+            app._scan_lock.release()
+        assert answers == [SCAN_PAUSED_RUNNING]
+        _, text, _ = app.bot.messages[-1]
+        assert "Заказ 1" in text and "Заказ 2" in text and PAUSED_NOTE in text
+    finally:
+        await db.close()
+
+
+async def test_scan_button_leaves_new_orders_to_the_digest(tmp_path):
+    """Что-то прошло отбор — оно приезжает дайджестом само, список открытых его не дублирует."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await scanable_app(db, "1")
+        app.run_scan = scan_returning(ScanStats(new=3, passed=2, drafted=1))
+        press, answers = scan_button()
+        await app.cmd_scan(press)
+        assert answers[-1] == "🔍 Готово: новых на биржах 3 · прошло отбор 2 · с черновиком 1."
+        assert not [text for _, text, _ in app.bot.messages if "открыто сейчас" in text]
+    finally:
+        await db.close()
+
+
+async def test_scan_button_says_plainly_when_nothing_is_open_either(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await scanable_app(db)
+        app.run_scan = scan_returning(ScanStats())
+        press, answers = scan_button()
+        await app.cmd_scan(press)
+        assert answers[-1] == (
+            "📚 Открытых заказов сейчас нет. Бот смотрит биржи каждые 1–2 минуты — новое приедет само."
+        )
     finally:
         await db.close()
 
