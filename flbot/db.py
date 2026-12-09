@@ -446,14 +446,6 @@ class Database:
         )
         return [_decode_job(row) for row in await cursor.fetchall()]
 
-    async def jobs_started_today(self) -> int:
-        """Сколько работ взято в работу за сутки — автоматический режим не превышает это."""
-        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-        cursor = await self.conn.execute(
-            "SELECT COUNT(*) FROM jobs WHERE started_at >= ?", (midnight.isoformat(),)
-        )
-        return int((await cursor.fetchone())[0])
-
     # --- настройки ---
 
     async def kv_get(self, key: str, default: Any = None) -> Any:
@@ -471,6 +463,14 @@ class Database:
     async def kv_delete(self, key: str) -> None:
         await self.conn.execute("DELETE FROM kv WHERE key = ?", (key,))
         await self.conn.commit()
+
+    async def kv_items(self, prefix: str) -> dict[str, Any]:
+        """Записи, чьи ключи начинаются с prefix: ключ → значение (например, входы всех людей)."""
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        cursor = await self.conn.execute(
+            "SELECT key, value FROM kv WHERE key LIKE ? ESCAPE '\\'", (pattern,)
+        )
+        return {row["key"]: json.loads(row["value"]) for row in await cursor.fetchall()}
 
 
 def _order_row(order: Order) -> tuple:

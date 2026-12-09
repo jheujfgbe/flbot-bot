@@ -168,6 +168,13 @@ INSIST_NOTE = """
 
 Владелец всё равно решил откликнуться на этот заказ. Поставь can_execute=true и напиши отклик."""
 
+FILES_NOTE = """
+
+К заказу приложены файлы ({count}): {names}
+Исполнитель получит их целиком перед работой, а здесь видны только имена. Их содержание не выдумывай. \
+Если без файлов задание неполное — скажи в clarity, что ясности не хватает, но отклик напиши: одной \
+фразой, что посмотришь файлы перед началом. Такая фраза вопросом не считается."""
+
 
 @dataclass
 class Assessment:
@@ -681,6 +688,11 @@ async def assess_and_propose(
         user += NO_WORKS_NOTE
     if insist:
         user += INSIST_NOTE
+    names = [str(item.get("name") or "") for item in order.files]
+    if names:
+        user += FILES_NOTE.format(
+            count=len(names), names=", ".join(name[:60] for name in names[:15])
+        )
     best: Assessment | None = None
     for attempt in range(1, attempts + 1):
         prompt = user

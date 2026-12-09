@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import ClassVar
 
 from flbot.models import Order
@@ -22,12 +23,18 @@ CATALOG = "https://kwork.ru/projects"
 PAGE_PAUSE = 2.0  # секунд между загрузками страниц каталога
 
 _JS_EXTRACT = """
-() => Array.from(document.querySelectorAll('.want-card')).map(card => {
+() => {
+    // Данные проектов, вложенные в саму страницу: время публикации и файлы заказчика
+    const wants = ((window.stateData || {}).wants) || [];
+    const byId = new Map(wants.map((want) => [String(want.id), want]));
+    return Array.from(document.querySelectorAll('.want-card')).map(card => {
     const pick = (selector) => card.querySelector(selector);
     const text = (element) => element ? element.textContent.replace(/\\s+/g, ' ').trim() : '';
     const link = pick('.wants-card__header-title a');
     const full = pick('.wants-card__description-text div[style="display: none;"]');
     const buyer = pick('.want-payer-statistic a[href*="/user/"]');
+    const id = link ? ((link.getAttribute('href') || '').match(/projects\\/(\\d+)/) || [])[1] : null;
+    const want = id ? byId.get(id) : null;
     return {
         href: link ? link.getAttribute('href') : null,
         title: link ? link.textContent.trim() : null,
@@ -37,8 +44,17 @@ _JS_EXTRACT = """
         client: buyer ? buyer.getAttribute('href') : '',
         stats: Array.from(card.querySelectorAll('.want-card__statistic-item')).map(text),
         informers: Array.from(card.querySelectorAll('.want-card__informers-row span')).map(text),
+        published: want ? (want.date_active || want.date_create || null) : null,
+        files: want && Array.isArray(want.files)
+            ? want.files.map((file) => ({
+                name: file.fname || '',
+                url: file.url || '',
+                size: Number(file.size) || 0,
+              }))
+            : [],
     };
-})
+    });
+}
 """
 
 _AMOUNT = re.compile(r"\d(?:[\d\s\xa0]*\d)?")
@@ -78,6 +94,30 @@ DOABLE_CATEGORIES = {
 }
 CATEGORY_TITLES |= DOABLE_CATEGORIES
 
+KWORK_TZ = timezone(timedelta(hours=3))  # Kwork отдаёт время публикации проектов по Москве
+FILE_MAX_BYTES = 15 * 1024 * 1024  # файл заказчика больше — исполнитель его не получит
+
+
+def _published(text: str | None) -> datetime | None:
+    """Когда проект появился на бирже: Kwork пишет его без зоны, по московскому времени."""
+    try:
+        return datetime.strptime(text or "", "%Y-%m-%d %H:%M:%S").replace(tzinfo=KWORK_TZ)
+    except ValueError:
+        return None
+
+
+def order_files(raw: dict) -> list[dict]:
+    """Файлы заказчика, приложенные к заказу на Kwork: [{name, url, size}]."""
+    return [
+        {
+            "name": str(item.get("name") or "файл"),
+            "url": str(item.get("url")),
+            "size": int(item.get("size") or 0),
+        }
+        for item in (raw or {}).get("files") or []
+        if isinstance(item, dict) and item.get("url")
+    ]
+
 
 def _amount(text: str) -> float | None:
     match = _AMOUNT.search(text or "")
@@ -100,6 +140,9 @@ def parse_card(row: dict, category: int | None = None) -> Order | None:
     if left and any(left.groups()):
         days, hours, minutes = (int(part or 0) for part in left.groups())
         raw["minutes_left"] = (days * 24 + hours) * 60 + minutes
+    files = order_files(row)
+    if files:
+        raw["files"] = files
     client = re.search(r"/user/(\d+)", row.get("client") or "")
     return Order(
         platform=KworkAdapter.id,
@@ -112,6 +155,7 @@ def parse_card(row: dict, category: int | None = None) -> Order | None:
         currency="RUB" if desired is not None else None,
         category=CATEGORY_TITLES.get(category, f"Kwork · категория {category}"),
         client_name=client.group(1) if client else "",
+        published_at=_published(row.get("published")),
         free_to_reply=True,
         raw=raw,
     )

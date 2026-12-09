@@ -242,6 +242,18 @@ def other_sample() -> dict:
 # Нажимать нельзя: открывают браузер с настоящим входом на биржу или запускают работу по ТЗ.
 DANGEROUS = ("send:", "sendgo:", "run:", "fix:", "ses:login:", "ses:check", "kw:form:", "kw:go:")
 DANGEROUS += ("pf:form:", "pf:go:")
+# …и всё, что пишет заказчику на Kwork или ходит туда за файлами: ответ в чат, свои слова,
+# сдача работы в чат. В туре эти кнопки не появляются — их маршруты проверяются отдельно.
+DANGEROUS += ("chat:send:", "chat:go:", "chat:draft:", "chat:own:", "deliver:", "files:")
+CHAT_ROUTES = (
+    "chat:send:customer",
+    "chat:draft:customer",
+    "chat:own:customer",
+    "chat:go:customer",
+    "chat:no:customer",
+    "deliver:kwork:1",
+    "files:kwork:1",
+)
 # «📥 Взять с Kwork» тур нажимает: кабинет продавца в туре подменён пустым (см. tour), и кнопка
 # должна повернуть на «сделаю кворки сам», а не ходить на биржу.
 # «Другой вариант» каждый раз придумывает новое — нажимается по одному разу на кворк и на пример.
@@ -250,7 +262,7 @@ TEXT_LIMIT, CAPTION_LIMIT, CALLBACK_LIMIT = 4096, 1024, 64
 HTML_TAGS = frozenset(
     "a b blockquote code del em i ins pre s span strike strong tg-emoji tg-spoiler u".split()
 )
-AUTOMATION_WORDS = ("Молния", "Авто-отклики", "Авто-выполнение", "🤖 Авто")
+AUTOMATION_WORDS = ("Молния", "Авто-отклики", "Авто-выполнение", "Авто-сдача", "🤖 Авто")
 OWN_BUTTONS = (BTN_USERS, BTN_MODE, BTN_LOGS)
 PERSONA_BUTTONS = (BTN_PERSONA, BTN_PERSONA_DONE, "/persona")
 
@@ -779,6 +791,19 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 bug("маршрут", f"кнопка «{button.text}» ({data}) не обрабатывается")
             if (stage.mark(), len(stage.alerts)) == before:
                 bug("молчит", f"кнопка «{button.text}» ({data}): ни ответа, ни сообщения")
+
+        # 2a. Кнопки чата с заказчиком, файлов с заказа и сдачи работы в туре не появляются —
+        # чтобы не ходить на Kwork настоящим входом, — проверяем только, что они маршрутизируются.
+        for data in CHAT_ROUTES:
+            probe = CallbackQuery.model_construct(
+                id="route",
+                from_user=User(id=actor, is_bot=False, first_name="QA", username="qa"),
+                chat_instance="qa",
+                data=data,
+            )
+            probe._bot = app.bot
+            if scenario.inside and await first_handler(app, "callback_query", probe) is None:
+                bug("маршрут", f"кнопка ({data}) не обрабатывается")
 
         # 2b. Файлы и правка ТЗ: документ без заказа ждёт и присоединяется кнопкой; в режиме
         # правки текст сообщения становится заданием, фото — файлом заказчика.

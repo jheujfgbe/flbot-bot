@@ -17,7 +17,7 @@ from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json, parse_answer
 from flbot.engine.style import check_style, similarity
 from flbot.models import Order
-from flbot.platforms.kwork import parse_card
+from flbot.platforms.kwork import order_files, parse_card
 from flbot.platforms.tg_channels import is_vacancy_post, looks_like_order, parse_channel
 from flbot.telegram.keyboards import PAGE_SIZE
 
@@ -237,6 +237,35 @@ def test_kwork_card_parses_budget_client_and_time_left():
     }
     assert order.client_name == "550953"
     assert parse_card({"href": None, "title": "Без ссылки"}) is None
+
+
+BRIEF_URL = "https://kwork.ru/files/x/26-tester-brief.docx"
+
+
+def test_kwork_card_takes_publication_time_and_customer_files_from_the_page_data():
+    """Kwork вкладывает в страницу каталога данные каждого проекта: время публикации (по Москве)
+    и приложенные заказчиком файлы. Просьба владельца 2026-12-09: бот должен смотреть и файлы заказа."""
+    order = parse_card(
+        {
+            "href": "/projects/3273795",
+            "title": "Протестировать сервис бэкапов",
+            "description": "Нужен отчёт.",
+            "price": "Желаемый бюджет: до 3 000 ₽",
+            "client": "https://kwork.ru/user/1",
+            "stats": [],
+            "informers": ["Предложений: 5"],
+            "published": "2026-12-08 15:33:14",
+            "files": [
+                {"name": "26-tester-brief.docx", "url": BRIEF_URL, "size": 18432},
+                {"name": "без ссылки.docx", "url": "", "size": 10},
+            ],
+        }
+    )
+    assert order.published_at == datetime(2026, 12, 8, 12, 33, 14, tzinfo=UTC)
+    assert order_files(order.raw) == [{"name": "26-tester-brief.docx", "url": BRIEF_URL, "size": 18432}]
+    # данных на странице нет — как раньше: без времени и без файлов
+    bare = parse_card({"href": "/projects/1", "title": "Без данных", "price": "500 ₽", "published": "вчера"})
+    assert bare is not None and bare.published_at is None and order_files(bare.raw) == []
 
 
 def test_channel_post_must_look_like_order():

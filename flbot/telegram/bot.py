@@ -127,6 +127,7 @@ from flbot.telegram.access import (
     until_short,
     until_text,
 )
+from flbot.telegram.cabinet import CabinetMixin
 from flbot.telegram.keyboards import (
     BTN_CANCEL,
     BTN_FILTERS,
@@ -297,6 +298,7 @@ NO_AUTOMATION = "В этом боте автоматика выключена �
 AUTO_SWITCHES = {
     "auto_replies": "Авто-отклики",
     "auto_jobs": "Авто-выполнение ТЗ",
+    "auto_delivery": "Авто-сдача",
     "lightning": "Молния",
 }  # переключатели автоматики: поле AutoConfig → название в боте
 # Кто отправляет отклики сам: «Молния» — лучшие заказы в любом режиме, кроме паузы;
@@ -311,8 +313,13 @@ AUTO_ON = {
         "на подходящие заказы, до {limit} в сутки."
     ),
     "auto_jobs": (
-        "🛠 Авто-выполнение ТЗ включено: в режиме «Авто», как только отклик по заказу ушёл, бот "
-        "берёт заказ в работу и выполняет его. Сдача заказчику — твоя."
+        "🛠 Авто-выполнение ТЗ включено: в режиме «Авто», как только заказчик оформит заказ из "
+        "твоего отклика, бот берёт его в работу и выполняет. Результат приходит архивом на проверку."
+    ),
+    "auto_delivery": (
+        "📦 Авто-сдача включена: в режиме «Авто» бот сам отправляет готовую работу заказчику "
+        "в чат Kwork — по заказам, которые он взял сам. Заработает после первого сообщения "
+        "в чат, отправленного кнопкой."
     ),
     "lightning": (
         "⚡ Молния включена: лучшие заказы бот отправляет сам за пару минут, до {limit} в сутки, "
@@ -426,7 +433,7 @@ def make_archive(folder: Path) -> Path | None:
     return target
 
 
-class BotApp:
+class BotApp(CabinetMixin):
     """Владелец + одобренные пользователи; цикл опроса бирж живёт внутри."""
 
     def __init__(
@@ -489,6 +496,7 @@ class BotApp:
         self._kworks_wanted: set[int] = set()  # кому бот обещал кворки, как только появится анкета
         self._kworks_making: set[int] = set()  # чаты, у которых сейчас делается партия кворков
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
+        self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
 
     # --- базовые вещи ---
 
@@ -620,6 +628,9 @@ class BotApp:
         dp.callback_query(F.data.startswith(("tzdone:", "tzreset:")))(self.cb_tz_done)
         dp.callback_query(F.data == "att")(self.cb_attach)
         dp.callback_query(F.data.startswith(("fix:", "done:", "zip:")))(self.cb_job)
+        dp.callback_query(F.data.startswith("deliver:"))(self.cb_deliver)
+        dp.callback_query(F.data.startswith("chat:"))(self.cb_chat)
+        dp.callback_query(F.data.startswith("files:"))(self.cb_files)
         dp.callback_query(F.data.startswith("pg:"))(self.cb_page)
         dp.callback_query(F.data.startswith(("req:", "usr:")))(self.cb_access)
         dp.callback_query(F.data.startswith("home:"))(self.cb_home)
@@ -696,6 +707,7 @@ class BotApp:
             switches = (
                 f" · 📋 авто-отклики: {'вкл' if auto.auto_replies else 'выкл'}"
                 f" · 🛠 авто-ТЗ: {'вкл' if auto.auto_jobs else 'выкл'}"
+                f" · 📦 авто-сдача: {'вкл' if auto.auto_delivery else 'выкл'}"
             )
         sending = await self.auto_line(chat_id)
         counts = {status: await self.db.count_orders(status) for status in ("passed", "skipped", "new")}
@@ -741,7 +753,13 @@ class BotApp:
             "словами — бот сам разложит рассказ по анкете. Отклики пишутся только по анкете, "
             "без выдуманного опыта.\n"
             "🛠 <b>Работы</b> — выполнение ТЗ: бот берёт заказ, делает файлы в папке, "
-            "присылает архив. Ты проверяешь и сдаёшь заказчику.\n"
+            "присылает архив. Ты проверяешь — и отправляешь заказчику прямо в чат Kwork кнопкой "
+            "«📤 Отправить заказчику».\n"
+            "💬 <b>Чаты Kwork</b> — заказчик написал в чате или оформил заказ из твоего отклика — "
+            "сообщение приходит сюда с готовым ответом: «📤 Отправить ответ» уносит его в чат на "
+            "Kwork (самый первый — со снимком). Свои слова — «✏️ Своими словами».\n"
+            "📎 <b>Файлы с заказа</b> — кнопка на карточке: заказчик приложил к заказу файлы на "
+            "бирже — бот пришлёт их сюда документами. В работу исполнитель получает их сам.\n"
             "✏️ <b>ТЗ и файлы</b> — кнопка на карточке заказа: пришли задание своими словами и "
             "файлы заказчика (документы, таблицы, PDF, архивы), если текст с биржи неполный или "
             "ты хочешь сузить задачу. Отклик и работа пойдут по твоему тексту.\n"
@@ -753,8 +771,8 @@ class BotApp:
         if not is_owner:
             text += (
                 "\n🎛 <b>Режим</b> — твой личный: ✋ ручной, 🤖 авто и ⏸ пауза. Переключатели включают "
-                "авто-отклики, авто-выполнение ТЗ и «Молнию» — бот действует от твоего имени, с твоего "
-                "входа на биржу.\n"
+                "авто-отклики, авто-выполнение ТЗ (после того как заказчик оформит заказ), авто-сдачу "
+                "и «Молнию» — бот действует от твоего имени, с твоего входа на биржу.\n"
                 if self.automation
                 else "\n🎛 <b>Режим</b> — ✋ ручной или ⏸ пауза (ничего не присылать).\n"
             )
@@ -769,7 +787,8 @@ class BotApp:
                 "👥 <b>Доступ</b> — кто может пользоваться ботом: заявки, одобрение, блок.\n"
                 + (
                     "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто / ⏸ пауза. Переключатели под ними — что бот "
-                    "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ, ⚡ Молния "
+                    "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ (после того как "
+                    "заказчик оформит заказ), 📦 авто-сдача, ⚡ Молния "
                     "(лучшие заказы — за пару минут, в любом режиме).\n"
                     if self.automation
                     else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
@@ -936,25 +955,29 @@ class BotApp:
                 "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
                 f"⏸ <b>Пауза</b> — {pause}.\n\n"
                 "Автоматика в этом боте выключена: бот ничего не отправляет и не запускает сам — "
-                "только по кнопкам «📤 Отправить» и «🛠 Выполнить ТЗ»."
+                "только по кнопкам «📤 Отправить» и «🛠 Выполнить ТЗ». Сообщения заказчиков на Kwork "
+                "приходят сюда с готовым ответом — отправляется он кнопкой."
             )
         auto = await self.person_auto(chat_id)
         text = (
             "🎛 <b>Режим и автоматика</b> — твой личный\n\n"
             "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
-            "🤖 <b>Авто</b> — бот сам делает то, что включено переключателями «📋» и «🛠».\n"
+            "🤖 <b>Авто</b> — бот сам делает то, что включено переключателями «📋», «🛠» и «📦».\n"
             f"⏸ <b>Пауза</b> — {pause}.\n\n"
             f"📋 <b>Авто-отклики</b> — в режиме «Авто» бот сам отправляет отклик на подходящие заказы "
             f"(⭐ от {auto.min_fit}/10, ясное ТЗ, без красных флагов), до {auto.max_daily_replies} в сутки.\n"
-            f"🛠 <b>Авто-выполнение ТЗ</b> — в режиме «Авто», как только отклик по заказу ушёл (сам или "
-            "кнопкой), бот берёт заказ в работу и выполняет его; результат приходит архивом на "
-            f"проверку. До {auto.max_daily_jobs} в сутки, одновременно {auto.max_jobs}.\n"
+            "🛠 <b>Авто-выполнение ТЗ</b> — в режиме «Авто», как только заказчик оформит заказ из твоего "
+            "отклика, бот берёт его в работу и выполняет; результат приходит архивом на проверку. "
+            f"Одновременно {auto.max_jobs}.\n"
+            "📦 <b>Авто-сдача</b> — в режиме «Авто» бот сам отправляет готовую работу заказчику в чат "
+            "Kwork — по заказам, которые взял сам. Заработает после первого сообщения в чат, "
+            "отправленного кнопкой.\n"
             f"⚡ <b>Молния</b> — лучшие заказы (⭐ от {auto.lightning_min_fit}/10, ясное ТЗ, до "
             f"{auto.lightning_max_offers} откликов у заказа) бот отправляет сам за пару минут в любом "
             f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n\n"
             "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
             "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе.\n"
-            "Сдача работы заказчику — всегда твоя кнопка."
+            "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
         )
         if (auto.auto_replies or auto.lightning) and not await self.can_send("kwork", chat_id):
             text += "\n\n🌐 Входа на Kwork нет — отправлять некуда: панель «🌐 Биржи»."
@@ -1034,7 +1057,7 @@ class BotApp:
             text = AUTO_ON[field].format(limit=auto.max_daily_replies)
             if field != "lightning" and await self.person_mode(chat_id) != "auto":
                 text += " Переключатель заработает в режиме «Авто»."
-            if field != "auto_jobs" and not await self.can_send("kwork", chat_id):
+            if not await self.can_send("kwork", chat_id):  # всё это идёт с его входа на Kwork
                 text += " Сначала передай вход на Kwork — панель «🌐 Биржи»."
         else:
             text = f"{AUTO_SWITCHES[field]}: выключено"
@@ -1582,6 +1605,9 @@ class BotApp:
         chat_id = message.chat.id
         if await self.finish_filter_edit(message):
             return
+        if self.chat_own_active(chat_id) is not None:  # ждём ответ заказчику в чате Kwork
+            await self.take_chat_own(message)
+            return
         entry = self.wizard.get(chat_id)
         if entry is None and self.tz_active(chat_id) is not None:
             await self.take_tz_text(message)
@@ -1832,15 +1858,6 @@ class BotApp:
             and assessment.clarity >= auto.min_clarity
         )
 
-    def job_eligible(self, item: Processed, auto: AutoConfig) -> bool:
-        """Строже, чем для отклика: работа по силам и не разорительная."""
-        assessment = item.assessment
-        if not self.auto_eligible(item, auto) or assessment is None:
-            return False
-        hours = assessment.hours
-        budget = item.order.budget_min
-        return (hours is None or hours <= auto.max_hours) and (budget is None or budget >= 1000)
-
     def replies_left(self, chat_id: int, platform: str) -> int:
         """Сколько авто-откликов этому человеку на бирже ещё осталось сегодня."""
         today = datetime.now().strftime("%Y%m%d")
@@ -1893,26 +1910,6 @@ class BotApp:
         self._queued.add(key)
         self._outbox.put_nowait((chat_id, item, sender))
         return sender
-
-    async def auto_job_after_reply(self, chat_id: int, order, stored: dict | None) -> None:
-        """В режиме «Авто» с включённым «Авто-выполнением ТЗ» ушедший отклик — сигнал взять заказ
-        в работу. Только тот заказ, на который этот человек действительно откликнулся."""
-        if not self.automation or self.paused or not stored or not stored.get("decision"):
-            return
-        auto = await self.person_auto(chat_id)
-        if not auto.auto_jobs or await self.person_mode(chat_id) != "auto":
-            return
-        assessment = Assessment.from_dict(stored["decision"])
-        assessment.proposal = stored["text"] or assessment.proposal
-        item = Processed(order, Verdict(True, "", assessment.risk, (), True), assessment)
-        if not self.job_eligible(item, auto):
-            return
-        current = await self.db.job_get(order.platform, order.external_id)
-        busy = current is not None and current["status"] in {"running", "waiting"}
-        spent = await self.db.jobs_started_today() >= auto.max_daily_jobs
-        if busy or spent or await self.db.job_count("running") >= auto.max_jobs:
-            return
-        await self.start_job(order, requester=chat_id, auto=True)
 
     # --- авто-отправка откликов: «Молния» и «Авто-отклики» ---
 
@@ -1990,7 +1987,6 @@ class BotApp:
                 reply_markup=await self.card_buttons(item, chat_id),
             )
             await self.send_shot(chat_id, result)  # снимок формы: что реально ушло на биржу
-            await self.auto_job_after_reply(chat_id, order, stored)
             return
         if result.unconfirmed:
             # Кнопку нажали, а чем Kwork подтверждает отправку, бот не понял — решает человек.
@@ -2666,13 +2662,15 @@ class BotApp:
             order_key(item) in await self.ready_keys(chat_id, items or [item])
         )
         already_sent = key in await self.replied_keys(chat_id)
+        can_send = await self.can_send(item.order.platform, chat_id)
         return card_keyboard(
             item,
             drafted=drafted,
-            can_send=await self.can_send(item.order.platform, chat_id),
+            can_send=can_send,
             already_sent=already_sent,
             gone=self.pipeline.gone(item.order),
             edited=not edit.empty,
+            files=len(item.order.files) if can_send else 0,  # файлы с биржи отдаёт только вход
         )
 
     # --- ТЗ и файлы: правка задания своими словами ---
@@ -2767,6 +2765,17 @@ class BotApp:
                 + ("…" if len(edit.files) > 10 else "")
                 if edit.files
                 else "📎 Файлов нет."
+            ),
+            *(
+                [
+                    "📎 С самого заказа на бирже ("
+                    + str(len(order.files))
+                    + "): "
+                    + esc(", ".join(str(item.get("name") or "файл")[:40] for item in order.files[:10]))
+                    + " — исполнитель получит и их, присылать не нужно."
+                ]
+                if order.files
+                else []
             ),
             "",
             "Пришли задание сообщением — оно заменит текст ТЗ, когда бот пишет отклик и делает "
@@ -2980,7 +2989,14 @@ class BotApp:
                 left = record.get("at", 0) - time.time()
                 if left > 0:
                     text += f" · примерно через {_minutes(left)}"
-            await answer(text, reply_markup=job_keyboard(key, finished=job["status"] == "done"))
+            await answer(
+                text,
+                reply_markup=job_keyboard(
+                    key,
+                    finished=job["status"] == "done",
+                    deliver=await self.deliverable(chat_id, key),
+                ),
+            )
 
     async def cmd_jobs(self, message: Message) -> None:
         await self.show_jobs(message.chat.id, message.answer)
@@ -3049,16 +3065,28 @@ class BotApp:
         """Работа — по ТЗ, как его видит этот человек: его текст задания и его файлы в input/.
 
         Возвращаются заказ с правкой и имена файлов заказчика. brief.md пишется заново —
-        правку могли добавить и после первого круга, через «🔧 Доработать».
+        правку могли добавить и после первого круга, через «🔧 Доработать». Файлы, приложенные
+        к заказу на самой бирже, тоже лежат в input/: исполнитель читает их вместе с ТЗ.
         """
         names = sorted(path.name for path in (folder / INPUT_DIR).glob("*") if path.is_file())
         folder.mkdir(parents=True, exist_ok=True)
+        missing: list[str] = []
         if chat_id is not None:
             order, edit = await self.order_tz(chat_id, order)
             if edit.files:
                 key = (chat_id, order.platform, order.external_id)
                 names = self.tz.copy_into(*key, edit, folder / INPUT_DIR)
-        (folder / "brief.md").write_text(brief_file(order, names), encoding="utf-8")
+            if order.files and await self.can_send("kwork", chat_id):
+                added, missing = await self.site_files_into(chat_id, order, folder / INPUT_DIR)
+                names = sorted(set(names) | set(added))
+        brief = brief_file(order, names)
+        if missing:
+            brief += (
+                "\n\n## Файлы с биржи, которые не получилось скачать\n"
+                + "\n".join(f"- {name}" for name in missing)
+                + "\nОни у заказчика были, но исполнителю недоступны — скажи об этом в отчёте."
+            )
+        (folder / "brief.md").write_text(brief, encoding="utf-8")
         return order, names
 
     # --- биржи: вход и отправка откликов ---
@@ -3346,8 +3374,6 @@ class BotApp:
                     else ""
                 )
             await self.say(chat_id, text)
-            stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
-            await self.auto_job_after_reply(chat_id, order, stored)
             return
         text = esc(result.text) + label
         if result.unconfirmed:
@@ -3385,10 +3411,6 @@ class BotApp:
             else:
                 text += " Как Kwork подтверждает отправку, я не понял — в следующий раз снова спрошу."
             await callback.answer("Отмечено как отправленный")
-            order = await self.db.get_order(platform, external_id)
-            if order is not None:
-                stored = await self.db.get_proposal(platform, external_id, str(chat_id))
-                await self.auto_job_after_reply(chat_id, order, stored)
         else:
             text = "Понял: отклик не ушёл. Нажми «📤» ещё раз, когда захочешь отправить."
             await callback.answer("Понял, не отправлено")
@@ -4191,11 +4213,25 @@ class BotApp:
         )
         if review["issues"]:
             text += "\n⚠️ <b>Замечания</b>\n" + "\n".join(f"— {esc(issue)}" for issue in review["issues"])
-        text += (
-            "\n\n📁 Файлы — в архиве ниже. Проверь их, затем отправь заказчику на бирже и нажми "
-            "«✅ Сдано заказчику»."
+        # «Авто-сдача»: работу, взятую самой после оформленного заказа, бот может отдать и сама.
+        delivered = (
+            accepted
+            and auto
+            and await self.maybe_deliver_auto(
+                requester, order, {"status": "ready", "report": report}, folder
+            )
         )
-        await self.announce_job(key, auto, text, folder=folder, requester=requester, title=order.title)
+        await self.announce_job(
+            key,
+            auto,
+            text,
+            folder=folder,
+            requester=requester,
+            title=order.title,
+            closing=True,
+            delivered=delivered,
+        )
+        await self.start_queued_jobs()  # слот освободился: оформленные заказы, ждавшие его, — в работу
 
     def _job_wait_notifier(self, order, requester: int, auto: bool):
         """Работа начала ждать перегруженную модель — сказать тем, кто её ждёт, а не молчать."""
@@ -4314,6 +4350,23 @@ class BotApp:
             log.info("работа %s %s", key, why)
             self.spawn(self._retry_job_later(key, JOB_RESUME_DELAY))
 
+    async def job_footer(self, chat_id: int, key: str, *, delivered: bool) -> str:
+        """Чем заканчивается сообщение о готовой работе: что делать с файлами."""
+        if delivered:
+            return (
+                "\n\n📦 Работа уже ушла заказчику в чат Kwork. Чтобы заказ считался сданным, нажми "
+                "«Сдать работу» в самом заказе на Kwork."
+            )
+        if await self.deliverable(chat_id, key):
+            return (
+                "\n\n📁 Файлы — в архиве ниже. Проверь их и отправь заказчику кнопкой «📤 Отправить "
+                "заказчику в чат Kwork» — или сдай через заказ на Kwork и нажми «✅ Сдано заказчику»."
+            )
+        return (
+            "\n\n📁 Файлы — в архиве ниже. Проверь их, затем отправь заказчику на бирже и нажми "
+            "«✅ Сдано заказчику»."
+        )
+
     async def announce_job(
         self,
         key: str,
@@ -4323,14 +4376,29 @@ class BotApp:
         folder: Path | None = None,
         requester: int | None = None,
         title: str = "",
+        closing: bool = False,
+        delivered: bool = False,
     ) -> None:
-        """Итог работы: текст, архив с файлами и кнопки. Кому — см. job_audience."""
+        """Итог работы: текст, архив с файлами и кнопки. Кому — см. job_audience.
+
+        closing — готовая работа: текст заканчивается тем, что делать с файлами, — оно своё
+        для каждого, кому пишем (кому-то доступна отправка заказчику в чат).
+        """
         for chat_id in await self.job_audience(requester, auto):
-            await self.say(chat_id, text)
+            shown = text
+            if closing:
+                shown += await self.job_footer(chat_id, key, delivered=delivered)
+            await self.say(chat_id, shown)
             if folder is not None:
                 await self.send_archive(chat_id, folder, title or key)
-            if text.startswith(("✅", "⚠️", "❌")):
-                await self.say(chat_id, "Действия по работе:", reply_markup=job_keyboard(key, finished=False))
+            if shown.startswith(("✅", "⚠️", "❌")):
+                await self.say(
+                    chat_id,
+                    "Действия по работе:",
+                    reply_markup=job_keyboard(
+                        key, finished=False, deliver=await self.deliverable(chat_id, key)
+                    ),
+                )
 
     async def send_archive(self, chat_id: int, folder: Path, title: str) -> None:
         archive = await asyncio.to_thread(make_archive, folder)
@@ -4407,6 +4475,7 @@ class BotApp:
             self.config.mode = "manual" if self.config.mode == "auto" else self.config.mode
             self.config.auto.auto_replies = False
             self.config.auto.auto_jobs = False
+            self.config.auto.auto_delivery = False
             self.config.auto.lightning = False
 
     async def run(self, registry, poll_interval_sec: int, poll_jitter_sec: int) -> None:
@@ -4429,6 +4498,7 @@ class BotApp:
         restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
         if self.automation:
             self.spawn(self.sender_loop())
+        self.spawn(self.cabinet_loop())  # отклики и чаты Kwork: своим ходом, скан не тормозит
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))
         await self.resume_waiting_jobs()

@@ -1,0 +1,828 @@
+"""Кабинет продавца на Kwork после отклика: судьба откликов, чаты с заказчиками, файлы проекта.
+
+Kwork вкладывает всё нужное в сами страницы: «Мои отклики» (/offers) отдаёт по каждому отклику
+статус и данные проекта (в том числе приложенные файлы), «Чат» (/inbox) — список переписок.
+Читается только это; сообщение в чате набирается в поле и уходит кнопкой — и только когда
+человек нажал «отправить».
+
+Снято с живого кабинета 2026-12-09: чтение проверено на настоящих откликах, чатах и файлах.
+Отправка сообщения проверена только по скриптам самой биржи (conversations-*.js): она уходит
+запросом к /sendmessage и отвечает JSON, вложения грузятся сразу после выбора. Настоящей
+переписки с заказчиком у владельца ещё не было — первый раз сообщение уходит со снимком
+и после кнопки человека.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from html import unescape
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote
+
+from flbot.core.tz import safe_name
+from flbot.models import Order
+from flbot.platforms.browser import (
+    AUTH_LOST,
+    HOWTO,
+    SendResult,
+    SessionError,
+    Sessions,
+    _screenshot,
+    _type_text,
+)
+from flbot.platforms.kwork import CATEGORY_TITLES, FILE_MAX_BYTES, _published
+
+OFFERS_URL = "https://kwork.ru/offers"
+INBOX_URL = "https://kwork.ru/inbox"
+CHAT_URL = "https://kwork.ru/inbox/{login}"
+PROJECT_URL = "https://kwork.ru/projects/{want_id}"
+
+# Судьба отклика — словами Kwork (его собственная логика статуса в offers_*.js):
+SENT = "sent"  # «Ещё не просмотрено»
+VIEWED = "viewed"  # «Просмотрено»
+ORDERED = "ordered"  # «Заказ создан»: заказчик оформил заказ прямо из отклика — это одобрение
+REJECTED = "rejected"  # «Отклонено»
+STOPPED = "stopped"  # «Остановлено»
+MODERATION = "moderation"  # «Отклонено модератором»
+STATE_TITLES = {
+    SENT: "Отправлен",
+    VIEWED: "Просмотрено",
+    ORDERED: "Заказ создан",
+    REJECTED: "Отклонено",
+    STOPPED: "Остановлено",
+    MODERATION: "Отклонено модератором",
+}
+
+CHAT_EDITOR = ".kwork-conversation__footer .trumbowyg-editor[contenteditable=true]"
+CHAT_FILE_INPUT = ".kwork-conversation__footer input[type=file]"
+CHAT_SEND_BUTTON = "#conversation-send-message-button"
+CHAT_TEXT_MAX = 4000  # столько знаков разрешает поле чата (счётчик «/ 4000»)
+CHAT_FILE_MAX = 25 * 1024 * 1024  # архив больше не прикрепляем: лимит биржи неизвестен
+DELIVER_FILE_MAX = 50 * 1024 * 1024  # больше Telegram документом не отдаёт
+
+
+@dataclass(frozen=True)
+class CabinetFile:
+    name: str
+    url: str
+    size: int = 0
+
+
+@dataclass(frozen=True)
+class OfferState:
+    """Один отклик этого продавца: что с ним стало и что за проект."""
+
+    want_id: str
+    state: str
+    title: str
+    status: str = ""
+    read_status: int = 0
+    price: float | None = None
+    days: int | None = None
+    comment: str = ""
+    rejected: str = ""
+    customer_id: str = ""
+    customer_login: str = ""  # адрес чата с заказчиком — /inbox/<login>
+    description: str = ""
+    files: tuple[CabinetFile, ...] = ()
+    budget: float | None = None
+    category: str = ""
+    published: str = ""
+    want_status: str = ""
+    seller_id: str = ""  # сам продавец — по нему отличаем свои сообщения в чатах
+
+    @property
+    def project_url(self) -> str:
+        return PROJECT_URL.format(want_id=self.want_id)
+
+    def to_order(self) -> Order:
+        """Проект как заказ бота: по отклику, отправленному руками, тоже можно взять ТЗ в работу."""
+        category_id = int(self.category) if self.category.isdigit() else 0
+        files = [{"name": file.name, "url": file.url, "size": file.size} for file in self.files]
+        return Order(
+            platform="kwork",
+            external_id=self.want_id,
+            title=self.title or f"Заказ Kwork {self.want_id}",
+            description=self.description,
+            url=self.project_url,
+            budget_min=self.budget,
+            budget_max=self.budget,
+            currency="RUB" if self.budget is not None else None,
+            category=CATEGORY_TITLES.get(category_id, "Kwork"),
+            client_name=self.customer_id,
+            published_at=_published(self.published),
+            free_to_reply=True,
+            raw={"files": files},
+        )
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """Переписка из списка чатов: кто, сколько непрочитанного и последнее сообщение."""
+
+    user_id: str
+    login: str
+    unread: int = 0
+    last_mid: str = ""
+    last_time: int = 0
+    last_from: str = ""
+    last_text: str = ""
+    has_order: bool = False
+    is_support: bool = False
+    is_moderator: bool = False
+
+    @property
+    def url(self) -> str:
+        return CHAT_URL.format(login=quote(self.login, safe=""))
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    mid: str
+    sender: str
+    text: str
+    time: int = 0
+    mine: bool = False
+    files: tuple[CabinetFile, ...] = ()
+    unread: bool = False
+    order_id: str = ""
+
+
+@dataclass
+class Cabinet:
+    offers: list[OfferState] = field(default_factory=list)
+    chats: list[Conversation] = field(default_factory=list)
+    actor_id: str = ""  # сам продавец: его сообщения в чатах не «новые»
+    active_orders: int = 0  # заказов в работе по счётчику Kwork
+    error: str = ""  # пусто — кабинет прочитался
+
+
+@dataclass
+class ChatRead:
+    messages: list[ChatMessage] = field(default_factory=list)
+    error: str = ""
+
+
+def _plain(value: Any) -> str:
+    """Текст из того, что отдал Kwork: без тегов и сущностей, с нормальными переносами."""
+    text = unescape(str(value or ""))
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</(p|div|li)>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(float(str(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _float(value: Any) -> float | None:
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _flag(value: Any) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
+
+def _files(items: Any) -> tuple[CabinetFile, ...]:
+    """Файлы из данных Kwork — форма может отличаться, берём первое непустое имя и адрес."""
+    out: list[CabinetFile] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("src") or item.get("link") or item.get("href") or "")
+        if not url:
+            continue
+        name = item.get("fname") or item.get("name") or item.get("filename") or item.get("title")
+        name = _plain(name) or unquote(url.rsplit("/", 1)[-1]) or "файл"
+        out.append(CabinetFile(name=name[:120], url=url, size=_int(item.get("size"))))
+    return tuple(out)
+
+
+def offer_state(status: str, read_status: int) -> str:
+    """Статус отклика по правилам самого Kwork: «Заказ создан» — заказчик оформил заказ из отклика."""
+    alive = status in ("active", "cancel")
+    if (read_status == 2 and alive) or status == "done":
+        return ORDERED
+    if alive:
+        return VIEWED if read_status == 1 else SENT
+    if status == "delete":
+        return REJECTED
+    if status == "stop":
+        return STOPPED
+    if status == "reject":
+        return MODERATION
+    return status or "unknown"
+
+
+def parse_offer(entry: dict) -> OfferState:
+    """Отклик из данных страницы. entry.userId и entry.user — сам продавец, заказчик — в want.user."""
+    want = entry.get("want") or {}
+    order = entry.get("order") or {}
+    customer = want.get("user") or {}
+    status = str(entry.get("status") or "")
+    read_status = _int(entry.get("readStatus"))
+    duration = _int(order.get("duration"))
+    return OfferState(
+        want_id=str(entry.get("wantId") or want.get("id") or ""),
+        state=offer_state(status, read_status),
+        title=_plain(want.get("name")),
+        status=status,
+        read_status=read_status,
+        price=_float(order.get("price")),
+        days=duration // 86_400 if duration else None,
+        comment=_plain(entry.get("comment")),
+        rejected=_plain(entry.get("rejectedText")),
+        customer_id=str(customer.get("USERID") or ""),
+        customer_login=str(customer.get("username") or ""),  # чат с заказчиком — /inbox/<его имя>
+        description=_plain(want.get("description")),
+        files=_files(want.get("files")),
+        budget=_float(want.get("priceLimit")),
+        category=str(want.get("category_id") or ""),
+        published=str(want.get("date_active") or want.get("date_create") or ""),
+        want_status=str(want.get("status") or ""),
+        seller_id=str(entry.get("userId") or ""),
+    )
+
+
+def parse_conversation(item: dict) -> Conversation:
+    last = item.get("lastMessage") or {}
+    return Conversation(
+        user_id=str(item.get("USERID") or item.get("user_id") or ""),
+        login=str(item.get("username") or ""),
+        unread=_int(item.get("unread_count")),
+        last_mid=str(item.get("MID") or last.get("MID") or ""),
+        last_time=_int(item.get("time") or last.get("time")),
+        last_from=str(item.get("MSGFROM") or last.get("MSGFROM") or ""),
+        last_text=_plain(item.get("message") or last.get("message")),
+        has_order=_flag(item.get("has_active_order")),
+        is_support=_flag(item.get("is_support")),
+        is_moderator=_flag(item.get("is_moderator")),
+    )
+
+
+def parse_messages(messages: list, actor_id: str) -> list[ChatMessage]:
+    return [
+        ChatMessage(
+            mid=str(item.get("MID") or ""),
+            sender=str(item.get("MSGFROM") or ""),
+            text=_plain(item.get("message")),
+            time=_int(item.get("time")),
+            mine=str(item.get("MSGFROM") or "") == actor_id and bool(actor_id),
+            files=_files(item.get("files")),
+            unread=_int(item.get("unread")) > 0,
+            order_id=str(item.get("created_order_id") or ""),
+        )
+        for item in messages or []
+        if isinstance(item, dict) and (item.get("message") or item.get("files"))
+    ]
+
+
+# --- что читается из страниц ---
+
+_OFFERS_JS = "() => ((window.stateData || {}).offers) || []"
+_OFFERS_READY = "() => Array.isArray((window.stateData || {}).offers)"
+_COUNTERS_JS = (
+    "() => { const s = window.stateData || {}; return {lastPage: s.lastPage,"
+    " orders: s.workerActiveOrdersCount, unread: s.unreadDialogCount}; }"
+)
+OFFERS_PAGES = 3  # сколько страниц «Моих откликов» читать: по 12 откликов на странице, свежие первыми
+
+
+def _counters(page) -> dict:
+    try:
+        return page.evaluate(_COUNTERS_JS) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# Список переписок живёт в компонентах Vue: у каждой строки — объект переписки; там же ищем
+# идентификатор самого продавца (actorId), чтобы отличать свои сообщения от чужих.
+_INBOX_JS = """
+() => {
+  const items = [];
+  let actor = '';
+  for (const li of document.querySelectorAll('li.chat__list-item')) {
+    const item = li.__vue__ && li.__vue__.$props && li.__vue__.$props.item;
+    if (!item) continue;
+    items.push(item);
+    for (let vm = li.__vue__, level = 0; vm && level < 8 && !actor; vm = vm.$parent, level++) {
+      if (vm.$data && vm.$data.actorId) actor = String(vm.$data.actorId);
+    }
+  }
+  return {actor, items};
+}
+"""
+_CONVERSATION_JS = """
+() => {
+  const el = document.querySelector('.kwork-conversation__list');
+  const vm = el && el.__vue__;
+  const props = vm && vm.$data && vm.$data.chatProps;
+  if (!props) return null;
+  return {userId: String(props.conversationUserId || ''), messages: props.messages || []};
+}
+"""
+_CONVERSATION_READY = """
+() => {
+  const el = document.querySelector('.kwork-conversation__list');
+  const vm = el && el.__vue__;
+  return !!(vm && vm.$data && vm.$data.chatProps);
+}
+"""
+
+
+def read_offers(page, deep: bool = True) -> list[OfferState]:
+    """«Мои отклики» продавца, чей вход открыт в этом окне, — свежие первыми.
+
+    Страница уже открыта тем, кто вызвал. deep — прочитать и следующие, до OFFERS_PAGES;
+    в светлом круге хватает первой: на ней самые свежие отклики, с ними и происходят события.
+    """
+    page.wait_for_function(_OFFERS_READY, timeout=25_000)
+    offers = [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
+    pages = min(_int(_counters(page).get("lastPage")), OFFERS_PAGES) if deep else 1
+    for number in range(2, pages + 1):
+        page.goto(f"{OFFERS_URL}?page={number}", wait_until="domcontentloaded", timeout=60_000)
+        page.wait_for_function(_OFFERS_READY, timeout=25_000)
+        offers += [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
+    return offers
+
+
+def read_inbox(page) -> tuple[str, list[Conversation]]:
+    """Список чатов: (идентификатор продавца, переписки). Чаты не открываются — ничего
+    не помечается прочитанным."""
+    page.goto(INBOX_URL, wait_until="domcontentloaded", timeout=60_000)
+    page.wait_for_function(
+        "() => !!(window.stateData && window.stateData.pageName === 'inbox')", timeout=25_000
+    )
+    page.wait_for_timeout(2_500)  # список дорисовывается после загрузки страницы
+    try:
+        data = page.evaluate(_INBOX_JS) or {}
+    except Exception:  # noqa: BLE001 — страница могла перерисоваться
+        data = {}
+    return str(data.get("actor") or ""), [parse_conversation(item) for item in data.get("items") or []]
+
+
+def read_conversation(page, login: str) -> list[ChatMessage]:
+    """Сообщения одной переписки. Открытие помечает её прочитанной у продавца — читать только
+    тогда, когда новое сообщение сейчас же уйдёт человеку в Telegram."""
+    page.goto(CHAT_URL.format(login=quote(login, safe="")), wait_until="domcontentloaded", timeout=60_000)
+    page.wait_for_function(_CONVERSATION_READY, timeout=25_000)
+    page.wait_for_timeout(1_500)
+    actor, _ = read_inbox_actor(page)
+    data = page.evaluate(_CONVERSATION_JS) or {}
+    return parse_messages(data.get("messages"), actor)
+
+
+def read_inbox_actor(page) -> tuple[str, list[Conversation]]:
+    """Кто я — из списка переписок, который лежит на странице чата слева."""
+    try:
+        data = page.evaluate(_INBOX_JS) or {}
+    except Exception:  # noqa: BLE001
+        data = {}
+    return str(data.get("actor") or ""), [parse_conversation(item) for item in data.get("items") or []]
+
+
+def download(context, url: str, limit: int = FILE_MAX_BYTES) -> bytes | None:
+    """Файл по ссылке из данных биржи. None — не скачался, это не файл или он слишком велик.
+
+    context — контекст браузера с входом или просто клиент без входа: у них разный доступ к запросам.
+    """
+    try:
+        response = getattr(context, "request", context).get(url, timeout=40_000)
+        if response.status != 200:
+            return None
+        body = response.body()
+        kind = (response.headers.get("content-type") or "").lower()
+    except Exception:  # noqa: BLE001 — ссылка могла протухнуть, сеть — моргнуть
+        return None
+    if not body or "text/html" in kind or len(body) > limit:
+        return None
+    return body
+
+
+# --- работа с входом конкретного человека ---
+
+
+def _open_cabinet(stack: ExitStack, playwright, sessions: Sessions, chat_id: int, url: str):
+    """Страница кабинета с входом этого человека: (источник, контекст, страница) или текст неудачи."""
+    failure = f"нет входа на Kwork — {HOWTO}"
+    for source in sessions.sources("kwork", chat_id):
+        try:
+            context = stack.enter_context(sessions.open_context(playwright, "kwork", chat_id, source))
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            page.wait_for_timeout(1_200)
+            if any(part in page.url for part in ("/login", "/register", "/signin")):
+                raise SessionError(f"{AUTH_LOST}: сохранённая сессия не сработала")
+            return source, context, page
+        except SessionError as exc:
+            failure = str(exc)
+        except Exception as exc:  # noqa: BLE001 — страница могла не открыться по многим причинам
+            failure = f"Кабинет Kwork не открылся: {exc.__class__.__name__}"
+        stack.close()  # закрыть неудачный контекст и попробовать следующий источник
+    return failure
+
+
+def _read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabinet:
+    """Кабинет одним заходом. Светлый круг (deep=False) — первая страница «Моих откликов», а
+    чаты — только если биржа говорит, что есть непрочитанные: аккаунт без нужды не дёргаем.
+    Полный круг — все страницы откликов и список чатов."""
+
+    from playwright.sync_api import sync_playwright
+
+    cabinet = Cabinet()
+    with sync_playwright() as playwright, ExitStack() as stack:
+        opened = _open_cabinet(stack, playwright, sessions, chat_id, OFFERS_URL)
+        if isinstance(opened, str):
+            cabinet.error = opened
+            return cabinet
+        source, context, page = opened
+        quiet = False
+        try:
+            cabinet.offers = read_offers(page, deep)
+            counters = _counters(page)
+            cabinet.active_orders = _int(counters.get("orders"))
+            quiet = not deep and counters.get("unread") == 0  # счётчик известен и равен нулю
+        except Exception as exc:  # noqa: BLE001
+            cabinet.error = f"«Мои отклики» не прочитались: {exc.__class__.__name__}"
+        if not quiet:
+            try:
+                cabinet.actor_id, cabinet.chats = read_inbox(page)
+            except Exception as exc:  # noqa: BLE001
+                cabinet.error = cabinet.error or f"Чаты Kwork не прочитались: {exc.__class__.__name__}"
+        if not cabinet.error:
+            # Биржа может продлевать сессию при заходе — обновлённую сохраняем, как после отправки
+            # отклика. С ошибкой не сохраняем: вдруг вход уже потерян, файл с хорошей сессией не трогаем.
+            sessions.remember(context, page, "kwork", chat_id, source)
+    if not cabinet.actor_id:  # чатов нет — продавец всё равно известен из откликов
+        cabinet.actor_id = next((offer.seller_id for offer in cabinet.offers if offer.seller_id), "")
+    return cabinet
+
+
+def _read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright, ExitStack() as stack:
+        login_url = CHAT_URL.format(login=quote(login, safe=""))
+        opened = _open_cabinet(stack, playwright, sessions, chat_id, login_url)
+        if isinstance(opened, str):
+            return ChatRead(error=opened)
+        _source, _context, page = opened
+        try:
+            return ChatRead(messages=read_conversation(page, login))
+        except Exception as exc:  # noqa: BLE001
+            return ChatRead(error=f"Чат Kwork не прочитался: {exc.__class__.__name__}")
+
+
+def _download_all(
+    context,
+    items: list[dict],
+    limit: int,
+    fetched: list[tuple[str, bytes]],
+    budget: int | None = None,
+) -> list[dict]:
+    """Скачать файлы списком; возвращает те, что не скачались. Имя — безопасное для папки.
+
+    budget — сколько места все файлы могут занять вместе: не влезающее считается неполученным.
+    """
+    missing: list[dict] = []
+    used = sum(len(body) for _, body in fetched)
+    for item in items:
+        body = download(context, str(item.get("url")), limit)
+        if body is not None and budget is not None and used + len(body) > budget:
+            body = None
+        if body is None:
+            missing.append(item)
+        else:
+            used += len(body)
+            fetched.append((safe_name(str(item.get("name") or "файл")), body))
+        time.sleep(0.3)
+    return missing
+
+
+def _fetch_files(
+    sessions: Sessions | None,
+    chat_id: int | None,
+    files: list[dict],
+    limit: int = FILE_MAX_BYTES,
+    budget: int | None = None,
+) -> list[tuple[str, bytes]]:
+    """Скачать файлы заказчика с заказа. Kwork отдаёт их только входящему — берём входом этого
+    человека; то, что входом не взять (или входа нет), пробуем как есть: вдруг ссылка публичная.
+
+    limit — больше одного файла не брать, budget — больше столько всеми файлами вместе.
+"""
+    from playwright.sync_api import sync_playwright
+
+    items = files[:30]
+    fetched: list[tuple[str, bytes]] = []
+    if not items:
+        return fetched
+    with sync_playwright() as playwright:
+        missing = items
+        if sessions is not None and chat_id is not None:
+            for source in sessions.sources("kwork", chat_id):
+                try:
+                    with sessions.open_context(playwright, "kwork", chat_id, source) as context:
+                        left = _download_all(context, missing, limit, fetched, budget)
+                except Exception:  # noqa: BLE001 — этот источник не сработал, пробуем следующий
+                    continue
+                missing = left
+                if fetched:
+                    break  # вход работает; что и так не взялось — попробуем без входа
+        if missing:
+            public = playwright.request.new_context()
+            try:
+                _download_all(public, missing, limit, fetched, budget)
+            finally:
+                public.dispose()
+    return fetched
+
+
+# Что страница знает о набранном и прикреплённом (из скриптов самого Kwork, conversations-*.js):
+# текст перед отправкой лежит в скрытом поле message_body — редактор переносит его туда сам;
+# файлы грузятся на биржу сразу после выбора и попадают в window.appFiles.files, где у принятого
+# есть file_id, а у отвергнутого — result "error".
+_FILES_STATE_JS = """
+() => {
+  const files = ((window.appFiles || {}).files) || [];
+  if (!files.length) return 'none';
+  const failed = files.filter((file) => file.result === 'error');
+  if (failed.length) {
+    return 'error:' + failed.map((file) => (file.file_name || 'файл') + ' — ' + (file.error || ''))
+      .join('; ');
+  }
+  return files.every((file) => file.file_id && file.result !== 'loading') ? 'ok' : 'loading';
+}
+"""
+_BODY_JS = (
+    "() => { const field = document.querySelector('.kwork-conversation__footer "
+    "textarea[name=message_body]'); return field ? String(field.value || '') : ''; }"
+)
+# Почему у переписки нет поля для сообщения — таблица самой страницы (chatPrivateMessageStatuses)
+CHAT_LOCKED = {
+    105: "это чат со службой поддержки Kwork",
+    107: "заказчик временно заблокирован",
+    108: "заказчик заблокирован на бирже",
+    109: "заказчик закрыл для себя личные сообщения",
+    110: "ты закрыл сообщения от этого заказчика",
+    111: "переписка закрыта с обеих сторон",
+    112: "Kwork ограничил эту переписку как рассылку",
+    114: "аккаунт заказчика удалён",
+    118: "твой аккаунт заблокирован на бирже",
+    121: "Kwork просит сначала завершить настройку профиля продавца",
+}
+_FORM_STATUS_JS = """
+() => {
+  const el = document.querySelector('.kwork-conversation__list');
+  const vm = el && el.__vue__;
+  const props = vm && vm.$data && vm.$data.chatProps;
+  const status = props && props.chatPrivateMessageStatusProps;
+  return status ? Number(status.privateMessageStatus) || 0 : 0;
+}
+"""
+_FORM_ERROR_JS = (
+    "() => { const el = document.querySelector('.kwork-conversation__footer "
+    ".message-form-control__error'); return el && el.offsetParent ? el.innerText.trim() : ''; }"
+)
+_BUTTON_LIVE_JS = (
+    "() => { const button = document.querySelector('#conversation-send-message-button');"
+    " return !!button && !button.disabled && !button.classList.contains('disabled'); }"
+)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _body_has(page, text: str) -> bool:
+    """Текст дошёл до скрытого поля, которое Kwork и отправляет на биржу.
+
+    Поле хранит разметку редактора (абзацы в <div>), сравниваем без тегов.
+    """
+    wanted = _squash(text)
+    typed = _squash(re.sub(r"<[^>]+>", " ", page.evaluate(_BODY_JS)))
+    return not wanted or (typed.startswith(wanted[:20]) and wanted[-20:] in typed)
+
+
+def _attach(page, path: str) -> str:
+    """Прикрепить файл и дождаться, пока биржа его примет. Пустая строка — готово."""
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        size = Path(path).stat().st_size
+        page.locator(CHAT_FILE_INPUT).first.set_input_files(path, timeout=10_000)
+    except Exception:  # noqa: BLE001
+        return f"файл «{name}» не прикрепился"
+    # Крупный файл грузится дольше: на каждые 150 КБ — своя секунда к ожиданию.
+    deadline = time.monotonic() + 20 + min(120, size / 150_000)
+    while time.monotonic() < deadline:
+        try:
+            state = page.evaluate(_FILES_STATE_JS)
+        except Exception:  # noqa: BLE001 — страница перерисовалась
+            state = "loading"
+        if state == "ok":
+            page.wait_for_timeout(500)
+            return ""
+        if state.startswith("error"):
+            return f"файл «{name}» биржа не приняла ({state[6:].strip() or 'без объяснения'})"
+        page.wait_for_timeout(500)
+    return f"файл «{name}» не загрузился на биржу за отведённое время"
+
+
+def _compose(page, text: str, paths: list[str]) -> str:
+    """Набрать сообщение и прикрепить файлы. Пустая строка — готово к отправке."""
+    if text:
+        text = text[:CHAT_TEXT_MAX]
+        if not _type_text(page, CHAT_EDITOR, text, wait_ms=10_000):
+            return "поле сообщения не принял текст"
+        if not _body_has(page, text):
+            # Редактор принял текст, а в поле, которое уходит на биржу, не перенёс — подтолкнуть.
+            page.keyboard.press("Space")
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(400)
+            if not _body_has(page, text):
+                return "текст не дошёл до поля, которое биржа отправляет"
+    for path in paths:
+        problem = _attach(page, path)
+        if problem:
+            return problem
+    return ""
+
+
+def _press_send(page) -> tuple[bool, str, bool]:
+    """Нажать отправку и прочесть ответ биржи: (отправлено, чем не приняла, ответа не было).
+
+    Kwork шлёт сообщение запросом к /sendmessage и отвечает JSON: с номером сообщения, если
+    принял, либо с текстом отказа — лимит первых сообщений, стоп-слова, нет доступа.
+    """
+    try:
+        page.wait_for_function(_BUTTON_LIVE_JS, timeout=6_000)
+    except Exception:  # noqa: BLE001 — кнопка погашена: нечего отправлять или переписка закрыта
+        return False, "кнопка отправки неактивна", False
+    try:
+        with page.expect_response(lambda response: "/sendmessage" in response.url, timeout=25_000) as waited:
+            page.locator(CHAT_SEND_BUTTON).first.click(timeout=10_000)
+    except Exception:  # noqa: BLE001 — запроса не было
+        try:
+            shown = page.evaluate(_FORM_ERROR_JS)
+        except Exception:  # noqa: BLE001
+            shown = ""
+        return False, shown, not shown
+    response = waited.value
+    try:
+        data = response.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    if response.status == 200 and isinstance(data, dict) and (data.get("MID") or data.get("alreadySent")):
+        return True, "", False
+    problem = ""
+    if isinstance(data, dict):
+        parts = [str(data.get("response") or data.get("error") or "")]
+        errors = data.get("errors")
+        if isinstance(errors, dict):
+            parts += [str(item.get("text") or "") for item in errors.values() if isinstance(item, dict)]
+        problem = " ".join(part for part in parts if part)
+        if data.get("notAuthorized"):
+            problem = problem or "Kwork просит войти заново"
+    return False, problem, False
+
+
+def _run_chat_message(
+    sessions: Sessions, chat_id: int, login: str, text: str, paths: list[str], submit: bool
+) -> SendResult:
+    """Один заход: открыть чат с заказчиком, набрать сообщение; submit — нажать отправку."""
+    from playwright.sync_api import sync_playwright
+
+    url = CHAT_URL.format(login=quote(login, safe=""))
+    with sync_playwright() as playwright, ExitStack() as stack:
+        opened = _open_cabinet(stack, playwright, sessions, chat_id, url)
+        if isinstance(opened, str):
+            return SendResult(False, opened)
+        source, context, page = opened
+        try:
+            editor = page.locator(CHAT_EDITOR).first
+            try:
+                editor.wait_for(state="visible", timeout=12_000)
+            except Exception:  # noqa: BLE001 — поля нет: с этим собеседником переписка недоступна
+                try:
+                    status = int(page.evaluate(_FORM_STATUS_JS) or 0)
+                except Exception:  # noqa: BLE001
+                    status = 0
+                why = CHAT_LOCKED.get(status, f"статус переписки у Kwork — {status}" if status else "")
+                return SendResult(
+                    False,
+                    "У этого собеседника нет поля для сообщения: Kwork не открывает переписку"
+                    + (f" — {why}" if why else "")
+                    + ". Снимок в чате.",
+                    _screenshot(page, "kwork-chat-noform"),
+                )
+            problem = _compose(page, text, paths)
+            if problem:
+                return SendResult(
+                    False,
+                    f"Сообщение не получилось набрать: {problem}. Снимок в чате.",
+                    _screenshot(page, "kwork-chat"),
+                )
+            if not submit:
+                return SendResult(  # ничего ещё не отправлено — только набрано
+                    False,
+                    "Сообщение набрано в чате, снимок в чате. Нажми «✅ Подтвердить» — отправлю.",
+                    _screenshot(page, "kwork-chat-ready"),
+                    needs_confirm=True,
+                )
+            sent, problem, silent = _press_send(page)
+            if sent:
+                sessions.remember(context, page, "kwork", chat_id, source)
+                return SendResult(True, "✅ Сообщение отправлено заказчику на Kwork")
+            if silent:
+                return SendResult(
+                    False,
+                    "Нажал отправку, но Kwork не ответил, и я ничего не отметил как отправленное. "
+                    "Загляни в чат на Kwork — вдруг сообщение всё же ушло.",
+                    _screenshot(page, "kwork-chat-after"),
+                    unconfirmed=True,
+                )
+            return SendResult(
+                False,
+                "Kwork не принял сообщение"
+                + (f": {problem}" if problem else " — чем именно, не написал")
+                + ". Снимок в чате.",
+                _screenshot(page, "kwork-chat-after"),
+            )
+        except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
+            return SendResult(
+                False,
+                f"Ошибка во время отправки сообщения: {exc.__class__.__name__}",
+                _screenshot(page, "kwork-chat-error"),
+            )
+        finally:
+            stack.close()
+
+
+async def read_cabinet(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabinet:
+    return await asyncio.to_thread(_read_cabinet, sessions, chat_id, deep)
+
+
+async def read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
+    return await asyncio.to_thread(_read_chat, sessions, chat_id, login)
+
+
+async def fetch_files(
+    sessions: Sessions | None,
+    chat_id: int | None,
+    files: list[dict],
+    limit: int = FILE_MAX_BYTES,
+    budget: int | None = None,
+) -> list[tuple[str, bytes]]:
+    return await asyncio.to_thread(_fetch_files, sessions, chat_id, files, limit, budget)
+
+
+async def prepare_chat_message(
+    sessions: Sessions, chat_id: int, login: str, text: str, paths: list[str] | None = None
+) -> SendResult:
+    return await asyncio.to_thread(_run_chat_message, sessions, chat_id, login, text, paths or [], False)
+
+
+async def send_chat_message(
+    sessions: Sessions, chat_id: int, login: str, text: str, paths: list[str] | None = None
+) -> SendResult:
+    return await asyncio.to_thread(_run_chat_message, sessions, chat_id, login, text, paths or [], True)
+
+
+__all__ = [
+    "Cabinet",
+    "CabinetFile",
+    "CHAT_FILE_MAX",
+    "ChatMessage",
+    "ChatRead",
+    "Conversation",
+    "DELIVER_FILE_MAX",
+    "MODERATION",
+    "ORDERED",
+    "OfferState",
+    "REJECTED",
+    "SENT",
+    "STATE_TITLES",
+    "STOPPED",
+    "VIEWED",
+    "fetch_files",
+    "offer_state",
+    "parse_conversation",
+    "parse_messages",
+    "parse_offer",
+    "prepare_chat_message",
+    "read_cabinet",
+    "read_chat",
+    "send_chat_message",
+]

@@ -62,6 +62,11 @@ class Order(BaseModel):
         return f"{self.title}\n{self.description}"
 
     @property
+    def files(self) -> list[dict]:
+        """Файлы, приложенные к заказу на бирже: [{name, url, size}]."""
+        return [item for item in (self.raw.get("files") or []) if isinstance(item, dict)]
+
+    @property
     def budget(self) -> float | None:
         """Верхняя граница бюджета, а если её нет — нижняя."""
         return self.budget_max if self.budget_max is not None else self.budget_min

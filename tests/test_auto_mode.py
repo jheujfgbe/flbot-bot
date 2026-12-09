@@ -1,6 +1,6 @@
 """Авто-режим — личный у каждого: режим и переключатели хранятся по людям, «Молния» и
 «Авто-отклики» отправляют отклики сами (без «отправь первый руками»), а работу бот берёт
-только после ушедшего отклика и только для того, кто откликнулся."""
+только после того, как заказчик оформил заказ из отклика, и только для того, кто откликнулся."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from flbot.core.persona import save_persona
 from flbot.db import Database
 from flbot.platforms.browser import SendResult
+from flbot.platforms.kwork_cabinet import ORDERED, SENT, OfferState
 from flbot.telegram import bot as bot_module
 from flbot.telegram.keyboards import BTN_MODE, main_menu
 from tests.test_bot_parts import GOOD_PARTS, GOOD_REPLY, PERSONA, _order, stub_chain
@@ -39,12 +40,6 @@ def stub_sending(app, monkeypatch, answer: str = "ок") -> list[tuple[int, str,
     return sent
 
 
-def no_pacing(monkeypatch) -> None:
-    """Автоотправки идут не очередью, а с паузой как у человека — в тесте она не нужна."""
-    monkeypatch.setattr(bot_module, "AUTO_GAP", 0)
-    monkeypatch.setattr(bot_module, "AUTO_JITTER", 0)
-
-
 async def kept(db, item, chat_id: int = OWNER) -> None:
     """Заказ в базе с черновиком и оценкой под анкету этого человека — как после круга скана."""
     platform, external_id = item.order.platform, item.order.external_id
@@ -64,9 +59,10 @@ async def owner_app(db, tmp_path, *, switches=("auto_replies",)) -> object:
     app = make_app(db)
     app.owner_id = OWNER
     app.config.mode = "auto"
-    for name in ("auto_replies", "auto_jobs", "lightning"):
+    for name in ("auto_replies", "auto_jobs", "auto_delivery", "lightning"):
         setattr(app.config.auto, name, name in switches)
     await db.kv_set(f"sessions:{OWNER}", {"kwork": True})
+    await save_persona(db, OWNER, PERSONA)
     app.bot.chats: list[int] = []
     original = app.bot.send_message
 
@@ -189,89 +185,163 @@ async def test_the_very_first_send_may_be_automatic(tmp_path, monkeypatch):
         await db.close()
 
 
-# --- работа: только после отклика и только своему человеку ---
+# --- работа: только после оформленного заказа и только своему человеку ---
 
 
-async def test_auto_job_starts_only_after_a_reply_and_touches_only_that_person(tmp_path, monkeypatch):
+def offer(state: str, want_id: str = "1", *, title: str = "Сделать парсер товаров") -> OfferState:
+    """Отклик в кабинете Kwork — в заданном состоянии: висит или заказчик оформил по нему заказ."""
+    return OfferState(
+        want_id=want_id,
+        state=state,
+        title=title,
+        price=5000,
+        days=3,
+        customer_id="900",
+        customer_login="customer_one",
+    )
+
+
+def job_recorder(app, monkeypatch) -> list[tuple[int, str, bool]]:
+    """Вместо исполнителя — запись, для кого и по какому заказу работа началась."""
+    runs: list[tuple[int, str, bool]] = []
+
+    async def fake_run(order, folder, requester, issues, auto):
+        runs.append((requester, order.external_id, auto))
+
+    monkeypatch.setattr(app, "_run_job", fake_run)
+    return runs
+
+
+async def test_sent_reply_never_starts_the_job_the_approved_order_does(tmp_path, monkeypatch):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path, switches=("auto_replies", "auto_jobs"))
         app.registry = exchange()
-        runs: list[tuple[int, str, bool]] = []
-
-        async def fake_run(order, folder, requester, issues, auto):
-            runs.append((requester, order.external_id, auto))
-
-        monkeypatch.setattr(app, "_run_job", fake_run)
+        monkeypatch.setattr(bot_module, "ROOT", tmp_path)  # папка работы — во временной
+        runs = job_recorder(app, monkeypatch)
         await approve(db, USER, MINE)  # второй человек с доступом к боту
         sent = stub_sending(app, monkeypatch)
         item = best(offers=40)
         await kept(db, item)
         app.spawn(app.sender_loop())
         assert await app.auto_act(OWNER, item) == "auto_replies"
-        assert await db.job_get("kwork", "1") is None  # отклик ещё не ушёл — работу не начинаем
         await drained(app)
         await asyncio.sleep(0.05)
         assert sent == [(OWNER, "1", REPLY)]
-        assert runs == [(OWNER, "1", True)]  # отклик ушёл — заказ в работу
-        assert app.bot.chats == [OWNER, OWNER]  # отчёт и «взял в работу» — только ему
-        assert sum("Авто-режим взял" in text for text in app.bot.sent) == 1
+        assert runs == []  # отклик ушёл — работы нет: заказчик ещё не оформлял заказ
+        await app.track_offers(OWNER, [offer(SENT)])  # в кабинете отклик просто висит
+        await asyncio.sleep(0.05)
+        assert runs == [] and "оформил заказ" not in "".join(app.bot.sent)
+
+        await app.track_offers(OWNER, [offer(ORDERED)])  # заказчик оформил заказ из отклика
+        await asyncio.sleep(0.05)
+        assert runs == [(OWNER, "1", True)]
+        said = "".join(app.bot.sent)
+        assert "Заказчик оформил заказ" in said and "🤖 Выполняю ТЗ сам" in said
         # заказ остаётся открытым для остальных: со своего аккаунта они отвечают сами
         row = await db.get_order_full("kwork", "1")
         assert row["status"] == "replied"
         assert ("kwork", "1") in {(r["platform"], r["external_id"]) for r in await db.undelivered(USER, 6)}
+        # то же изменение второй раз — не событие
+        app.bot.sent.clear()
+        await app.track_offers(OWNER, [offer(ORDERED)])
+        assert app.bot.sent == [] and runs == [(OWNER, "1", True)]
     finally:
         await db.close()
 
 
-async def test_auto_job_skips_what_the_person_cannot_do(tmp_path, monkeypatch):
-    db = await Database.open(tmp_path / "bot.db")
-    try:
-        app = await owner_app(db, tmp_path, switches=("auto_replies", "auto_jobs"))
-        app.registry = exchange()
-        runs: list[str] = []
-
-        async def fake_run(order, folder, requester, issues, auto):
-            runs.append(order.external_id)
-
-        monkeypatch.setattr(app, "_run_job", fake_run)
-        no_pacing(monkeypatch)  # пауза между автоотправками в тесте не нужна
-        stub_sending(app, monkeypatch)
-        app.spawn(app.sender_loop())
-        huge, cheap = best("1", offers=40), best("2", offers=40, budget_min=500, budget_max=900)
-        huge.assessment.hours = 200  # по оценке — непосильно; второй не окупится
-        await kept(db, huge)
-        await kept(db, cheap)
-        await app.auto_act(OWNER, huge)
-        await app.auto_act(OWNER, cheap)
-        await drained(app)
-        await asyncio.sleep(0.05)
-        assert runs == []  # отклики ушли, а работы по ним бот не берёт
-        assert len(app.bot.chats) == 2
-    finally:
-        await db.close()
-
-
-async def test_manual_reply_in_auto_mode_also_starts_the_job(tmp_path, monkeypatch):
+async def test_approved_order_found_at_first_sight_is_announced_but_not_taken(tmp_path, monkeypatch):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path, switches=("auto_jobs",))
-        runs: list[tuple[int, str, bool]] = []
+        monkeypatch.setattr(bot_module, "ROOT", tmp_path)
+        runs = job_recorder(app, monkeypatch)
+        # бот только начал следить за кабинетом: заказ оформлен раньше — вдруг он уже неактуален
+        await app.track_offers(OWNER, [offer(ORDERED, "77", title="Старый заказ")])
+        await asyncio.sleep(0.05)
+        assert runs == []
+        assert "Заказчик оформил заказ" in "".join(app.bot.sent)
+        assert "Нажми «🛠 Выполнить ТЗ»" in "".join(app.bot.sent)
+    finally:
+        await db.close()
 
-        async def fake_run(order, folder, requester, issues, auto):
-            runs.append((requester, order.external_id, auto))
 
-        monkeypatch.setattr(app, "_run_job", fake_run)
+async def test_auto_job_waits_when_it_cannot_start_and_comes_back_by_itself(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path, switches=("auto_jobs",))
+        monkeypatch.setattr(bot_module, "ROOT", tmp_path)
+        runs = job_recorder(app, monkeypatch)
+        huge = best(offers=40)
+        huge.assessment.hours = 200  # по оценке — непосильно
+        await kept(db, huge)
+        await app.track_offers(OWNER, [offer(SENT)])
+        await app.track_offers(OWNER, [offer(ORDERED)])
+        await asyncio.sleep(0.05)
+        assert runs == []  # отклики ушли, а слишком крупную работу бот не берёт
+        assert "Работа оценена в 200 ч" in "".join(app.bot.sent)
+
+        app.bot.sent.clear()
+        app.config.auto.max_jobs = 0  # все слоты заняты
+        await app.track_offers(OWNER, [offer(SENT), offer(SENT, "2", title="Второй")])
+        await app.track_offers(OWNER, [offer(SENT), offer(ORDERED, "2", title="Второй")])
+        await asyncio.sleep(0.05)
+        assert runs == [] and "возьму этот заказ сам, как только освободится" in "".join(app.bot.sent)
+        queue = await db.kv_get("autoqueue")
+        assert [entry[:3] for entry in queue] == [[OWNER, "kwork", "2"]]
+        app.config.auto.max_jobs = 2  # слот освободился
+        await app.start_queued_jobs()
+        await asyncio.sleep(0.05)
+        assert runs == [(OWNER, "2", True)] and await db.kv_get("autoqueue") == []
+        assert "Освободился слот" in "".join(app.bot.sent)
+
+        # ждал слота, а человек тем временем выключил «Авто-выполнение ТЗ» — очередь забывает заказ
+        app.config.auto.max_jobs = 0
+        await app.track_offers(OWNER, [offer(SENT, "2"), offer(SENT, "3", title="Третий")])
+        await app.track_offers(OWNER, [offer(SENT, "2"), offer(ORDERED, "3", title="Третий")])
+        assert [entry[:3] for entry in await db.kv_get("autoqueue")] == [[OWNER, "kwork", "3"]]
+        app.config.auto.auto_jobs = False
+        await app.start_queued_jobs()
+        await asyncio.sleep(0.05)
+        assert runs == [(OWNER, "2", True)] and await db.kv_get("autoqueue") == []
+    finally:
+        await db.close()
+
+
+async def test_approved_order_of_a_user_is_worked_on_for_that_user_only(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path, switches=())
+        app.config.mode = "manual"  # владелец ничего не включал — его это не касается
+        monkeypatch.setattr(bot_module, "ROOT", tmp_path)
+        runs = job_recorder(app, monkeypatch)
+        await approve(db, USER, MINE)
+        await db.kv_set(f"sessions:{USER}", {"kwork": True})
+        await app.cb_mode(FakeCallback(USER, "mode:auto"))
+        await app.cb_auto(FakeCallback(USER, "cfg:auto_jobs"))
+        await kept(db, best(offers=40), chat_id=USER)
+        await app.track_offers(USER, [offer(SENT)])
+        app.bot.chats.clear()
+        await app.track_offers(USER, [offer(ORDERED)])
+        await asyncio.sleep(0.05)
+        assert runs == [(USER, "1", True)]
+        assert app.bot.chats and set(app.bot.chats) == {USER}  # ни слова владельцу
+        # отклик, отправленный руками с сайта, бот не знал — теперь знает: повторно не предлагает
+        assert ("kwork", "1") in await app.replied_keys(USER)
+        assert ("kwork", "1") not in await app.replied_keys(OWNER)
+    finally:
+        await db.close()
+
+
+async def test_manual_reply_in_auto_mode_does_not_start_the_job_either(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path, switches=("auto_jobs",))
+        runs = job_recorder(app, monkeypatch)
         await kept(db, best(offers=40))
         await app.report_send(OWNER, await db.get_order("kwork", "1"), SendResult(True, "ок"))
-        await asyncio.sleep(0.05)  # работа запускается фоновой задачей
-        assert runs == [(OWNER, "1", True)]
-        # в ручном режиме кнопка «📤» работой не оборачивается
-        app.config.mode = "manual"
-        await kept(db, best("2", offers=40))
-        await app.report_send(OWNER, await db.get_order("kwork", "2"), SendResult(True, "ок"))
         await asyncio.sleep(0.05)
-        assert runs == [(OWNER, "1", True)]
+        assert runs == []  # отклик ушёл — работа ждёт оформленного заказа
     finally:
         await db.close()
 
@@ -297,6 +367,7 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
         assert await db.kv_get(f"{bot_module.AUTO_KV}:{USER}") == {
             "auto_replies": False,
             "auto_jobs": False,
+            "auto_delivery": False,
             "lightning": True,
         }
         # режим владельца не тронут
@@ -307,7 +378,13 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
 
         panel = await app.mode_panel(USER)
         assert callbacks(panel) == [
-            "mode:manual", "mode:auto", "mode:off", "cfg:auto_replies", "cfg:auto_jobs", "cfg:lightning"
+            "mode:manual",
+            "mode:auto",
+            "mode:off",
+            "cfg:auto_replies",
+            "cfg:auto_jobs",
+            "cfg:auto_delivery",
+            "cfg:lightning",
         ]
         labels = [button.text for row in panel.inline_keyboard for button in row]
         assert "● 🤖 Авто" in labels and "▪ ✋ Ручной" in labels and "⚡ Молния: вкл ✅" in labels
@@ -336,7 +413,13 @@ async def test_switches_say_what_the_bot_will_do_from_now_on(tmp_path):
         await approve(db, USER, MINE)
         click = FakeCallback(USER, "cfg:auto_jobs")
         await app.cb_auto(click)
-        assert "как только отклик по заказу ушёл" in click.answers[-1]
+        assert "как только заказчик оформит заказ из твоего отклика" in click.answers[-1]
+        click = FakeCallback(USER, "cfg:auto_delivery")
+        await app.cb_auto(click)
+        assert "отправляет готовую работу заказчику в чат Kwork" in click.answers[-1]
+        click = FakeCallback(USER, "cfg:auto_delivery")  # выключил обратно
+        await app.cb_auto(click)
+        assert click.answers[-1] == "Авто-сдача: выключено"
         click = FakeCallback(USER, "cfg:lightning")
         await app.cb_auto(click)
         assert "отправляет сам" in click.answers[-1] and "передай вход на Kwork" in click.answers[-1]

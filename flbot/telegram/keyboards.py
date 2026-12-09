@@ -124,6 +124,12 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=f"📦 Авто-сдача: {_on_off(auto.auto_delivery)}",
+                    callback_data="cfg:auto_delivery",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=f"⚡ Молния: {_on_off(auto.lightning)}", callback_data="cfg:lightning"
                 )
             ],
@@ -181,10 +187,12 @@ def card_keyboard(
     already_sent: bool = False,
     gone: bool = False,
     edited: bool = False,
+    files: int = 0,
 ) -> InlineKeyboardMarkup:
     """Кнопки полной карточки заказа. gone — биржа заказ больше не показывает: новый отклик поздно,
     а «Выполнить ТЗ» остаётся: заказ закрывается и тогда, когда заказчик выбрал этого исполнителя.
-    edited — этот человек уже поправил ТЗ или приложил файлы (у каждого свои)."""
+    edited — этот человек уже поправил ТЗ или приложил файлы (у каждого свои).
+    files — сколько файлов заказчик приложил к заказу на самой бирже: их можно получить сюда."""
     key = order_key(item)
     rows = []
     if gone:
@@ -207,6 +215,14 @@ def card_keyboard(
                     InlineKeyboardButton(text="🔄 Переписать", callback_data=f"redo:{key}"),
                 ]
             )
+    if files:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📎 Файлы с заказа ({files})", callback_data=f"files:{key}"
+                )
+            ]
+        )
     work = [
         InlineKeyboardButton(
             text="✏️ ТЗ и файлы ✓" if edited else "✏️ ТЗ и файлы", callback_data=f"tz:{key}"
@@ -414,6 +430,40 @@ def sent_answer_keyboard(key: str) -> InlineKeyboardMarkup:
     )
 
 
+# --- чат с заказчиком на Kwork после отклика ---
+
+
+def chat_keyboard(login: str, *, drafted: bool, url: str = "") -> InlineKeyboardMarkup:
+    """Сообщение заказчика: отправить готовый ответ, написать свой или открыть чат на бирже."""
+    rows = []
+    if drafted:
+        rows.append([InlineKeyboardButton(text="📤 Отправить ответ", callback_data=f"chat:send:{login}")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Другой ответ" if drafted else "✍️ Написать ответ",
+                callback_data=f"chat:draft:{login}",
+            ),
+            InlineKeyboardButton(text="✏️ Своими словами", callback_data=f"chat:own:{login}"),
+        ]
+    )
+    if url:
+        rows.append([InlineKeyboardButton(text="🔗 Открыть чат на Kwork", url=url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def chat_confirm_keyboard(login: str) -> InlineKeyboardMarkup:
+    """Сообщение набрано в чате и показано на снимке — ждёт подтверждения."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Подтвердить отправку", callback_data=f"chat:go:{login}"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data=f"chat:no:{login}"),
+            ]
+        ]
+    )
+
+
 # --- кворки и примеры работ ---
 
 
@@ -529,7 +579,8 @@ def placed_answer_keyboard(prefix: str, item_id: str) -> InlineKeyboardMarkup:
     )
 
 
-def job_keyboard(key: str, *, finished: bool) -> InlineKeyboardMarkup:
+def job_keyboard(key: str, *, finished: bool, deliver: bool = False) -> InlineKeyboardMarkup:
+    """Работа и её файлы. deliver — заказчику известен чат на Kwork: работу можно отправить ему."""
     rows = []
     if not finished:
         rows.append(
@@ -538,6 +589,14 @@ def job_keyboard(key: str, *, finished: bool) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="✅ Сдано заказчику", callback_data=f"done:{key}"),
             ]
         )
+        if deliver:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📤 Отправить заказчику в чат Kwork", callback_data=f"deliver:{key}"
+                    )
+                ]
+            )
     rows.append([InlineKeyboardButton(text="📁 Архив работы", callback_data=f"zip:{key}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

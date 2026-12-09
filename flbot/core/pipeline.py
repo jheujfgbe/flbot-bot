@@ -129,6 +129,13 @@ def order_card(
         lines.append(
             f"\n📄 <b>ТЗ</b>\n<blockquote expandable>{text}</blockquote>" if markup else f"\nТЗ:\n{text}"
         )  # noqa: E501
+    if order.files:
+        # Файлы, приложенные к заказу на самой бирже: имена видны всем, сами файлы отдаёт вход на биржу.
+        names = ", ".join(str(item.get("name") or "файл")[:40] for item in order.files[:8])
+        lines.append(
+            f"\n📎 <b>Файлы заказчика с заказа</b> ({len(order.files)}): {esc(names)}"
+            + ("…" if len(order.files) > 8 else "")
+        )
     if tz_note:
         lines.append(f"\n{esc(tz_note)}")
 
@@ -173,6 +180,8 @@ def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
     minutes_left = order.raw.get("minutes_left")
     if minutes_left is not None:
         head.append(f"⏳ ~{max(1, round(minutes_left / 60))} ч")
+    if order.files:
+        head.append(f"📎 {len(order.files)}")  # задание — ещё и в файлах
     days_left = order.raw.get("days_left")
     if days_left is not None:
         head.append(f"⏳ {days_left} дн.")
