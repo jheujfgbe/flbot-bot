@@ -294,7 +294,11 @@ def _strings(value: object) -> list[str]:
 
 MODE_TITLES = {"off": "пауза", "manual": "ручной", "auto": "автоматический"}
 MODE_ICONS = {"manual": "✋", "auto": "🤖", "off": "⏸"}
-NO_AUTOMATION = "В этом боте автоматика выключена — отклик отправь кнопкой «📤», работу запусти «🛠»."
+NO_AUTOMATION = (
+    "В платном боте автоматика — у подписчиков, каждый включает её себе сам. Твой кабинет на Kwork "
+    "ведёт основной бот, поэтому здесь бот ничего не делает за тебя сам — отклик отправь кнопкой "
+    "«📤», работу запусти «🛠»."
+)
 AUTO_SWITCHES = {
     "auto_replies": "Авто-отклики",
     "auto_jobs": "Авто-выполнение ТЗ",
@@ -518,15 +522,21 @@ class BotApp(CabinetMixin):
         """Платная копия бота: доступ продаётся по подписке (задан PAYMENT_TEXT)."""
         return bool(self.env.payment_text.strip())
 
-    @property
-    def automation(self) -> bool:
-        """Авто-режим и «Молния» — только в основном боте.
+    async def automation_for(self, chat_id: int | None) -> bool:
+        """Можно ли этому человеку включать автоматику: «Молнию», режим «Авто» и его переключатели.
 
-        В платном боте всё делается кнопками: бот пишет черновики, а отправляют отклик и
-        запускают работу сами пользователи. Там же два бота ходили бы на Kwork с одного
-        аккаунта владельца — и каждый отправил бы по отклику.
+        В обеих копиях бота автоматика личная и по умолчанию выключена — каждый включает её себе.
+        Не она одна у владельца платного бота: его кабинет на Kwork ведёт основной бот, а с одного
+        аккаунта два бота отправили бы заказчику по отклику и по работе.
         """
-        return not self.paid
+        return not (self.paid and self.is_owner(chat_id))
+
+    async def served(self, chat_id: int | None) -> bool:
+        """Пользуется ли этим ботом человек прямо сейчас: владелец либо подписчик в пределах срока.
+
+        Подписка кончилась — автоматика за него останавливается тем же кругом, а не до перезапуска.
+        """
+        return chat_id is not None and chat_id in set(await self.audience())
 
     def menu(self, chat_id: int) -> ReplyKeyboardMarkup:
         return main_menu(
@@ -663,19 +673,20 @@ class BotApp(CabinetMixin):
     async def cmd_start(self, message: Message) -> None:
         chat_id = message.chat.id
         persona = await self.persona(chat_id)
+        mode = "🎛 — режим и автоматика" if await self.automation_for(chat_id) else "🎛 — режим"
         if self.is_owner(chat_id):
             text = (
                 "👋 <b>Панель владельца</b>\n\n"
                 "🔍 — собрать заказы · 📊 — состояние · 📝 — анкета, по которой пишутся отклики\n"
                 "👥 — кому открыт доступ · "
-                + ("🎛 — режим и автоматика" if self.automation else "🎛 — режим")
+                + mode
                 + " · 🛠 — работы · ⏸ — пауза\n\n"
             )
         else:
             text = (
                 "👋 <b>Добро пожаловать</b>\n\n"
                 "🔍 — собрать заказы · 📊 — состояние · 📝 — своя анкета · 🛠 — работы · "
-                + ("🎛 — режим и автоматика" if self.automation else "🎛 — режим")
+                + mode
                 + "\nВ списке заказов: «✍️ отклик» — задание и готовый отклик, «🔗» — заказ на бирже.\n\n"
             )
         if self.paused:
@@ -702,7 +713,7 @@ class BotApp(CabinetMixin):
         models = engine.status() if hasattr(engine, "status") else chain.status()
         mode = await self.person_mode(chat_id)
         switches = ""
-        if self.automation and mode == "auto":
+        if await self.automation_for(chat_id) and mode == "auto":
             auto = await self.person_auto(chat_id)
             switches = (
                 f" · 📋 авто-отклики: {'вкл' if auto.auto_replies else 'выкл'}"
@@ -772,9 +783,8 @@ class BotApp(CabinetMixin):
             text += (
                 "\n🎛 <b>Режим</b> — твой личный: ✋ ручной, 🤖 авто и ⏸ пауза. Переключатели включают "
                 "авто-отклики, авто-выполнение ТЗ (после того как заказчик оформит заказ), авто-сдачу "
-                "и «Молнию» — бот действует от твоего имени, с твоего входа на биржу.\n"
-                if self.automation
-                else "\n🎛 <b>Режим</b> — ✋ ручной или ⏸ пауза (ничего не присылать).\n"
+                "и «Молнию» — бот действует от твоего имени, с твоего входа на биржу, на твой риск: "
+                "правила бирж запрещают программы-автоматизаторы.\n"
             )
         if self.paid and not is_owner:
             text += (
@@ -790,9 +800,10 @@ class BotApp(CabinetMixin):
                     "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ (после того как "
                     "заказчик оформит заказ), 📦 авто-сдача, ⚡ Молния "
                     "(лучшие заказы — за пару минут, в любом режиме).\n"
-                    if self.automation
-                    else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в этом боте выключена: "
-                    "отклики отправляются и работы запускаются только кнопками.\n"
+                    if await self.automation_for(message.chat.id)
+                    else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в платном боте — у "
+                    "подписчиков, каждый включает её себе сам; твой кабинет на Kwork ведёт основной "
+                    "бот, поэтому тебе здесь она не положена.\n"
                 )
                 + "\n📋 <b>Логи</b> — что бот делает прямо сейчас, ошибки, журналы работ."
             )
@@ -926,6 +937,11 @@ class BotApp(CabinetMixin):
         switches = {name: bool(saved.get(name)) for name in AUTO_SWITCHES} if isinstance(saved, dict) else {}
         return self.config.auto.model_validate({**self.config.auto.model_dump(), **switches})
 
+    async def automation_on(self, chat_id: int) -> bool:
+        """Включён ли у этого человека хоть один переключатель автоматики."""
+        auto = await self.person_auto(chat_id)
+        return any(getattr(auto, name) for name in AUTO_SWITCHES)
+
     async def save_person_auto(self, chat_id: int, auto: AutoConfig) -> None:
         if self.is_owner(chat_id):
             self.config.auto = auto
@@ -936,7 +952,7 @@ class BotApp(CabinetMixin):
 
     async def auto_sender_on(self, chat_id: int) -> bool:
         """Хочет ли этот человек, чтобы отклики за него отправлял бот («Молния» или «Авто-отклики»)."""
-        if not self.automation:
+        if not await self.automation_for(chat_id):
             return False
         auto = await self.person_auto(chat_id)
         return auto.lightning or (auto.auto_replies and await self.person_mode(chat_id) == "auto")
@@ -949,14 +965,14 @@ class BotApp(CabinetMixin):
 
     async def mode_text(self, chat_id: int) -> str:
         pause = self.pause_meaning(chat_id)
-        if not self.automation:
+        if not await self.automation_for(chat_id):
             return (
                 "🎛 <b>Режим</b>\n\n"
                 "✋ <b>Ручной</b> — бот присылает заказы списком, отклик и работу запускаешь кнопками.\n"
                 f"⏸ <b>Пауза</b> — {pause}.\n\n"
-                "Автоматика в этом боте выключена: бот ничего не отправляет и не запускает сам — "
-                "только по кнопкам «📤 Отправить» и «🛠 Выполнить ТЗ». Сообщения заказчиков на Kwork "
-                "приходят сюда с готовым ответом — отправляется он кнопкой."
+                "В платном боте автоматика — у подписчиков, каждый включает её себе сам. Тебе она здесь "
+                "не положена: твой кабинет на Kwork ведёт основной бот, а с одного аккаунта два бота "
+                "отправили бы заказчику и отклик, и работу."
             )
         auto = await self.person_auto(chat_id)
         text = (
@@ -979,8 +995,8 @@ class BotApp(CabinetMixin):
             "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе.\n"
             "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
         )
-        if (auto.auto_replies or auto.lightning) and not await self.can_send("kwork", chat_id):
-            text += "\n\n🌐 Входа на Kwork нет — отправлять некуда: панель «🌐 Биржи»."
+        if await self.automation_on(chat_id) and not await self.can_send("kwork", chat_id):
+            text += "\n\n🌐 Входа на Kwork нет — автоматике неоткуда отправлять: панель «🌐 Биржи»."
         return text
 
     async def cmd_mode(self, message: Message) -> None:
@@ -988,8 +1004,8 @@ class BotApp(CabinetMixin):
         await message.answer(await self.mode_text(chat_id), reply_markup=await self.mode_panel(chat_id))
 
     async def mode_panel(self, chat_id: int) -> InlineKeyboardMarkup:
-        """Панель режима этого человека; без автоматики (платный бот) — только ручной и пауза."""
-        auto = await self.person_auto(chat_id) if self.automation else None
+        """Панель режима этого человека; тому, кому автоматика не положена, — только ручной и пауза."""
+        auto = await self.person_auto(chat_id) if await self.automation_for(chat_id) else None
         return mode_keyboard(await self.person_mode(chat_id), auto)
 
     async def _rerender_mode(self, callback: CallbackQuery) -> None:
@@ -1008,7 +1024,7 @@ class BotApp(CabinetMixin):
             await callback.answer()
             return
         chat_id = callback.from_user.id
-        if mode == "auto" and not self.automation:
+        if mode == "auto" and not await self.automation_for(chat_id):
             # Кнопку могли нажать в старом сообщении, написанном основной копией бота.
             await callback.answer(NO_AUTOMATION, show_alert=True)
             return
@@ -1041,10 +1057,10 @@ class BotApp(CabinetMixin):
         if field not in AUTO_SWITCHES:
             await callback.answer()
             return
-        if not self.automation:
+        chat_id = callback.from_user.id
+        if not await self.automation_for(chat_id):
             await callback.answer(NO_AUTOMATION, show_alert=True)
             return
-        chat_id = callback.from_user.id
         auto = await self.person_auto(chat_id)
         value = not getattr(auto, field)
         setattr(auto, field, value)
@@ -1055,6 +1071,8 @@ class BotApp(CabinetMixin):
         if value:
             # Что именно теперь будет делать бот от имени этого человека — он должен прочесть.
             text = AUTO_ON[field].format(limit=auto.max_daily_replies)
+            if field in ("lightning", "auto_replies"):
+                text += " Правила бирж запрещают программы-автоматизаторы — риск блокировки на тебе."
             if field != "lightning" and await self.person_mode(chat_id) != "auto":
                 text += " Переключатель заработает в режиме «Авто»."
             if not await self.can_send("kwork", chat_id):  # всё это идёт с его входа на Kwork
@@ -1186,6 +1204,8 @@ class BotApp(CabinetMixin):
                 note = "Доступ открыт"
             elif before.get("status") == APPROVED:  # продление: человек уже всё настроил
                 text = f"✅ Подписка продлена до {until} включительно. Бот работает дальше."
+                if await self.automation_on(chat_id=target):
+                    text += " Автоматика снова работает — как была настроена."
                 note = f"Подписка до {until}"
             else:
                 text = (
@@ -1194,9 +1214,11 @@ class BotApp(CabinetMixin):
                     "1. 📝 Анкета — по ней бот пишет отклики.\n"
                     "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу: он нужен, чтобы "
                     "отправлять отклики кнопкой «📤» от твоего имени.\n"
-                    "3. Всё делается кнопками: «✍️» у заказа — черновик отклика, «📤» — отправка "
-                    "на биржу, «🛠 Выполнить ТЗ» — работа. Заказы бот собирает сам и присылает "
-                    "списком."
+                    "3. «🎛 Режим» — ✋ ручной (всё кнопками) или 🤖 авто с переключателями: «Молния», "
+                    "авто-отклики, авто-выполнение ТЗ и авто-сдача. Все выключены по умолчанию — "
+                    "включай те, что нужны. Автоматика действует с твоего входа на биржу; правила "
+                    "бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе. "
+                    "Заказы бот собирает сам и присылает списком."
                 )
                 note = f"Подписка до {until}"
             await self.say(target, text, reply_markup=self.menu(target))
@@ -1301,18 +1323,26 @@ class BotApp(CabinetMixin):
         for chat_id, kind, info in due:
             if kind == "expire":
                 name, who = esc(info.get("name") or str(chat_id)), esc(info.get("handle") or f"id {chat_id}")
+                stopped = ""
+                if await self.automation_on(chat_id):  # за того, кто больше не платит, бот не действует
+                    stopped = (
+                        "\n\nАвтоматика остановлена: «Молния», авто-отклики, авто-выполнение ТЗ и "
+                        "авто-сдача не действуют, пока подписка не продлена."
+                    )
                 if info.get(RENEW):  # продление уже на проверке — платить второй раз не нужно
                     await self.say(
                         chat_id,
                         "⏳ <b>Подписка закончилась</b>, но твоё продление уже у владельца на "
-                        "проверке — дождись сообщения, ничего нажимать не нужно.",
+                        "проверке — дождись сообщения, ничего нажимать не нужно." + stopped,
                     )
                     tail = " От него уже есть заявка на продление — проверь поступление."
                 else:
                     await self.say(
                         chat_id,
-                        "⏳ <b>Подписка закончилась</b> — новые заказы и отклики приостановлены.\n\n"
-                        "Чтобы продолжить, продли её:\n\n" + self.access_offer(chat_id),
+                        "⏳ <b>Подписка закончилась</b> — новые заказы и отклики приостановлены."
+                        + stopped
+                        + "\n\nЧтобы продолжить, продли её:\n\n"
+                        + self.access_offer(chat_id),
                         reply_markup=request_access_keyboard(chat_id, paid=True),
                     )
                     tail = " Оплатит продление — заявка придёт сюда."
@@ -1881,8 +1911,9 @@ class BotApp(CabinetMixin):
         order = item.order
         key = (chat_id, order.platform, order.external_id)
         if (
-            not self.automation
+            not await self.automation_for(chat_id)
             or self.paused
+            or not await self.served(chat_id)  # подписка кончилась — за него ничего не уходит
             or key in self._queued
             or order.platform not in SEND_PLATFORMS
             or not await self.can_send(order.platform, chat_id)
@@ -1966,8 +1997,8 @@ class BotApp(CabinetMixin):
         auto = await self.person_auto(chat_id)
         mode = await self.person_mode(chat_id)
         allowed = auto.lightning if sender == "lightning" else auto.auto_replies and mode == "auto"
-        if not allowed or self.paused or mode == "off":
-            return  # пока ждал в очереди — человек выключил
+        if not allowed or self.paused or mode == "off" or not await self.served(chat_id):
+            return  # пока ждал в очереди — человек выключил или подписка кончилась
         stored, problem = await self.draft_for_send(order, chat_id)
         if stored is None:
             await self.auto_failed(
@@ -2020,7 +2051,7 @@ class BotApp(CabinetMixin):
 
     async def auto_line(self, chat_id: int) -> str | None:
         """Состояние авто-отправки этого человека одной строкой — для «🏠 Главное» и «📊 Состояние»."""
-        if not self.automation:
+        if not await self.automation_for(chat_id):
             return None
         auto = await self.person_auto(chat_id)
         switched = {
@@ -2097,8 +2128,8 @@ class BotApp(CabinetMixin):
 
     async def cmd_home(self, message: Message) -> None:
         text, muted = await self.home_text(message.chat.id)
-        by_button = not self.automation and self.is_owner(message.chat.id)
-        await message.answer(text, reply_markup=home_keyboard(muted, summary=by_button))
+        # Сводка приходит вечером сама, но владельцу доступна и в любой момент — за кнопкой.
+        await message.answer(text, reply_markup=home_keyboard(muted, summary=self.is_owner(message.chat.id)))
 
     async def cb_home(self, callback: CallbackQuery) -> None:
         """Кнопки экрана «🏠 Главное»: тот же экран командой, но в ответ на нажатие."""
@@ -4470,8 +4501,9 @@ class BotApp(CabinetMixin):
         saved = await self.db.kv_get(AUTO_KV)
         if isinstance(saved, dict):
             self.config.auto = self.config.auto.model_validate({**self.config.auto.model_dump(), **saved})
-        if not self.automation:
-            # В платном боте всё по кнопкам: сохранившиеся режим «авто» и переключатели не действуют.
+        if self.paid:
+            # Владельцу платного бота автоматика не положена: сохранившиеся режим «авто» и
+            # переключатели не действуют — его кабинет на Kwork ведёт основной бот.
             self.config.mode = "manual" if self.config.mode == "auto" else self.config.mode
             self.config.auto.auto_replies = False
             self.config.auto.auto_jobs = False
@@ -4496,8 +4528,7 @@ class BotApp(CabinetMixin):
             )
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
         restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
-        if self.automation:
-            self.spawn(self.sender_loop())
+        self.spawn(self.sender_loop())  # «Молния» и авто-отклики — в обеих копиях бота, у каждого свои
         self.spawn(self.cabinet_loop())  # отклики и чаты Kwork: своим ходом, скан не тормозит
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))
@@ -4511,12 +4542,9 @@ class BotApp(CabinetMixin):
             poll_task.cancel()
 
     async def scheduled_reports(self, now: datetime | None = None) -> None:
-        """В summary_hour по Москве — цифры дня; в понедельник к ним — цифры недели.
-
-        В платном боте сводка не приходит сама: там всё по кнопкам — «📊 Сводка за день»
-        в «🏠 Главное».
-        """
-        if not self.automation or self.owner_id is None or not 0 <= self.config.summary_hour <= 23:
+        """В summary_hour по Москве — цифры дня; в понедельник к ним — цифры недели. Владельцу —
+        в обеих копиях бота: в платном это цифры его сервиса."""
+        if self.owner_id is None or not 0 <= self.config.summary_hour <= 23:
             return
         now = now or datetime.now(MSK)
         if now.hour != self.config.summary_hour:
@@ -4542,6 +4570,11 @@ class BotApp(CabinetMixin):
             + (f" — из них «Молнией» {today['auto']}" if today["auto"] else ""),
             f"🛠 Работ выполнено: {today['jobs']}",
         ]
+        if self.paid:  # владельцу сервиса — ещё и кто платит
+            users = (await self.db.kv_get(USERS_KEY, {})) or {}
+            active = sum(1 for info in users.values() if info and subscribed(info, now.timestamp()))
+            waiting = sum(1 for info in users.values() if info and info.get("status") == PENDING)
+            lines.append(f"👥 Подписчиков: {active}" + (f" · ждут решения: {waiting}" if waiting else ""))
         if now.weekday() == 0:
             week = numbers["week"]
             since = midnight - timedelta(days=7)

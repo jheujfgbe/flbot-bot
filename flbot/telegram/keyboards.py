@@ -91,8 +91,9 @@ def _on_off(value: bool) -> str:
 
 
 def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
-    """Панель режима — личная для каждого. auto=None — автоматика в этой копии бота не работает
-    (платный бот): там всё кнопками, и два бота с одного аккаунта Kwork отправляли бы по отклику."""
+    """Панель режима — личная для каждого. auto=None — этому человеку автоматика не положена
+    (владельцу платного бота: его кабинет на Kwork ведёт основной бот, а с одного аккаунта
+    два бота отправили бы заказчику по отклику)."""
     row = [
         InlineKeyboardButton(
             text=f"{'● ' if mode == 'manual' else '▪ '}✋ Ручной", callback_data="mode:manual"
@@ -319,8 +320,8 @@ def sessions_keyboard(
 
 
 def home_keyboard(notify_paused: bool, *, summary: bool = False) -> InlineKeyboardMarkup:
-    """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день»: она заменяет сводку,
-    которая в платном боте не приходит сама."""
+    """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день» (у владельца): вечерняя
+    сводка приходит сама, а эту можно попросить в любой момент."""
     notify = InlineKeyboardButton(
         text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
         callback_data="home:notify",

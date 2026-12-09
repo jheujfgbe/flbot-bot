@@ -523,7 +523,7 @@ async def test_lightning_asks_the_owner_when_kwork_did_not_confirm(tmp_path, mon
         await db.close()
 
 
-async def test_lightning_switch_is_saved_and_the_paid_bot_never_sends_on_its_own(tmp_path):
+async def test_lightning_switch_is_saved_and_the_paid_owner_has_none(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await lightning_app(db)
@@ -539,9 +539,14 @@ async def test_lightning_switch_is_saved_and_the_paid_bot_never_sends_on_its_own
         paid.env = Env(telegram_bot_token=TOKEN, payment_text="Подписка: 15 000 ₽ в месяц")
         paid.owner_id = 1
         paid.config.auto.lightning = True
-        assert paid.paid and not paid.automation  # с одного аккаунта Kwork не отправляют два бота
+        # владелец платного бота: его кабинет Kwork ведёт основной бот — с одного аккаунта два
+        # бота не отправляют
+        assert paid.paid and not await paid.automation_for(1)
         assert "cfg:lightning" not in callbacks(await paid.mode_panel(1))
         assert "Молния" not in await paid.mode_text(1) and await paid.auto_line(1) is None
+        assert await paid.automation_for(5)  # а у подписчика платного бота «Молния» есть
+        assert "cfg:lightning" in callbacks(await paid.mode_panel(5))
+        assert "Молния" in await paid.mode_text(5)
     finally:
         await db.close()
 
@@ -628,9 +633,15 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
         assert_well_formed([text])
         msg, shown = message(1)
         await app.cmd_home(msg)
-        assert callbacks(shown[0][1]) == ["home:orders", "home:reply", "home:jobs", "home:notify"]
+        assert callbacks(shown[0][1]) == [
+            "home:orders",
+            "home:reply",
+            "home:jobs",
+            "home:notify",
+            "home:summary",  # вечерняя сводка приходит сама, но попросить можно в любой момент
+        ]
         labels = [button.text for row in shown[0][1].inline_keyboard for button in row]
-        assert "🔔 Уведомления (пауза)" in labels
+        assert "🔔 Уведомления (пауза)" in labels and "📊 Сводка за день" in labels
         await app.cb_home(FakeCallback(1, "home:orders"))
         assert any("Сделать парсер товаров" in text for text in app.bot.sent)  # список открытых заказов
     finally:

@@ -23,6 +23,7 @@ from flbot.platforms import kwork_cabinet as kc
 from flbot.platforms.browser import SendResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram import cabinet
+from flbot.telegram.access import APPROVED, USERS_KEY, subscription_end
 from flbot.telegram.keyboards import job_keyboard
 from tests.test_bot_parts import PERSONA, _order
 from tests.test_sessions_transfer import FakeCallback, make_app
@@ -791,6 +792,17 @@ async def test_cabinet_that_stays_broken_reminds_and_warns_the_person(tmp_path, 
         await db.kv_set(f"sessions:{OWNER}", {"kwork": False})  # читается только кабинет пользователя
         await db.kv_set(f"sessions:{USER}", {"kwork": True})
         await db.kv_set(f"offers:{USER}", {})  # слежку за кабинетом бот уже объявил
+        await db.kv_set(
+            USERS_KEY,
+            {
+                str(USER): {
+                    "name": "Иван Петров",
+                    "handle": "@ivan",
+                    "status": APPROVED,
+                    "until": subscription_end(),
+                }
+            },
+        )
 
         async def broken(sessions, chat_id, deep=False):
             return kc.Cabinet(error="Кабинет Kwork не открылся: сеть: ERR_CONNECTION_RESET")
@@ -798,6 +810,7 @@ async def test_cabinet_that_stays_broken_reminds_and_warns_the_person(tmp_path, 
         monkeypatch.setattr(cabinet, "read_cabinet", broken)
         await app.check_cabinets()  # первый круг: только сводка владельцу
         assert len(app.bot.sent) == 1 and app.bot.sent[0][0] == OWNER
+        assert "кабинет Kwork пользователя Иван Петров @ivan" in app.bot.sent[0][1]  # как в «👥 Доступ»
         assert "пользователя" in app.bot.sent[0][1] and "подряд" not in app.bot.sent[0][1]
         await app.check_cabinets()  # второй: пользователю — что бот в курсе
         assert [chat for chat, _ in app.bot.sent] == [OWNER, USER]

@@ -131,9 +131,11 @@ def visit(sessions, chat_id: int, label: str, url: str, ready: str, *, wait_unti
         page = context.new_page()
         page.on(
             "response",
-            lambda response: documents.append((response.status, path_of(response.url)))
-            if response.request.resource_type == "document"
-            else None,
+            lambda response: (
+                documents.append((response.status, path_of(response.url)))
+                if response.request.resource_type == "document"
+                else None
+            ),
         )
         outcome = "открылась"
         try:

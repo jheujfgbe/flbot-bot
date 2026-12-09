@@ -696,8 +696,10 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 if not scenario.inside and message.chat.id != OWNER:
                     if any(title in shown for title in ORDER_TITLES):
                         bug("чужое", "человеку без доступа показан заказ", shown[:90])
-                if scenario.paid and any(word in shown for word in AUTOMATION_WORDS):
-                    bug("автоматика", "в платном боте показана автоматика", shown[:90])
+                if scenario.paid and actor == OWNER and any(word in shown for word in AUTOMATION_WORDS):
+                    # В платном боте автоматика — у пользователей; владельцу она не положена: его
+                    # кабинет на Kwork ведёт основной бот, иначе с одного аккаунта уходило бы вдвое.
+                    bug("автоматика", "владельцу платного бота показана автоматика", shown[:90])
                 if actor != OWNER and message.chat.id == actor and "Панель владельца" in shown:
                     bug("чужое", "пользователю показана панель владельца", shown[:90])
                 if message.chat.id == actor:
@@ -957,6 +959,44 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             elif "📝 <b>Описание</b>" not in await click("kw:show:"):
                 bug("кворки", "кнопка кворка на панели не показала карточку", last_text()[:120])
 
+        if scenario.inside:
+            # 2d. Автоматика личная и по умолчанию выключена — в обеих копиях бота: переключатель
+            # гаснет и включается кнопкой, и о включении человек читает, что именно бот будет
+            # делать. Владельцу платного бота она не положена: его кабинет на Kwork ведёт основной
+            # бот, иначе с одного аккаунта уходило бы по отклику и по работе от каждого.
+            await dispatch(app, "message", stage.incoming(actor, BTN_MODE, app.bot))
+            inspect()
+            allowed = not (scenario.paid and actor == OWNER)
+            panel = next((m for m in reversed(mine()) if (m.text or "").startswith("🎛")), None)
+            keys = callbacks_of(panel) if panel else []
+            if ("mode:auto" in keys) != allowed or ("cfg:auto_jobs" in keys) != allowed:
+                bug("автоматика", "панель режима не такая, как в этой копии бота", str(keys))
+            found = find("cfg:auto_jobs") if allowed else None
+            switch = CallbackQuery.model_construct(
+                id="switch",
+                from_user=User(id=actor, is_bot=False, first_name="QA", username="qa"),
+                chat_instance="qa",
+                data="cfg:auto_jobs",
+                message=found[1] if found else None,  # без кнопки — как из старого сообщения
+            )
+            switch._bot = app.bot
+            alerts: list[str] = []
+            for _ in range(3):  # после шага 2 переключатель включён: выключить, включить, выключить
+                before = len(stage.alerts)
+                await dispatch(app, "callback_query", switch)
+                inspect()
+                alerts.append(stage.alerts[-1] if len(stage.alerts) > before else "")
+            auto = await app.person_auto(actor)
+            if allowed:
+                if "Авто-выполнение ТЗ включено" not in "\n".join(alerts) or (
+                    "Авто-выполнение ТЗ: выключено" not in "\n".join(alerts)
+                ):
+                    bug("автоматика", "переключатель не сказал, что включил и что выключил", str(alerts))
+                if auto.auto_jobs:
+                    bug("автоматика", "переключатель остался включён, хотя тур его погасил")
+            elif "автоматика — у подписчиков" not in "\n".join(alerts) or auto.auto_jobs:
+                bug("автоматика", "владелец платного бота смог включить автоматику", str(alerts))
+
         # 3. Что должно быть именно так. Смотрим на всё, что человек видел: первое сообщение
         # бот мог потом убрать — например, цену подписки после «Я оплатил».
         joined = "\n".join(report.said)
@@ -970,29 +1010,21 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             bug("доступ", "у подписчика с истёкшим сроком нет сообщения об этом")
         if not scenario.inside and not scenario.paid and "личный бот" not in joined:
             bug("доступ", "гость основного бота не узнал, как запросить доступ")
-        if scenario.inside and actor == OWNER:
-            panel = next((m for m in stage.out if (m.text or "").startswith("🎛")), None)
-            if scenario.paid and sorted(callbacks_of(panel)) != ["mode:manual", "mode:off"]:
-                bug(
-                    "автоматика",
-                    "в платном боте панель режима — не «ручной + пауза»",
-                    str(callbacks_of(panel)),
-                )
-            home = next((m for m in stage.out if (m.text or "").startswith("🏠")), None)
-            if ("home:summary" in callbacks_of(home)) != scenario.paid:
-                bug("автоматика", "кнопка сводки не там, где должна быть", str(callbacks_of(home)))
-        if scenario.inside and actor != OWNER:
-            # У пользователя свой режим: в основном боте — с автоматикой, в платном — без неё,
-            # и режим всего бота (владельца) от его кнопок не меняется.
+        if scenario.inside:
+            # Режим у каждого свой. Автоматика — у всех, кроме владельца платного бота; сводка
+            # приходит вечером сама и в обеих копиях доступна владельцу за кнопкой.
+            allowed = not (scenario.paid and actor == OWNER)
             panel = next((m for m in stage.out if (m.text or "").startswith("🎛")), None)
             keys = callbacks_of(panel)
-            has_auto = "mode:auto" in keys
-            if not keys or has_auto == scenario.paid:
-                bug("режим", "панель режима пользователя не такая, как в его боте", str(keys))
-            if not scenario.paid and "cfg:lightning" not in keys:
-                bug("режим", "у пользователя основного бота нет переключателей автоматики", str(keys))
-            if app.config.mode != "manual":
+            if ("mode:auto" in keys) != allowed:
+                bug("режим", "панель режима не такая, как в этой копии бота", str(keys))
+            if allowed and "cfg:lightning" not in keys:
+                bug("режим", "нет переключателей автоматики", str(keys))
+            if actor != OWNER and app.config.mode != "manual":
                 bug("чужое", "пользователь сменил режим всего бота", app.config.mode)
+            home = next((m for m in stage.out if (m.text or "").startswith("🏠")), None)
+            if ("home:summary" in callbacks_of(home)) != (actor == OWNER):
+                bug("сводка", "кнопка сводки не там, где должна быть", str(callbacks_of(home)))
     finally:
         bot_module.ROOT = real_root
         bot_module.read_seller_kworks = real_reader

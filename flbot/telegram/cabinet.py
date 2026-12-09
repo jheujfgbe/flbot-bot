@@ -47,6 +47,7 @@ from flbot.platforms.kwork_cabinet import (
     read_chat,
     send_chat_message,
 )
+from flbot.telegram.access import USERS_KEY
 from flbot.telegram.keyboards import chat_confirm_keyboard, chat_keyboard
 
 log = logging.getLogger(__name__)
@@ -263,11 +264,12 @@ class CabinetMixin:
         self._cabinet_fails[chat_id] = fails
         lost = AUTH_LOST in error
         mine = chat_id == self.owner_id
+        name = "" if mine else await self.person_name(chat_id)
         told = self._cabinet_told.get(chat_id)
         if told is None or told[0] != error or fails % CABINET_REMIND_EVERY == 0:
             self._cabinet_told[chat_id] = (error, fails)
             if problems is not None:
-                whose = "твой кабинет Kwork" if mine else f"кабинет Kwork пользователя {chat_id}"
+                whose = "твой кабинет Kwork" if mine else f"кабинет Kwork пользователя {name}"
                 streak = f" — не читается {_rounds(fails)} подряд" if fails > 1 else ""
                 problems.append((whose, error + streak))
         if lost:
@@ -286,6 +288,14 @@ class CabinetMixin:
                     "с опозданием. От тебя ничего не нужно: бот пробует сам и напишет, когда получится.",
                 )
 
+    async def person_name(self, chat_id: int) -> str:
+        """Как назвать человека в сообщении владельцу: имя и логин из списка доступа (как в панели
+        «👥 Доступ»), а не номер чата, который владельцу пришлось бы искать."""
+        users = (await self.db.kv_get(USERS_KEY, {})) or {}
+        info = users.get(str(chat_id)) if isinstance(users, dict) else None
+        parts = [str(info.get(field) or "") for field in ("name", "handle")] if isinstance(info, dict) else []
+        return esc(" ".join(part for part in parts if part) or str(chat_id))
+
     async def cabinet_recovered(self, chat_id: int) -> None:
         """Снова читается: тем, кто знал о поломке, — короткая весть, что всё прошло."""
         fails = self._cabinet_fails.pop(chat_id, None)
@@ -295,7 +305,7 @@ class CabinetMixin:
             return  # единичный сбой: о нём знал только владелец и не ждал продолжения
         if warned:
             await self.say(chat_id, "✅ Кабинет Kwork снова читается.")
-        whose = "" if chat_id == self.owner_id else f" пользователя {chat_id}"
+        whose = "" if chat_id == self.owner_id else f" пользователя {await self.person_name(chat_id)}"
         await self.say(self.owner_id, f"✅ Кабинет Kwork{whose} снова читается.")
 
     # --- отклики ---
@@ -376,7 +386,7 @@ class CabinetMixin:
             started = started and await self.auto_job_after_approval(chat_id, order)
             if started:
                 text += "\n\n🤖 Выполняю ТЗ сам — результат придёт архивом."
-            elif self.automation:
+            elif await self.automation_for(chat_id):
                 text += (
                     "\n\nНажми «🛠 Выполнить ТЗ» на карточке — или включи «🛠 Авто-выполнение ТЗ» "
                     "в «🎛 Режим», тогда бот делает сам, как только заказчик оформляет заказ."
@@ -400,7 +410,7 @@ class CabinetMixin:
 
         slots — все слоты работ заняты: заказ ждёт очереди и будет взят, когда освободится.
         """
-        if not self.automation or self.paused:
+        if not await self.automation_for(chat_id) or self.paused or not await self.served(chat_id):
             return "off"
         auto = await self.person_auto(chat_id)
         if not auto.auto_jobs or await self.person_mode(chat_id) != "auto":
@@ -920,7 +930,12 @@ class CabinetMixin:
     async def maybe_deliver_auto(self, chat_id: int, order: Order, job: dict, folder: Path) -> bool:
         """«Авто-сдача»: работу, принятую проверяющим, отдать заказчику без кнопки — только в «Авто»
         и только после того, как человек один раз отправил сообщение в чат кнопкой."""
-        if not self.automation or self.paused or job["status"] != "ready":
+        if (
+            not await self.automation_for(chat_id)
+            or self.paused
+            or not await self.served(chat_id)
+            or job["status"] != "ready"
+        ):
             return False
         auto = await self.person_auto(chat_id)
         if not auto.auto_delivery or await self.person_mode(chat_id) != "auto":
