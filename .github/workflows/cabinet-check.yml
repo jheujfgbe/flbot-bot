@@ -1,0 +1,40 @@
+name: cabinet-check
+
+# Диагностика вручную: чем Kwork отвечает чтению кабинета с сервера (защита биржи иначе
+# встречает облачный адрес, чем домашний). Ничего не отправляет и состояние не сохраняет:
+# восстанавливает зашифрованный архив, читает «Мои отклики» и «Чат» входом владельца и
+# печатает диагноз. Запуск — кнопка Run workflow.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Восстановить состояние (зашифрованный архив)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python -m flbot.statestore restore
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Установить зависимости
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
+          python -m playwright install-deps chromium
+
+      - name: Прочитать кабинет Kwork (только чтение)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python -m probes.server_cabinet
