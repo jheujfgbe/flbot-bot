@@ -543,8 +543,12 @@ async def test_bot_hands_out_the_setup_file(tmp_path, monkeypatch):
 
         monkeypatch.setattr(app.sessions, "open_login", no_window)
         monkeypatch.setattr("flbot.telegram.bot.ON_WINDOWS", False)
-        # «🔓 Войти» на сервере: инструкция и следом файл установки
+        # «🔓 Войти» на сервере: сначала выбор — с телефона или с компьютера; файла ещё нет
         callback = FakeCallback(5, "ses:login:kwork")
+        await app.cb_session(callback)
+        assert "откуда?" in app.bot.sent[-1] and not app.bot.documents
+        # «💻 С компьютера»: инструкция и следом файл установки
+        callback = FakeCallback(5, "ses:pc:kwork")
         await app.cb_session(callback)
         assert len(app.bot.documents) == 1 and "Установщик" in app.bot.documents[0][1]
         assert "Вход — с твоего компьютера" in app.bot.sent[-1]

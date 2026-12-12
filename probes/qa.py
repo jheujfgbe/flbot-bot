@@ -250,6 +250,8 @@ DANGEROUS += ("pf:form:", "pf:go:")
 # …и всё, что пишет заказчику на Kwork или ходит туда за файлами: ответ в чат, свои слова,
 # сдача работы в чат. В туре эти кнопки не появляются — их маршруты проверяются отдельно.
 DANGEROUS += ("chat:send:", "chat:go:", "chat:draft:", "chat:own:", "deliver:", "files:")
+# …и страница входа с телефона: открывает настоящий браузер на сервере.
+DANGEROUS += ("ses:phone:", "ses:ph:")
 CHAT_ROUTES = (
     "chat:send:customer",
     "chat:draft:customer",

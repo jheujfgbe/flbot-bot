@@ -320,6 +320,43 @@ def sessions_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def login_ways_keyboard(platform: str) -> InlineKeyboardMarkup:
+    """Откуда войти: с телефона страницу ведёт сам бот по снимку, с компьютера — программа входа."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📱 С телефона", callback_data=f"ses:phone:{platform}")],
+            [InlineKeyboardButton(text="💻 С компьютера", callback_data=f"ses:pc:{platform}")],
+        ]
+    )
+
+
+def phone_keyboard(screen, generation: int, *, computer: bool = False) -> InlineKeyboardMarkup:
+    """Снимок страницы входа: вписать в поле, нажать, сдвинуть. generation — номер снимка: кнопка
+    со старого снимка не должна нажимать то, что появилось на месте. computer — капча: предложить
+    вход с компьютера."""
+
+    def button(text: str, data: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=text[:60], callback_data=data)
+
+    rows = [
+        [button(f"✏️ {field.label}", f"ses:ph:f:{generation}:{field.number}")] for field in screen.fields
+    ]
+    rows += [
+        [button(f"👉 {press.label}", f"ses:ph:p:{generation}:{press.number}")] for press in screen.presses
+    ]
+    rows.append(
+        [
+            button("⬇️ Ниже", f"ses:ph:down:{generation}"),
+            button("⬆️ Выше", f"ses:ph:up:{generation}"),
+            button("🔄 Снимок", f"ses:ph:shot:{generation}"),
+        ]
+    )
+    if computer:
+        rows.append([button("💻 Войти с компьютера", f"ses:pc:{screen.platform}")])
+    rows.append([button("❌ Отмена", f"ses:ph:no:{generation}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def assistant_keyboard(step, *, callback: str = "") -> InlineKeyboardMarkup:
     """Экран «🧭 Ассистент»: главное — кнопка того шага, что советует ассистент; ниже — разбор ниш,
     разговор и обновление."""

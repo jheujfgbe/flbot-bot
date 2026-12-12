@@ -24,6 +24,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramConflictError
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
     FSInputFile,
@@ -120,6 +121,7 @@ from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks
 from flbot.models import Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
+    LOGIN_ON_PC,
     ON_WINDOWS,
     PLATFORMS,
     SCREENSHOTS,
@@ -128,11 +130,20 @@ from flbot.platforms.browser import (
     SessionError,
     Sessions,
     learn_success,
+    logged_in,
     prepare_offer,
     restore_success,
     submit_offer,
 )
 from flbot.platforms.kwork_cabinet import ORDERED, VIEWED
+from flbot.platforms.phone_login import (
+    SCROLL_STEP,
+    Control,
+    PhoneLogin,
+    Screen,
+    in_auth_flow,
+    on_login_page,
+)
 from flbot.telegram.access import (
     APPROVED,
     BLOCKED,
@@ -193,6 +204,7 @@ from flbot.telegram.keyboards import (
     home_keyboard,
     job_keyboard,
     kwork_keyboard,
+    login_ways_keyboard,
     logs_keyboard,
     main_menu,
     market_keyboard,
@@ -202,6 +214,7 @@ from flbot.telegram.keyboards import (
     notify_keyboard,
     order_key,
     persona_keyboard,
+    phone_keyboard,
     placed_answer_keyboard,
     request_access_keyboard,
     sample_keyboard,
@@ -283,6 +296,48 @@ SAMPLE_BATCH = 5  # сколько примеров работ бот рисуе
 SAMPLES_GOING = (
     "Рисую пять примеров работ по твоей анкете — у каждого своя работа и свои кадры. Это несколько минут."
 )
+# Вход на биржу с телефона: страница открыта на сервере, человек ведёт её по снимку.
+PHONE_TTL_SEC = 600  # сколько страница входа ждёт человека
+PHONE_LIMIT = 3  # столько страниц входа открыто сразу на всех: сервер не резиновый
+LOGIN_WAYS = (
+    "🔐 <b>Вход на {title}</b> — откуда?\n\n"
+    "📱 <b>С телефона</b> — я открою страницу входа у себя на сервере и пришлю её снимок: "
+    "кнопками под ним скажешь, что вписать и что нажать.\n"
+    "💻 <b>С компьютера</b> — пришлю файл установки: он откроет окно браузера, а ты перетащишь "
+    "сюда файл сессии."
+)
+PHONE_OPENING = "📱 Открываю страницу входа на {title} у себя на сервере…"
+PHONE_OPENED = (
+    "📱 <b>Страница входа на {title}</b> — снимок с моего сервера.\n\n"
+    "Кнопками под ним скажи, что вписать и что нажать. Логин и пароль пришли сообщением, когда "
+    "я попрошу: я впишу их в поле и удалю сообщение из чата, в журналах их нет.\n\n"
+    "⚠️ Вход идёт через сервер бота — по правилам бирж это на твой риск.\n\n"
+    "⏳ На вход 10 минут."
+)
+PHONE_ASK = "✏️ Напиши «{label}» одним сообщением.{secret}"
+PHONE_SECRET = " Я впишу это в поле и сразу удалю сообщение из чата."
+PHONE_FILLED = "✅ Вписал: {label}."
+PHONE_PRESSED = "Нажал: «{label}».\n\n"
+PHONE_STILL_HERE = (
+    "Нажал «{label}», а биржа осталась на странице входа{errors}. Проверь, что вписано, и "
+    "попробуй ещё раз.\n\n"
+)
+PHONE_CAPTCHA = "\n⚠️ Биржа показывает капчу — с телефона её не пройти. Войди с компьютера: кнопка внизу."
+PHONE_MORE = "Биржа просит ещё кое-что — например, код из письма. Впиши его кнопками и нажми дальше.\n\n"
+PHONE_NOT_A_FORM = (
+    "\n⚠️ Похоже, биржа показала не форму входа, а страницу-защиту или пустую страницу. Нажми "
+    "«🔄 Снимок» через полминуты — или войди с компьютера: кнопка внизу."
+)
+PHONE_DONE = "✅ Вижу, что вход на {title} получен — запоминаю сессию и проверяю её отсюда…"
+PHONE_NOT_SAVED = "❌ Вход получился, но сессию сохранить не вышло. Нажми «🔓 Войти» ещё раз."
+PHONE_CLOSED = "❌ Страница входа закрыта."
+PHONE_EXPIRED = "⌛ Десять минут на вход вышли — страница закрыта. Начни заново: «🌐 Биржи» → «🔓 Войти»."
+PHONE_BUSY = "📱 Сейчас входят другие — подожди пару минут и нажми ещё раз."
+PHONE_GONE = "Страница входа уже закрыта — начни с «🔓 Войти»."
+PHONE_LOST = "❌ Страница входа пропала: {why}. Нажми «🔓 Войти» ещё раз."
+PHONE_NOT_OPENED = "❌ Страница входа не открылась: {why}. Попробуй ещё раз или войди с компьютера."
+PHONE_KEPT = "\n\n⚠️ Не получилось удалить твоё сообщение из чата — удали его сам."
+
 # Личный ассистент: совет по цифрам и разбор ниш.
 NICHE_TTL_SEC = 6 * 3600  # сколько держится разбор ниш: спрос меняется медленнее, чем считает модель
 NICHE_RETRY_SEC = 5 * 60  # модель не оценила рубрики — спрос показан, а оценка повторится скорее
@@ -577,6 +632,12 @@ class BotApp(CabinetMixin):
         self._market_rubric: dict[int, str] = {}  # чат → рубрика следующей партии кворков
         self._rubric_ideas: dict[tuple[int, str], list[str]] = {}  # (чат, рубрика) → идеи, что остались
         self._assistant_chat: set[int] = set()  # с кем ассистент говорит текстом
+        # Вход с телефона: чат → страница входа на сервере, последний снимок, его номер и поле,
+        # которого ждём текстом.
+        self._phone: dict[int, PhoneLogin] = {}
+        self._phone_screen: dict[int, Screen] = {}
+        self._phone_wait: dict[int, Control] = {}
+        self._phone_gen: dict[int, int] = {}
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
         self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
 
@@ -725,6 +786,7 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith(("req:", "usr:")))(self.cb_access)
         dp.callback_query(F.data.startswith("home:"))(self.cb_home)
         dp.callback_query(F.data.startswith(("sentok:", "sentno:")))(self.cb_sent_answer)
+        dp.callback_query(F.data.startswith("ses:ph:"))(self.cb_phone)  # раньше общих «ses:»
         dp.callback_query(F.data.startswith("ses:"))(self.cb_session)
         dp.callback_query(F.data.startswith("flt:"))(self.cb_filter)
         dp.callback_query(F.data.startswith("ntf:"))(self.cb_notify)
@@ -1714,6 +1776,9 @@ class BotApp(CabinetMixin):
 
     async def on_text(self, message: Message) -> None:
         chat_id = message.chat.id
+        if chat_id in self._phone_wait:  # ждём текст для поля страницы входа
+            await self.take_phone_text(message)
+            return
         if await self.finish_filter_edit(message):
             return
         if self.chat_own_active(chat_id) is not None:  # ждём ответ заказчику в чате Kwork
@@ -3227,7 +3292,8 @@ class BotApp(CabinetMixin):
             )
         else:
             how = (
-                "Бот работает на сервере, окно браузера здесь не открыть. Вход — со своего "
+                "Бот работает на сервере, окно браузера здесь не открыть. Войди с телефона: жми "
+                "«🔓 Войти» → «📱 С телефона» и веди страницу входа по снимку. Или со своего "
                 "компьютера: жми «💻 Установить на компьютер» — пришлю файл. Он сам всё "
                 "поставит и откроет окно входа, а полученный файл (.flbot) перетащи в этот чат."
             )
@@ -3235,7 +3301,8 @@ class BotApp(CabinetMixin):
             "🌐 <b>Биржи и вход</b>\n\n"
             "Вход нужен, чтобы работать с биржей от твоего имени: читать то, что видно только "
             "вошедшим, и откликаться там, где это подключено. Пароли я не храню: ты "
-            "входишь сам в обычном окне браузера, а мне остаётся зашифрованный файл сессии — "
+            "входишь сам — по снимку с телефона или в окне браузера у себя, — а мне остаётся "
+            "зашифрованный файл сессии — "
             "открыть его могу только я. У каждого пользователя свои входы.\n\n"
             + "\n".join(lines)
             + "\n\n💻 "
@@ -3304,13 +3371,29 @@ class BotApp(CabinetMixin):
             await callback.answer(text)
             return
         if action == "login":
+            if not ON_WINDOWS:
+                # Окно браузера на сервере не открыть: страницу входа откроет сам бот и пришлёт
+                # снимок — с телефона; или человек войдёт у себя на компьютере программой входа.
+                await callback.answer()
+                await self.say(
+                    user_id,
+                    LOGIN_WAYS.format(title=esc(PLATFORMS[platform]["title"])),
+                    reply_markup=login_ways_keyboard(platform),
+                )
+                return
             try:
                 text = await asyncio.to_thread(self.sessions.open_login, platform, user_id)
             except SessionError as exc:
-                text = str(exc)  # текст уже объясняет, что делать (на сервере — войти с компьютера)
+                text = str(exc)
             await self.say(user_id, text)
             await callback.answer()
-            if not ON_WINDOWS:
+            return
+        if action in {"phone", "pc"}:
+            await callback.answer()
+            if action == "phone":
+                await self.start_phone_login(user_id, platform)
+            else:
+                await self.say(user_id, LOGIN_ON_PC)
                 await self.send_setup_file(user_id)
             return
         targets = list(PLATFORMS) if platform == "all" else [platform]
@@ -3437,6 +3520,210 @@ class BotApp(CabinetMixin):
                 await self.bot.send_document(chat_id, FSInputFile(result.screenshot))
             except Exception:  # noqa: BLE001
                 log.warning("снимок формы не ушёл в чат", exc_info=True)
+
+    # --- вход на биржу с телефона ---
+
+    async def start_phone_login(self, chat_id: int, platform: str) -> None:
+        """Страница входа открывается на сервере; дальше человек ведёт её снимками и кнопками."""
+        info = PLATFORMS.get(platform)
+        if info is None:
+            await self.say(chat_id, "Не знаю такой биржи.")
+            return
+        await self.close_phone_login(chat_id)  # вторая страница одному человеку не нужна
+        if len(self._phone) >= PHONE_LIMIT:
+            await self.say(chat_id, PHONE_BUSY)
+            return
+        await self.say(chat_id, PHONE_OPENING.format(title=esc(info["title"])))
+        try:
+            login = await asyncio.to_thread(PhoneLogin, platform)
+        except SessionError as exc:
+            reason = str(exc).removeprefix("страница входа не открылась: ")
+            await self.say(
+                chat_id,
+                PHONE_NOT_OPENED.format(why=esc(reason)),
+                reply_markup=login_ways_keyboard(platform),
+            )
+            return
+        self._phone[chat_id] = login
+        await self.show_phone_screen(chat_id, PHONE_OPENED.format(title=esc(info["title"])))
+
+    async def phone_call(self, chat_id: int, *args) -> object | None:
+        """Команда странице входа этого человека; страница пропала — человек узнает, ответ None."""
+        login = self._phone.get(chat_id)
+        if login is None:
+            await self.say(chat_id, PHONE_GONE)
+            return None
+        try:
+            return await asyncio.to_thread(login.call, *args)
+        except SessionError as exc:
+            await self.close_phone_login(chat_id)
+            await self.say(chat_id, PHONE_LOST.format(why=esc(str(exc))), reply_markup=self.menu(chat_id))
+            return None
+
+    async def show_phone_screen(self, chat_id: int, note: str = "", *, pressed: str = "") -> None:
+        """Снимок страницы с кнопками: что вписать, что нажать. Вход виден — сохранить сессию."""
+        screen = await self.phone_call(chat_id, "screen")
+        if not isinstance(screen, Screen):
+            return
+        self._phone_gen[chat_id] = self._phone_gen.get(chat_id, 0) + 1
+        self._phone_screen[chat_id] = screen
+        self._phone_wait.pop(chat_id, None)
+        login = self._phone[chat_id]
+        state = logged_in(login.platform, screen.url)
+        if state is True:
+            await self.finish_phone_login(chat_id)
+            return
+        text = note
+        if pressed and state is False:
+            if on_login_page(login.platform, screen.url) or screen.errors:
+                errors = ": " + "; ".join(esc(error) for error in screen.errors) if screen.errors else ""
+                text += PHONE_STILL_HERE.format(label=esc(pressed), errors=errors)
+            elif in_auth_flow(screen.url):
+                text += PHONE_MORE
+        # Ни полей, ни кнопок: это не форма входа, а страница-защита или пустая — с сервера так бывает.
+        stuck = not screen.fields and not screen.presses
+        if screen.captcha:
+            text += PHONE_CAPTCHA
+        elif stuck:
+            text += PHONE_NOT_A_FORM
+        markup = phone_keyboard(screen, self._phone_gen[chat_id], computer=screen.captcha or stuck)
+        if screen.shot is None:
+            log.warning("снимок страницы входа не получился: %s", login.platform)
+            await self.say(chat_id, text[:4096], reply_markup=markup)
+            return
+        try:
+            await self.bot.send_photo(
+                chat_id,
+                BufferedInputFile(screen.shot, filename="login.jpg"),
+                caption=text[:1024],
+                reply_markup=markup,
+            )
+        except Exception:  # noqa: BLE001 — снимок не критичен: страница открыта, кнопки работают
+            log.warning("снимок страницы входа не ушёл в чат", exc_info=True)
+            await self.say(chat_id, text[:4096], reply_markup=markup)
+
+    def phone_control(self, chat_id: int, kind: str, number: int) -> Control | None:
+        screen = self._phone_screen.get(chat_id)
+        if screen is None:
+            return None
+        return next((item for item in getattr(screen, kind) if item.number == number), None)
+
+    async def cb_phone(self, callback: CallbackQuery) -> None:
+        """Кнопки под снимком страницы входа: вписать, нажать, сдвинуть, отменить."""
+        chat_id = callback.from_user.id
+        _ses, _ph, action, generation, number = ((callback.data or "") + "::").split(":")[:5]
+        login = self._phone.get(chat_id)
+        if login is None:
+            await callback.answer("Страница входа уже закрыта — начни с «🔓 Войти»", show_alert=True)
+            return
+        if generation != str(self._phone_gen.get(chat_id, -1)):
+            # кнопка со старого снимка: на странице за это время могло появиться другое
+            await callback.answer("Страница изменилась — смотри последний снимок", show_alert=True)
+            return
+        await callback.answer()
+        if action == "no":
+            await self.close_phone_login(chat_id, PHONE_CLOSED)
+        elif action in {"down", "up"}:
+            step = SCROLL_STEP if action == "down" else -SCROLL_STEP
+            if await self.phone_call(chat_id, "scroll", step) is not None:
+                await self.show_phone_screen(chat_id)
+        elif action == "shot":
+            await self.show_phone_screen(chat_id)
+        elif action == "f":
+            control = self.phone_control(chat_id, "fields", int(number))
+            if control is not None:
+                self._phone_wait[chat_id] = control
+                secret = PHONE_SECRET if control.secret else ""
+                await self.say(chat_id, PHONE_ASK.format(label=esc(control.label), secret=secret))
+        elif action == "p":
+            control = self.phone_control(chat_id, "presses", int(number))
+            if control is None or await self.phone_call(chat_id, "press", control.number) is None:
+                return
+            # Биржа могла повести не на закрытую страницу, а на главную: непонятно, вошёл ли —
+            # закрытая страница ответит точно. Уходить с неё нельзя только из середины входа
+            # (код из письма): там адрес сам говорит, что вход ещё идёт.
+            url = await self.phone_call(chat_id, "url")
+            if url is None:
+                return
+            platform = self._phone[chat_id].platform
+            if logged_in(platform, str(url)) is None and not in_auth_flow(str(url)):
+                if await self.phone_call(chat_id, "verify") is None:
+                    return
+            note = PHONE_PRESSED.format(label=esc(control.label))
+            await self.show_phone_screen(chat_id, note, pressed=control.label)
+
+    async def take_phone_text(self, message: Message) -> None:
+        """Текст для поля страницы входа: вписать и убрать сообщение из чата."""
+        chat_id = message.chat.id
+        control = self._phone_wait.pop(chat_id, None)
+        text = (message.text or "").strip()
+        if not text:
+            return
+        if control is None or text.lower() == BTN_CANCEL:
+            await self.close_phone_login(chat_id, PHONE_CLOSED)
+            return
+        filled = await self.phone_call(chat_id, "fill", control.number, text)
+        kept = not await self.erase(message)
+        if filled is None:
+            return
+        note = PHONE_FILLED.format(label=esc(control.label))
+        if kept:
+            note += PHONE_KEPT
+        await self.show_phone_screen(chat_id, note)
+
+    async def finish_phone_login(self, chat_id: int) -> None:
+        """Человек вошёл: сессия — в зашифрованный файл, как от программы входа, и проверка входа
+        тем же путём, что и для файла с компьютера."""
+        login = self._phone.pop(chat_id, None)
+        self._phone_wait.pop(chat_id, None)
+        self._phone_screen.pop(chat_id, None)
+        if login is None:
+            return
+        title = esc(PLATFORMS[login.platform]["title"])
+        await self.say(chat_id, PHONE_DONE.format(title=title))
+        try:
+            saved = await asyncio.to_thread(self._save_phone_session, login, chat_id)
+        finally:
+            await asyncio.to_thread(login.close)
+        if not saved:
+            await self.say(chat_id, PHONE_NOT_SAVED.format(title=title), reply_markup=self.menu(chat_id))
+            return
+        await self.send_sessions_panel(chat_id, [login.platform], None)
+
+    def _save_phone_session(self, login: PhoneLogin, chat_id: int) -> bool:
+        try:
+            state, agent = login.call("session")
+            session_store.save(login.platform, chat_id, state, agent)
+            # Файл должен читаться тем же путём, каким его читает проверка входа, — иначе человек
+            # узнал бы о неудаче без объяснения.
+            return session_store.read(login.platform, chat_id, self.sessions.token) is not None
+        except Exception:  # noqa: BLE001 — файл не сохранился: человек узнает и попробует снова
+            log.warning("сессия с телефона не сохранилась: %s", login.platform, exc_info=True)
+            return False
+
+    async def close_phone_login(self, chat_id: int, note: str = "") -> None:
+        login = self._phone.pop(chat_id, None)
+        for store in (self._phone_wait, self._phone_screen, self._phone_gen):
+            store.pop(chat_id, None)
+        if login is None:
+            return
+        await asyncio.to_thread(login.close)
+        if note:
+            await self.say(chat_id, note, reply_markup=self.menu(chat_id))
+
+    async def sweep_phone_logins(self) -> None:
+        """Страница входа не ждёт вечно: через десять минут закрывается, и человек об этом узнаёт."""
+        for chat_id, login in list(self._phone.items()):
+            if time.monotonic() - login.started > PHONE_TTL_SEC:
+                await self.close_phone_login(chat_id, PHONE_EXPIRED)
+
+    async def erase(self, message: Message) -> bool:
+        """Убрать сообщение человека из чата; True — получилось."""
+        try:
+            await message.bot.delete_message(message.chat.id, message.message_id)
+            return True
+        except Exception:  # noqa: BLE001 — предупредить: в поле текст уже вписан
+            return False
 
     async def oneshot_setting(self, chat_id: int) -> bool:
         """Настройка «отправлять одним касанием»: у владельца включена по умолчанию."""
@@ -5014,6 +5301,7 @@ class BotApp(CabinetMixin):
                 next_full = time.monotonic() + interval + random.uniform(0, jitter)
             for step in (
                 self.check_subscriptions,
+                self.sweep_phone_logins,
                 self.refresh_owner_niches,
                 self.scheduled_reports,
                 self.run_scan if full else self.quick_scan,
