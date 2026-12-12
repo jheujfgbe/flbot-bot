@@ -237,20 +237,23 @@ async def test_without_login_or_when_the_cabinet_fails_the_person_hears_why(tmp_
 
 
 async def test_no_kworks_on_kwork_and_the_bot_makes_them_itself(tmp_path, monkeypatch):
-    """Кворков на бирже нет — бот больше не отсылает человека к анкете, а делает три кворка сам."""
+    """Кворков на бирже нет — бот больше не отсылает человека к анкете, а делает пять кворков сам."""
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     engine = ByPrompt()
     app.pipeline.chain.engines = [engine]
     monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
+    await db.kv_set(f"{seller.EXISTING_KV}:1", [])  # на бирже нет ни одной услуги
     before = (await load_persona(db, 1)).as_text()
 
     await app.cb_persona(Click(1, "pers:kwork"))
 
     drafts = await db.kv_get("kwork_drafts:1", {})
-    assert len(drafts) == bot_module.KWORK_BATCH == 3
-    assert app.bot.sent[0] == bot_module.KWORKS_ANNOUNCE and len(app.bot.photos) == 3
-    assert "Готово: 3 кворка ждут решения" in app.bot.sent[-1]
-    assert len(set(engine.kwork_hints)) == 3  # каждый на свою идею, а не три копии
+    assert len(drafts) == bot_module.KWORK_BATCH == 5
+    assert app.bot.sent[0] == bot_module.KWORKS_ANNOUNCE and len(app.bot.photos) == 5
+    assert "Готово: 5 кворков ждут решения" in app.bot.sent[-1]
+    assert len(set(engine.kwork_hints)) == 5  # каждый на свою идею, а не пять копий
+    assert all(bot_module.KWORK_STARTER_LINE in photo for photo in app.bot.photos)  # первые — для старта
+    assert "Заказчику 1 500 ₽" in app.bot.photos[-1] and "срок: 1 день" in app.bot.photos[-1]
     assert (await load_persona(db, 1)).as_text() == before  # анкету бот не трогал
 
 
@@ -265,10 +268,10 @@ async def test_an_empty_read_does_not_erase_the_services_remembered_earlier(tmp_
 
     await app.cb_persona(Click(1, "pers:kwork"))
 
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # кворки бот всё равно делает сам
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # кворки бот всё равно делает сам
     assert await db.kv_get(f"{seller.EXISTING_KV}:1") == ["Боты для соц сетей"]
     asked = [prompt for prompt in engine.prompts if "Придумай один кворк" in prompt]
-    assert len(asked) == 3 and all("— Боты для соц сетей" in prompt for prompt in asked)
+    assert len(asked) == 5 and all("— Боты для соц сетей" in prompt for prompt in asked)
 
 
 async def test_persona_from_kwork_waits_out_the_overloaded_model(tmp_path, monkeypatch):
@@ -327,9 +330,9 @@ async def test_without_a_questionnaire_the_bot_asks_for_a_story_and_then_makes_k
     assert not (await db.kv_get("kwork_drafts:1", {}))  # анкета ещё не сохранена — кворков нет
 
     await app.cb_persona(Click(1, "pers:save"))  # «✅ Всё верно»
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # обещанные кворки сделались сами
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # обещанные кворки сделались сами
     assert any(bot_module.KWORKS_GOING in text for text in app.bot.sent)
-    assert "3 кворка ждут решения" in app.bot.sent[-1]
+    assert "5 кворков ждут решения" in app.bot.sent[-1]
     assert not app._kworks_wanted
 
 

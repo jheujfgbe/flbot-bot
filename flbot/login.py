@@ -27,6 +27,8 @@ from flbot.platforms.browser import ON_WINDOWS, PLATFORMS, logged_in
 DB_PATH = ROOT / "data" / "flbot.db"  # отсюда берём ID владельца — ответ по умолчанию
 WAIT_MIN = 10  # сколько ждать, пока человек войдёт
 STEP_SEC = 3  # пауза между проверками «уже вошёл?»
+IN, CLOSED, FORCED, TIMEOUT = "in", "closed", "forced", "timeout"  # чем кончилось ожидание
+clock, sleep = time.monotonic, time.sleep  # своими именами: тесты их подменяют
 
 
 async def local_owner() -> int | None:
@@ -43,19 +45,58 @@ async def local_owner() -> int | None:
         await db.close()
 
 
-def probe(context, platform: str) -> bool | None:
-    """True — вход уже есть, False — ещё нет, None — окно закрыли."""
+def look(context, platform: str) -> tuple[bool | None, str]:
+    """(вход уже есть?, адрес, на котором оказалась закрытая страница). None — окно закрыли."""
     try:
         pages = context.pages
         response = context.request.get(PLATFORMS[platform]["private_url"], timeout=20_000)
     except Exception:  # noqa: BLE001 — окно могли закрыть, сеть могла моргнуть
         try:
-            return None if not context.pages else False
+            closed = not context.pages
         except Exception:  # noqa: BLE001
-            return None
+            closed = True
+        return (None if closed else False), ""
     if not pages:
-        return None
-    return logged_in(platform, response.url) is True
+        return None, ""
+    return logged_in(platform, response.url) is True, response.url
+
+
+def probe(context, platform: str) -> bool | None:
+    """True — вход уже есть, False — ещё нет, None — окно закрыли."""
+    return look(context, platform)[0]
+
+
+def enter_pressed() -> bool:
+    """В окне программы нажали Enter: человек сам подтверждает вход, когда биржа молчит."""
+    try:
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            return False
+        return msvcrt.getwch() in ("\r", "\n")
+    except Exception:  # noqa: BLE001 — окна консоли может не быть
+        return False
+
+
+def wait_login(context, platform: str, *, minutes: int = WAIT_MIN) -> tuple[str, str]:
+    """Ждёт входа в открытом окне: (чем кончилось, последний адрес закрытой страницы).
+
+    IN — биржа подтвердила вход; CLOSED — окно закрыли; FORCED — человек нажал Enter и
+    подтверждает вход сам (биржа открыла адрес, которого нет в таблице); TIMEOUT — время вышло.
+    """
+    deadline = clock() + minutes * 60
+    last = ""
+    while clock() < deadline:
+        sleep(STEP_SEC)
+        state, last = look(context, platform)
+        if state is None:
+            return CLOSED, last
+        if state:
+            sleep(2)  # браузер доделывает свои дела после входа
+            return IN, last
+        if enter_pressed():
+            return FORCED, last
+    return TIMEOUT, last
 
 
 def save(context, platform: str, chat_id: int) -> Path:
@@ -68,6 +109,21 @@ def save(context, platform: str, chat_id: int) -> Path:
         except Exception:  # noqa: BLE001 — вкладку могли закрыть, берём следующую
             continue
     return session_store.save(platform, chat_id, context.storage_state(), user_agent)
+
+
+def _timeout_text(platform: str, last: str) -> str:
+    title = PLATFORMS[platform]["title"]
+    if logged_in(platform, last) is False:
+        return (
+            f"⏱ {title}: {WAIT_MIN} минут прошли, входа не было — биржа всё это время показывала "
+            "форму входа. Загляни в окно: не отвергла ли биржа пароль, не ждёт ли капча — "
+            "и запусти снова."
+        )
+    return (
+        f"⏱ {title}: {WAIT_MIN} минут прошли. Закрытая страница открывала адрес {last[:90]} — "
+        "это не форма входа и не тот адрес, которого я жду. Если в окне ты уже вошёл, запусти "
+        "снова и нажми Enter в этом окне программы: сохраню файл, а вход проверит сам бот."
+    )
 
 
 def login(platform: str, chat_id: int) -> Path | None:
@@ -85,24 +141,28 @@ def login(platform: str, chat_id: int) -> Path | None:
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(info["login_url"], wait_until="domcontentloaded")
                 print(
-                    f"\nОткрыл окно входа на {info['title']}. Войди как обычно — SMS и капча сами.\n"
-                    f"Следить буду сам, раз в {STEP_SEC} сек, до {WAIT_MIN} минут. Окно не закрывай: "
-                    "закроешь — придётся начать заново."
+                    f"\nОткрыл окно входа на {info['title']} — {info['note']}.\n"
+                    f"Войди как обычно — SMS и капча сами. Следить буду сам, раз в {STEP_SEC} сек, "
+                    f"до {WAIT_MIN} минут. Окно не закрывай: закроешь — вход не засчитаю.\n"
+                    "Если через минуту после входа файл так и не появился, а в окне ты уже "
+                    "вошёл — нажми Enter здесь: сохраню файл, вход проверит сам бот."
                 )
-                deadline = time.monotonic() + WAIT_MIN * 60
-                while time.monotonic() < deadline:
-                    time.sleep(STEP_SEC)
-                    state = probe(context, platform)
-                    if state is None:
-                        print(f"⚠ {info['title']}: окно закрыли, вход не выполнен.")
-                        return None
-                    if state:
-                        time.sleep(2)  # браузер доделывает свои дела после входа
-                        path = save(context, platform, chat_id)
-                        print(f"✅ {info['title']}: вход подтверждён, сессия сложена в файл\n   {path}")
-                        return path
-                print(f"⏱ {info['title']}: {WAIT_MIN} минут прошли, входа не было.")
-                return None
+                outcome, last = wait_login(context, platform)
+                if outcome == CLOSED:
+                    print(f"⚠ {info['title']}: окно закрыли, вход не выполнен.")
+                    return None
+                if outcome == TIMEOUT:
+                    print(_timeout_text(platform, last))
+                    return None
+                path = save(context, platform, chat_id)
+                if outcome == FORCED:
+                    print(
+                        f"✅ {info['title']}: сохраняю по твоему Enter — вход проверит сам бот, "
+                        f"когда получит файл.\n   {path}"
+                    )
+                else:
+                    print(f"✅ {info['title']}: вход подтверждён, сессия сложена в файл\n   {path}")
+                return path
             finally:
                 context.close()
     except Exception as exc:  # noqa: BLE001 — человеку нужен текст, а не след
@@ -131,8 +191,8 @@ def ask_chat_id(owner: int | None) -> int:
 
 def ask_platforms() -> list[str]:
     lines = [
-        f"  {index}) {info['title']} — {'отклики через бота' if key == 'kwork' else 'только чтение'}"
-        for index, (key, info) in enumerate(PLATFORMS.items(), 1)
+        f"  {index}) {info['title']} — {info['note']}"
+        for index, info in enumerate(PLATFORMS.values(), 1)
     ]
     print("\nКуда войти:\n" + "\n".join(lines) + "\n  0) все по очереди")
     numbers = list(PLATFORMS)

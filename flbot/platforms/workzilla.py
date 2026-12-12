@@ -1,9 +1,13 @@
-"""Workzilla — биржа заказов, лента заданий видна только вошедшим.
+"""Workzilla — биржа заказов: лента заданий и кабинет исполнителя видны только вошедшим.
 
-Чтение идёт с входом пользователя из файла сессии (программа входа → файл в чат бота),
-а пока файла нет — через профиль браузера на компьютере. Разметку ленты я ещё не видел
-вживую: адаптер перебирает несколько селекторов карточек и, если ни один не сработал,
-снимает скриншот и отключается с понятной ошибкой — по снимку селекторы подстроятся.
+Кабинет — на поддомене client.work-zilla.com: адрес на workzilla.com уводит на рекламную
+главную, где заданий нет. Чтение идёт с входом владельца из файла сессии (программа входа →
+файл в чат бота), а пока файла нет — через профиль браузера на компьютере.
+
+Разметку кабинета я видел только снаружи, без входа: адаптер ищет на странице ссылки на
+задания и снимает текст вокруг каждой — заголовок, описание, цену. Ни одной ссылки не нашёл —
+делает снимок и отключается с понятной ошибкой: по снимку разметку подстроят после первого
+входа.
 """
 
 from __future__ import annotations
@@ -23,34 +27,45 @@ from flbot.platforms.browser import HOWTO, ON_WINDOWS, SCREENSHOTS
 from flbot.platforms.browser_launch import launch_profile_viewport, session_window
 from flbot.platforms.http_utils import HttpClient
 
-TASKS_URL = "https://workzilla.com/tasks"
-
-# Кандидаты селекторов карточки задания — при первой проверке с входом выбирается рабочий.
-CARD_SELECTORS = (
-    "[data-testid='task-card']",
-    "[class*='task-card']",
-    "a[href*='/task/']",
-    "article",
-)
-_JS_EXTRACT = """
+CABINET = "https://client.work-zilla.com"
+FEED_URLS = (f"{CABINET}/freelancer", f"{CABINET}/")  # страница исполнителя; запас — главная кабинета
+LOGIN_PART = "/account/login"  # сюда уводит каждого, кто ещё не вошёл
+TASK_LINK = re.compile(r"/(?:order|task)s?/(\d+)")  # ссылка на задание в кабинете
+_JS_EXTRACT = r"""
 () => {
-    const pick = (root, selector) => root.querySelector(selector);
-    const text = (element) => element ? element.textContent.replace(/\\s+/g, ' ').trim() : '';
-    const cards = Array.from(document.querySelectorAll(
-        "[data-testid='task-card'], [class*='task-card'], a[href*='/task/'], article"
-    ));
-    return cards.slice(0, 40).map(card => {
-        const link = card.matches('a') ? card : (pick(card, 'a[href*="/task/"]') || pick(card, 'a'));
-        const price = text(pick(card, "[class*='price'], [class*='cost'], [class*='budget']"));
-        const category = text(pick(card, "[class*='category'], [class*='section']"));
-        return {
-            href: link ? link.getAttribute('href') : null,
-            title: text(link && link.firstChild ? link : pick(card, 'h2, h3, [class*="title"]')),
-            description: text(card).slice(0, 600),
-            price,
-            category,
-        };
-    });
+    const text = (el) => el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+    const price = (box) => {
+        const own = box.querySelector(
+            "[class*='price'], [class*='cost'], [class*='budget'], [class*='amount']");
+        if (own) return text(own);
+        const hit = text(box).match(/\d[\d\s\u00a0]*\s*(?:₽|руб)/i);
+        return hit ? hit[0] : '';
+    };
+    const links = Array.from(document.querySelectorAll('a[href]'))
+        .filter(a => /\/(?:order|task)s?\/\d+/.test(a.getAttribute('href') || ''));
+    const rows = [];
+    const seen = new Set();
+    for (const a of links.slice(0, 80)) {
+        const href = a.getAttribute('href');
+        if (seen.has(href)) continue;
+        seen.add(href);
+        let box = a;  // поднимаемся, пока вокруг ссылки не появится цена или длинный текст
+        for (let i = 0; i < 8 && box.parentElement; i++) {
+            box = box.parentElement;
+            const inner = text(box);
+            if (/[₽$€]|руб/i.test(inner) || inner.length > 200) break;
+        }
+        const scope = a.closest('article, li, tr, [class*="card"], [class*="order"], [class*="task"]');
+        const head = (scope || box).querySelector('h1, h2, h3, h4, [class*="title"], [class*="name"]');
+        rows.push({
+            href,
+            title: text(head) || text(a),
+            description: text(box).slice(0, 700),
+            price: price(box),
+            category: '',
+        });
+    }
+    return rows;
 }
 """
 _AMOUNT = re.compile(r"(\d[\d\s\xa0]*)\s*(?:₽|руб)", re.I)
@@ -63,25 +78,22 @@ def _amount(text: str) -> float | None:
 
 def parse_card(row: dict) -> Order | None:
     href = row.get("href") or ""
-    match = re.search(r"/task/(\w+)", href)
+    match = TASK_LINK.search(href)
     title = (row.get("title") or "").strip()
     if not match or not title:
         return None
-    external_id = match.group(1)
-    if not re.fullmatch(r"\d+", external_id):
-        external_id = str(abs(hash(href)) % 10**9)
     return Order(
         platform=WorkzillaAdapter.id,
-        external_id=external_id,
+        external_id=match.group(1),
         title=title[:200],
         description=(row.get("description") or "").strip(),
-        url=f"https://workzilla.com/task/{match.group(1)}",
+        url=href if href.startswith("http") else f"{CABINET}{href}",
         budget_min=_amount(row.get("price")),
         budget_max=_amount(row.get("price")),
         currency="RUB" if _amount(row.get("price")) else None,
         category=(row.get("category") or "")[:60],
         published_at=datetime.now(UTC),
-        # На Workzilla отклик платный, но фильтр «только бесплатные» пропускает None:
+        # На Workzilla отклик платный (подписка), но фильтр «только бесплатные» пропускает None:
         # решает владелец — если отклики не нужны, выключи биржу в filters.platforms.
         free_to_reply=None,
     )
@@ -129,22 +141,20 @@ class WorkzillaAdapter(PlatformAdapter):
         with sync_playwright() as playwright, self._context(playwright) as context:
             page = context.new_page()
             try:
-                page.goto(TASKS_URL, wait_until="domcontentloaded", timeout=60_000)
-                page.wait_for_timeout(5_000)
-                if "work-zilla.com" in page.url or "/login" in page.url:
-                    raise PlatformError("входа нет — лента заданий видна только вошедшим")
-                for selector in CARD_SELECTORS:
-                    count = page.locator(selector).count()
-                    if count:
-                        rows = page.evaluate(_JS_EXTRACT)
-                        if rows:
-                            return rows
+                for url in FEED_URLS:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    page.wait_for_timeout(5_000)
+                    if LOGIN_PART in page.url:
+                        raise PlatformError("входа нет — лента заданий видна только вошедшим")
+                    rows = page.evaluate(_JS_EXTRACT)
+                    if rows:
+                        return rows
                 shot = SCREENSHOTS / f"workzilla-unparsed-{int(time.time())}.png"
                 SCREENSHOTS.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(shot), full_page=True)
                 raise PlatformError(
-                    f"лента загрузилась, но карточки не узнаны (снимок: {shot.name}) — "
-                    "нужна подстройка селекторов после первого входа"
+                    f"кабинет открылся, но заданий на странице не нашлось (снимок: {shot.name}) — "
+                    "разметку ленты подстрою по снимку после первого входа"
                 )
             except PlatformError:
                 raise

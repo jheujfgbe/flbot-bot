@@ -476,3 +476,30 @@ def test_freelancer_days_left_is_not_mistaken_for_the_age_of_the_order():
     assert order.raw == {"days_left": 7, "offers": 12}
     verdict = FilterEngine(load_config(SETTINGS_PATH).filters).check(order)
     assert "старше" not in verdict.reason  # по возрасту больше не отсекается
+
+
+# --- первые заказы ---
+
+async def test_quick_orders_are_listed_first_with_a_flash(tmp_path):
+    """«📚 Заказы»: быстрые — работы на пару часов — в начале списка, остальные за ними."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.bot, app.owner_id = Sender(), 1
+        app.pipeline.seen_ok = {"kwork": datetime.now(UTC)}
+        now = datetime.now(UTC)
+        assessed = Assessment(can_execute=True, hours=10)
+        slow = Processed(kwork("1", "Медленный"), Verdict(True), assessed)
+        quick = Processed(kwork("2", "Быстрый"), Verdict(True), Assessment(can_execute=True, hours=2))
+        plain = Processed(kwork("3", "Без оценки"), Verdict(True))
+        for item in (slow, quick, plain):
+            await keep(db, item.order, now)
+            await db.save_decision(
+                item.order.platform, item.order.external_id, passed=True, decision=item.to_dict()
+            )
+        await app.cmd_orders(message(1)[0])
+        text = app.bot.texts(1)[-1]
+        assert text.index("Быстрый") < text.index("Медленный") < text.index("Без оценки")
+        assert "⚡ ~2 ч — быстрый заказ" in text and "🕐 ~10 ч" in text
+    finally:
+        await db.close()

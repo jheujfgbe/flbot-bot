@@ -148,7 +148,7 @@ def order_card(
 
     if assessment is not None:
         lines.append(
-            f"⭐ {assessment.fit}/10 · 🕐 ~{_hours(assessment.hours)} ч · 📋 ТЗ {assessment.clarity}/10"
+            f"⭐ {assessment.fit}/10 · {_effort(assessment)} · 📋 ТЗ {assessment.clarity}/10"
         )  # noqa: E501
     if processed.has_draft:
         draft = esc(assessment.proposal[:DRAFT_PREVIEW])
@@ -165,6 +165,13 @@ def order_card(
 
 def _hours(hours: float | None) -> str:
     return "—" if hours is None else f"{hours:g}"
+
+
+def _effort(assessment) -> str:
+    """Сколько работы в заказе; быстрый — работы на пару часов — отмечен: с таких берут первые заказы."""
+    if assessment.quick:
+        return f"⚡ ~{_hours(assessment.hours)} ч — быстрый заказ"
+    return f"🕐 ~{_hours(assessment.hours)} ч"
 
 
 def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
@@ -188,8 +195,8 @@ def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
     line = f"{number}. <b>{esc(order.title[:80])}</b>\n   {' · '.join(head)}"
     if assessment is not None:
         line += (
-            f"\n   ⭐ {assessment.fit}/10 · 📋 ТЗ {assessment.clarity}/10 · 🕐 ~{_hours(assessment.hours)} ч"  # noqa: E501
-        )
+            f"\n   ⭐ {assessment.fit}/10 · 📋 ТЗ {assessment.clarity}/10 · {_effort(assessment)}"
+        )  # noqa: E501
     return line
 
 
@@ -225,6 +232,14 @@ def priority(order: Order) -> tuple[int, int] | tuple[int]:
         offers = order.raw.get("offers")
         return (0, offers if offers is not None else 999)
     return (1,)
+
+
+def rank(item: Processed) -> tuple:
+    """Порядок в списке уже оценённых заказов: первыми — быстрые, работы на пару часов; за ними
+    как обычно (у Kwork — где меньше откликов). Новичку без отзывов заказчики достаются на том,
+    что нужно сегодня, поэтому такие заказы не должны прятаться в конце списка."""
+    quick = item.assessment is not None and item.assessment.quick
+    return (not quick, *priority(item.order))
 
 
 class Pipeline:

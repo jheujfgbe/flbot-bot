@@ -1,9 +1,11 @@
 ﻿# flbot: установка на компьютер пользователя. Запускается из SETUP-PC.bat.
-# Скачивает проект (если файл запущен не из папки проекта), при необходимости ставит
-# Python, затем библиотеки и браузер — и открывает окно входа на биржу.
+# Скачивает свежую версию проекта (если файл запущен не из папки самого проекта) и
+# обновляет скачанную раньше копию, при необходимости ставит Python, затем библиотеки
+# и браузер — и открывает окно входа на биржу.
 # Секретов не требует: файл сессии шифруется открытым ключом бота из кода.
 param(
-    [string]$Repo = ""
+    # Откуда качать проект, если этот сценарий запущен не из папки проекта.
+    [string]$Repo = "jheujfgbe/flbot-bot"
 )
 
 $ErrorActionPreference = "Continue"
@@ -47,20 +49,25 @@ Say "  flbot: установка на компьютер"
 Say "  Нужен интернет. Займет 5-10 минут, потом все готово."
 Say "===================================================="
 
+# Файлы берём из папки, где лежит этот сценарий, если это сам проект (в нём есть .git),
+# иначе — свежий архив с GitHub. Скачанная раньше копия обновляется при каждом запуске:
+# иначе правки бота не доезжают до компьютера, где вход уже делали.
 $Target = $PSScriptRoot
-if (-not (Test-Path (Join-Path $Target "flbot\login.py"))) {
+if (-not (Test-Path (Join-Path $Target ".git"))) {
     if (-not $Repo) { Say "Не знаю, откуда качать проект: запусти файл, который прислал бот."; exit 1 }
-    $Target = "C:\flbot"
-    try {
-        New-Item -ItemType Directory -Force -Path $Target | Out-Null
-        $probe = Join-Path $Target "flbot-write-test.tmp"
-        [IO.File]::WriteAllText($probe, "1")
-        Remove-Item $probe -Force
-    } catch {
-        $Target = Join-Path $env:USERPROFILE "flbot"
-        New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    if (-not (Test-Path (Join-Path $Target "flbot\login.py"))) {
+        $Target = "C:\flbot"
+        try {
+            New-Item -ItemType Directory -Force -Path $Target | Out-Null
+            $probe = Join-Path $Target "flbot-write-test.tmp"
+            [IO.File]::WriteAllText($probe, "1")
+            Remove-Item $probe -Force
+        } catch {
+            $Target = Join-Path $env:USERPROFILE "flbot"
+            New-Item -ItemType Directory -Force -Path $Target | Out-Null
+        }
     }
-    Step "Скачиваю проект в $Target ..."
+    Step "Скачиваю проект (свежую версию) в $Target ..."
     $zip = Join-Path $env:TEMP "flbot-setup.zip"
     $unpacked = Join-Path $env:TEMP "flbot-setup-unpacked"
     try {

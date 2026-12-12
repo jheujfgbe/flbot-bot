@@ -484,7 +484,7 @@ def market_keyboard(items: list[tuple[str, str]] = ()) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="✨ Придумать кворк", callback_data="kw:new"),
                 InlineKeyboardButton(text="💡 Кворк на свою тему", callback_data="kw:hint"),
             ],
-            [InlineKeyboardButton(text="✨ Сразу 3 кворка", callback_data="kw:batch")],
+            [InlineKeyboardButton(text="✨ Сразу 5 кворков", callback_data="kw:batch")],
             [
                 InlineKeyboardButton(text="🖼 Нарисовать пример работы", callback_data="pf:new"),
                 InlineKeyboardButton(text="💡 Пример на свою тему", callback_data="pf:hint"),

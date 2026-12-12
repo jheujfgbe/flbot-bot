@@ -26,6 +26,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flbot.config import ROOT
 from flbot.platforms import session_store
@@ -44,24 +45,47 @@ ON_WINDOWS = sys.platform == "win32"
 PROFILE, STATE = "profile", "state"  # источники входа: профиль компьютера, переносимый файл
 
 # private_url открывается только вошедшим: без входа биржа перекидывает на login_url_part.
+# signed_in_parts — начала путей, на которые биржа сама перекидывает закрытую страницу уже
+# вошедшего (FL.ru так открывает страницу его профиля). note — что даёт вход, для панели бирж.
+# Адреса каждой биржи проверены без входа: закрытая страница уводит на форму входа.
 PLATFORMS: dict[str, dict] = {
     "kwork": {
         "title": "Kwork",
         "login_url": "https://kwork.ru/login",
         "private_url": "https://kwork.ru/settings",
         "login_url_part": "/login",
+        "note": "отклики по кнопке 📤",
     },
     "flru": {
         "title": "FL.ru",
         "login_url": "https://www.fl.ru/account/login/",
         "private_url": "https://www.fl.ru/profile/",
         "login_url_part": "/account/login",
+        "signed_in_parts": ("/users/",),  # /profile/ вошедшего уводит на /users/<логин>/portfolio/
+        "note": "только чтение заказов",
     },
     "workzilla": {
         "title": "Workzilla",
-        "login_url": "https://workzilla.com/auth/login",
-        "private_url": "https://workzilla.com/tasks",
-        "login_url_part": "work-zilla.com",  # без входа редирект на другой домен-лендинг
+        # Кабинет исполнителя — на поддомене client: адрес на workzilla.com уводит на рекламную
+        # главную, где формы входа нет.
+        "login_url": "https://client.work-zilla.com/account/login",
+        "private_url": "https://client.work-zilla.com/settings/notifications",
+        "login_url_part": "/account/login",
+        "note": "лента заданий видна только с входом",
+    },
+    "mql5": {
+        "title": "MQL5",
+        "login_url": "https://www.mql5.com/ru/auth_login",
+        "private_url": "https://www.mql5.com/ru/messages",
+        "login_url_part": "/auth_login",
+        "note": "только чтение заказов",
+    },
+    "freelancercom": {
+        "title": "Freelancer.com",
+        "login_url": "https://www.freelancer.com/login",
+        "private_url": "https://www.freelancer.com/dashboard",
+        "login_url_part": "/login",
+        "note": "только чтение заказов",
     },
 }
 
@@ -93,16 +117,26 @@ SEND_NOTE = (
 )
 
 
+def _place(url: str) -> tuple[str, str]:
+    """Где открылась страница: (хост, путь) — запрос и якорь не в счёт."""
+    parts = urlsplit(url)
+    return parts.netloc.lower(), parts.path.rstrip("/")
+
+
 def logged_in(platform: str, final_url: str) -> bool | None:
-    """True — вход есть, False — нет, None — не удалось понять (например, выпала капча)."""
+    """True — вход есть, False — нет, None — не удалось понять (например, выпала капча).
+
+    Вход виден по адресу, на котором оказалась закрытая страница: без входа биржа уводит на
+    форму входа, а вошедшего оставляет на ней же или перекидывает на его личную страницу.
+    """
     info = PLATFORMS[platform]
     if info["login_url_part"] in final_url:
         return False
-    if platform == "workzilla":
-        return "workzilla.com" in final_url  # лендинг — другой домен, tasks — рабочий
-    if info["private_url"].rstrip("/") == final_url.rstrip("/"):
+    host, path = _place(final_url)
+    own_host, own_path = _place(info["private_url"])
+    if host == own_host and path.startswith(info.get("signed_in_parts", ())):
         return True
-    return None
+    return True if (host, path) == (own_host, own_path) else None
 
 
 def _verdict(platform: str, final_url: str, via: str) -> tuple[bool, str]:

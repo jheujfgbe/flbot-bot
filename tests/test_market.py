@@ -410,3 +410,32 @@ def test_hand_written_text_is_checked_only_for_what_it_adds():
     assert field_problems(draft, "price", "500") == ["такого поля в кворке нет"]
     weak = from_answer({**ANSWER, "instruction": "Слишком коротко."})  # модель уже оставила огрех
     assert field_problems(weak, "title", "Сделаю бота для записи") == []  # чужой огрех не мешает правке
+
+
+# --- первые кворки ---
+
+
+def test_first_kworks_are_small_and_cheap():
+    """Кворков на бирже нет — отзывы брать неоткуда: первыми стоят недорогие и быстрые услуги."""
+    pricey = from_answer(ANSWER)  # 2 500 ₽ и три дня
+    assert kwork_problems(pricey, PERSONA) == []  # услуги уже есть — цена и срок любые из списка
+    first = kwork_problems(pricey, PERSONA, starter=True)
+    assert any("не выше 1500 ₽" in problem for problem in first)
+    assert any("не больше 2 дней" in problem for problem in first)
+    assert kwork_problems(from_answer({**ANSWER, "price": 1500, "days": 2}), PERSONA, starter=True) == []
+
+
+async def test_model_is_told_to_make_the_first_kworks_small():
+    small = {**ANSWER, "price": 1500, "days": 1}
+    chain, engine = chain_with([ANSWER, small])
+    made, problems = await draft_kwork(chain, PERSONA, starter=True)
+    assert made is not None and made.price == 1500 and problems == [] and engine.calls == 2
+    assert "У продавца на бирже ещё нет отзывов" in engine.prompts[0]
+    assert "не выше 1500" in engine.prompts[1]  # дорогой первый кворк модель переделывает
+    chain, engine = chain_with([ANSWER])
+    await draft_kwork(chain, PERSONA)
+    assert "У продавца на бирже ещё нет отзывов" not in engine.prompts[0]
+
+    chain, _engine = chain_with([{"ideas": ["бот записи для барбершопа"]}])
+    assert await kwork_ideas(chain, PERSONA, starter=True) == ["бот записи для барбершопа"]
+    assert "небольшая работа на пару часов" in chain.engines[0].prompts[0]  # идеи — тоже небольшие

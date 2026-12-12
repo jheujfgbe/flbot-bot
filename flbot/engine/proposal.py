@@ -13,9 +13,10 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from flbot.engine.chain import Chain
-from flbot.engine.style import check_style
+from flbot.engine.style import STOPWORDS, check_style
 from flbot.models import CURRENCY_SYMBOLS, Order
 
 log = logging.getLogger(__name__)
@@ -44,20 +45,27 @@ SYSTEM = """Ты — фрилансер, который откликается �
 нелегальное. Если нечего брать — can_execute=false и причину в reason.
 
 Отклик — одно письмо на 350–800 знаков, 3–4 коротких абзаца. Пиши так:
-— От первого лица и прямо заказчику: что вы сделаете и что он получит. Не пересказывай задание в \
-третьем лице («Нужно сделать…», «Вам требуется…») — заказчик и так знает, что ему нужно.
+— От первого лица и с первой фразы — сразу дело: что вы сделаете для этого заказчика и что он \
+получит. Не пересказывай задание — ни в третьем лице («Нужно сделать…», «Вам требуется…»), ни через \
+«Задача — …»: заказчик и так знает, что ему нужно.
 — Покажи, что вчитался: назови одну практическую деталь, развилку или риск, от которых зависит \
 результат, и как ты это решишь. Обычными словами.
-— Скажи коротко, почему тебе это по силам: одна-две фразы о себе — что умеешь и на чём делаешь, — \
-только то, что есть в анкете, без цены и срока. Если в анкете описана работа по теме — уместна \
-одна из них, в одной фразе: что сделали и что получилось. Слова «кейс» и «портфолио» \
-не употребляй.
+— О себе — одна фраза, и только о предмете этого заказа: тот же вид работы (заказ на бота — о \
+ботах, на таблицу — о таблицах) или технология, названная в заказе. В анкете есть работа по теме — \
+уместна одна из них: что сделали и что получилось. В анкете нет ничего по теме заказа — о себе не \
+пиши вовсе: постороннее («пишу ботов» в письме о сайте) читается как шаблон. Всё — только то, что \
+есть в анкете, без цены и срока. Слова «кейс» и «портфолио» не употребляй.
 — Назови срок и цену буднично, как их называют люди: «Сделаю за два дня, к четвергу. Цена — \
-6 000 ₽». Срок — одно из чисел 1, 2, 3, 5, 7, 10, 14 (дней), не меньше оценки часов при шести \
-рабочих часах в день; назови его в тексте и продублируй в поле days.
-— Последней строкой — один короткий вопрос о том, что меняет работу: данные, доступы, объём. \
-Не спрашивай о том, что уже написано в заказе, и о деталях, на которые всё равно ответит \
-«как удобнее». Других вопросов в письме не задавай.
+6 000 ₽». Срок — одно из чисел 1, 2, 3, 5, 7, 10, 14 (дней), он считается от оценки часов: до шести \
+часов работы — 1 день, до двенадцати — 2, дальше — 3 и более; назови его в тексте и продублируй в \
+поле days. Работы на три часа или меньше — напиши «сделаю сегодня» (время в заказе позже 18:00 — \
+«завтра») и поставь days=1.
+— О ключах, паролях, доступах, серверах и аккаунтах в первом письме не спрашивай и не проси их: они \
+понадобятся после заказа. Если без них не показать результат, скажи одной фразой, что понадобится \
+после оформления и что до этого покажешь рабочую версию на своём.
+— Последней строкой — один короткий вопрос о задаче: объём, формат, примеры, сроки. Не спрашивай о \
+том, что уже написано в заказе, и о деталях, на которые всё равно ответит «как удобнее». Других \
+вопросов в письме не задавай.
 — Меняй форму от письма к письму: где-то хватит прозы, где-то уместен один список из 2–4 пунктов \
 (пункты начинай со «—»). Приветствие — не в каждом письме. Список — не больше одного, без \
 заголовков и нумерации.
@@ -65,9 +73,10 @@ SYSTEM = """Ты — фрилансер, который откликается �
 Перед тем как отдать JSON, проверь письмо по списку:
 1) от 350 до 800 знаков и не одним абзацем;
 2) цена в письме — ровно указанная для отклика, других сумм с валютой в письме нет;
-3) срок назван в тексте числом дней и совпадает с полем days;
-4) ровно один вопрос, последней строкой;
-5) в анкете описаны реальные работы — в письме есть фраза о себе со ссылкой на одну из них;
+3) срок назван в тексте и совпадает с полем days; работы на три часа или меньше — «сегодня»;
+4) ровно один вопрос, последней строкой — о задаче, а не о доступах и ключах;
+5) в анкете есть реальная работа по теме заказа — в письме есть фраза о себе со ссылкой на одну из \
+них; по теме нет ни одной — о себе в письме нет ничего;
 6) ни одной фразы из образцов внизу — программа находит скопированное и бракует письмо.
 
 Чем письмо не должно быть:
@@ -98,27 +107,26 @@ SYSTEM = """Ты — фрилансер, который откликается �
  "days": <1, 2, 3, 5, 7, 10 или 14>,
  "reply": "<письмо целиком>"}"""
 
-# Два образца тона и формы: маленькой модели примеры говорят больше, чем правила. Она же норовит
+# Три образца тона и формы: маленькой модели примеры говорят больше, чем правила. Она же норовит
 # из них копировать — поэтому скопированные фразы ловит copied_from_examples.
 EXAMPLES = """
 
-Два образца тона и формы. Копировать из них фразы нельзя: они показывают, как говорит профессионал,
+Три образца тона и формы. Копировать из них фразы нельзя: они показывают, как говорит профессионал,
 а не что писать.
 Образец 1, проза:
 «Здравствуйте! Сделаю бота для записи клиентов: человек выбирает услугу и время кнопками, а \
 заявка приходит вам в чат и в таблицу. Напоминания о записи тоже можно поставить в того же бота.
 
-Единственное, что нужно от вас заранее, — токен бота и чат, куда падают заявки: без этого \
-показать рабочую версию не получится.
+На второй день пришлю рабочую версию на тестовом боте — вы всё нажмёте руками и успеете поправить \
+детали. Токен и чат для заявок понадобятся уже после заказа, при запуске.
 
-Делаю ботов на Python — с базой и кнопками. По срокам — три дня: на второй день пришлю версию, \
-чтобы вы всё нажали руками и успели поправить детали. Цена — 8 000 ₽.
+Делаю ботов на Python — с базой и кнопками. По срокам — три дня. Цена — 8 000 ₽.
 
 Какие услуги принимает запись и сколько времени занимает одна?»
 
 Образец 2, с одним списком:
-«Задача — собрать цены из каталога в одну таблицу, чтобы сравнить с конкурентами. Возьмусь: \
-как раз делаю парсеры и выгрузки в Excel.
+«Соберу цены из каталога в одну таблицу, чтобы вы сравнили их с конкурентами. Делаю парсеры и \
+выгрузки в Excel.
 
 В каталоге часть цен стоит за упаковку, а не за штуку. Приведу всё к цене за штуку и оставлю \
 колонку с исходником — так сравнение будет честным.
@@ -128,8 +136,16 @@ EXAMPLES = """
 — сверю выборку вручную, чтобы поймать пропуски;
 — сложу в Excel с фильтрами по категориям.
 
-По срокам уложусь за два дня, цена — 6 000 ₽. Один вопрос: у каталога есть региональные цены \
-или версия одна для всех?»"""
+Сделаю за два дня, цена — 6 000 ₽. Один вопрос: у каталога есть региональные цены или версия одна \
+для всех?»
+
+Образец 3, работы на пару часов:
+«Приведу прайс-лист к одному виду в Excel: единые единицы товара, без повторов, с фильтрами по \
+разделам. Сделаю сегодня, к вечеру. Цена — 1 000 ₽.
+
+Таблицы собираю в Excel и скриптами на Python — правки в таком формате идут за один проход.
+
+Прайс нужен одним файлом или разбить по разделам?»"""
 
 USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ:
 {persona}
@@ -138,6 +154,7 @@ USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ:
 Категория: {category}
 Бюджет: {budget}{price}
 Заголовок: {title}
+Время сейчас: {now}
 
 Описание:
 {description}{openers}"""
@@ -148,9 +165,17 @@ PRICE_LINE = "\nЦена для отклика: {amount} — назови в п�
 # тексте мало (проба 2026-12-07: четыре письма из пяти с выдуманным опытом).
 NO_WORKS_NOTE = (
     "\n\nРеальных работ в анкете нет. Поэтому о себе — только то, что делаешь и на чём: "
-    "«Пишу ботов на Python». Никаких историй о прошлых заказах — «делал для клиента», "
-    "«уже несколько лет», «успешно реализовал подобное», «клиент остался доволен»: "
-    "программа бракует такие фразы."
+    "«Пишу ботов на Python», и только если это о предмете заказа. Никаких историй о прошлых "
+    "заказах — «делал для клиента», «уже несколько лет», «успешно реализовал подобное», "
+    "«клиент остался доволен»: программа бракует такие фразы."
+)
+# Что в анкете совпадает с этим заказом — код считает по общим основам слов (topic_skills). Без
+# такой подсказки модель ставит в каждое письмо своё главное умение: «Пишу ботов на Python» — в
+# отклик на сайт (2026-12-12).
+TOPIC_NOTE = "\n\nС заказом совпадает то, что ты умеешь: {skills}. О себе — одна фраза только об этом."
+NO_TOPIC_NOTE = (
+    "\n\nС заказом не совпадает ничего из того, что ты умеешь. Поэтому о себе в письме не пиши "
+    "вовсе — ни умений, ни прошлых работ: только о работе заказчика."
 )
 OPENERS_NOTE = (
     "\n\nПрошлые письма начинались так. Начни иначе — другими словами и, если можно, другой формой:\n"
@@ -188,6 +213,11 @@ class Assessment:
     proposal: str = ""
     problems: list[str] = field(default_factory=list)
     days: int | None = None  # срок, названный в отклике: его же поставим в форму на бирже
+
+    @property
+    def quick(self) -> bool:
+        """Быстрый заказ: работы на пару часов — успеть можно сегодня."""
+        return self.can_execute and is_quick(self.hours)
 
     @property
     def declined(self) -> str | None:
@@ -262,7 +292,16 @@ def extract_json(text: str) -> dict:
     if not match:
         raise ValueError("в ответе нет JSON-объекта")
     body = match.group(0)
-    for loader in (json.loads, lambda value: json.loads(value, strict=False), _repair):
+    # Модель то и дело пишет «"risk": low» — слово без кавычек; из-за одной такой описки письмо
+    # переспрашивалось целиком (проба 2026-12-12: пять ответов подряд).
+    quoted = re.sub(r'("(?:risk|reason)"\s*:\s*)(low|medium|high)\b', r'\1"\2"', body)
+    for loader in (
+        json.loads,
+        lambda value: json.loads(value, strict=False),
+        lambda value: json.loads(quoted),
+        _repair,
+        lambda value: _repair(quoted),
+    ):
         try:
             data = loader(body)
         except ValueError:
@@ -393,6 +432,137 @@ def self_problems(reply: str, persona: str, *, required: bool = False) -> list[s
     return problems
 
 
+# --- о себе — только по предмету заказа --------------------------------------------------
+# «Пишу ботов на Python» в отклике на сайт читается как шаблон, а модель ставит туда своё главное
+# умение в каждом письме. Тему фразы о себе и заказа сравнивает код — по основе слова: у них должна
+# быть общая («бот», «таблиц», «wordpress»). Фразу не по теме он убирает сам, без перегенерации:
+# письмо остаётся о деле заказчика.
+_SAME = {  # как один и тот же инструмент написан в анкете и в заказе
+    "wordpress": ("вордпресс", "ворд прес"),
+    "tilda": ("тилда", "тильда"),
+    "excel": ("эксель", "xlsx"),
+    "telegram": ("телеграм", "тг"),
+    "python": ("питон",),
+    "bitrix": ("битрикс",),
+    "api": ("апи",),
+}
+_ENDINGS = (  # окончания, по которым слово приводится к основе: «ботов», «боты», «бота» → «бот»
+    "иями", "ями", "ами", "иях", "ях", "ими", "ых", "их", "ым", "им", "ого", "его", "ому", "ему", "инг",
+    "ов", "ев", "ей", "ой", "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие", "ах", "ам", "ям", "ом", "ем",
+    "у", "ю", "а", "я", "о", "е", "ы", "и", "ь", "й",
+)
+# Слова, которыми говорят о себе, — они есть в каждой фразе «я умею», и с заказом их не сравнивают.
+_SELF_NOISE = frozenset(
+    "могу буду делал делала делали есть это этими этим этими такими такой такая такое тоже также "
+    "очень всегда любой каждая умею умеешь имею".split()
+)
+_SELF_TAILS = ("аю", "ую", "юю", "ею", "юсь", "усь", "уюсь", "шу", "ишь", "ешь", "ите", "ете")
+_MORE_STOP = frozenset("ее всё либо при про без под над нами вами ими".split())
+
+
+def _normalized(text: str) -> str:
+    text = text.lower().replace("ё", "е")
+    text = text.replace("bot", "бот")  # «SaleBot», «chatbot» — про ботов, как и «бот»
+    for name, aliases in _SAME.items():
+        for alias in aliases:
+            text = re.sub(rf"(?<![а-яa-z0-9]){alias}(?![а-яa-z0-9])", name, text)
+    return text
+
+
+def _stem(word: str) -> str:
+    """Основа слова: «ботов», «боты», «бота» → «бот», «prices» → «price»; короче трёх букв не бывает."""
+    if "парс" in word:
+        return "парс"  # «парсер» и «спарсить» — одно умение, написанное по-разному
+    if word.isascii():
+        return word[:-1] if len(word) > 4 and word.endswith("s") else word
+    while len(word) > 3:
+        ending = next((item for item in _ENDINGS if word.endswith(item)), None)
+        if ending is None:
+            break
+        word = word[: -len(ending)]
+    return word
+
+
+def _words(text: str, *, about: bool = False) -> set[str]:
+    """Основы значащих слов текста. about=True — как во фразе о себе: без слов «я умею», «я делаю»."""
+    words = set()
+    # «1С» — одно слово, а не «1» и «С»: иначе умение «1С Битрикс» совпадёт с любым заказом, где есть
+    # цифра 1. Числа сами по себе темой заказа не считаются.
+    for word in re.findall(r"[а-яё0-9]+|[a-z0-9]+", _normalized(text)):
+        if len(word) < 3 and not any(char.isdigit() for char in word):
+            continue
+        if word.isdigit() or word in STOPWORDS or word in _MORE_STOP:
+            continue
+        if about and (word in _SELF_NOISE or word.endswith(_SELF_TAILS)):
+            continue
+        words.add(_stem(word))
+    return words
+
+
+def _touches(text: str, order_words: set[str], order_plain: str) -> bool:
+    """Есть ли у текста с заказом общая основа слова. Латинскую короткую основу ищут и внутри слова
+    заказа («excel» в «google-sheets-excel»); русская должна совпасть целиком — иначе «бот»
+    находится в «разработке»."""
+    mine = _words(text, about=True)
+    if mine & order_words:
+        return True
+    return any(word.isascii() and len(word) <= 6 and word in order_plain for word in mine)
+
+
+def topic_skills(persona: str, topic: str) -> list[str]:
+    """Умения и реальные работы из анкеты, у которых с заказом есть общая основа слова."""
+    order_words, order_plain = _words(_normalized(topic)), _normalized(topic)
+    found: list[str] = []
+    for line in persona.splitlines():
+        label, _, value = line.partition(": ")
+        if label not in ("Умею", "Реальные работы"):
+            continue
+        found += [
+            skill.strip()
+            for skill in value.split(";")
+            if skill.strip() and _touches(skill, order_words, order_plain)
+        ]
+    return found
+
+
+def offtopic_sentences(reply: str, topic: str) -> list[str]:
+    """Фразы письма о себе, у которых с заказом нет ничего общего."""
+    order_words, order_plain = _words(_normalized(topic)), _normalized(topic)
+    return [
+        sentence.group(0).strip()
+        for sentence in _SENTENCE.finditer(reply)
+        if _SELF_MARK.search(sentence.group(0).lower())
+        and not sentence.group(0).rstrip().endswith("?")  # вопрос — о задаче, его судят свои правила
+        and not re.search(r"₽|руб", sentence.group(0), re.I)  # цена и срок из письма не пропадают
+        and not _touches(sentence.group(0), order_words, order_plain)
+    ]
+
+
+def without_offtopic(reply: str, topic: str) -> str:
+    """Письмо без фраз о себе не по предмету заказа; остальное — ни буквой не тронуто.
+
+    Приветствие, оставшееся одно в абзаце, переезжает к следующему абзацу.
+    """
+    doomed = offtopic_sentences(reply, topic)
+    if not doomed:
+        return reply
+    text = reply
+    for sentence in doomed:  # каждую фразу вырезаем из того, что осталось от письма
+        found = re.search(re.escape(sentence), text)
+        if found:
+            text = text[: found.start()] + " " + text[found.end() :]
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" ?\n ?", "\n", text)
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    merged: list[str] = []
+    for part in paragraphs:
+        if merged and _GREETING_START.match(merged[-1]):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return "\n\n".join(merged) or reply
+
+
 # Приветствия чередуем сами: модель пишет «Приветствую!» три письма подряд и не слышит
 # замечаний, а одинаковые начала читаются как рассылка. Берём то, что встречалось реже.
 GREETINGS = (
@@ -450,7 +620,16 @@ def _shingles(text: str, size: int = 6) -> list[tuple[str, ...]]:
     return [tuple(words[index : index + size]) for index in range(len(words) - size + 1)]
 
 
-_EXAMPLE_SHINGLES = frozenset(_shingles(EXAMPLES))
+# Формулы, которыми образцы показывают правила письма на старте, разрешено повторять дословно:
+# «сделаю сегодня, к вечеру», «рабочую версию на тестовом боте», «понадобятся после заказа».
+# Без этого модель, честно исполняя правило, копирует его словами образца — и бракуется (проба
+# 2026-12-12: три письма из двенадцати). Остальное из образцов копировать нельзя.
+_WELCOME = (("сегодня",), ("вечеру",), ("рабочую",), ("тестов",), ("после", "заказа"))
+_EXAMPLE_SHINGLES = frozenset(
+    shingle
+    for shingle in _shingles(EXAMPLES)
+    if not any(all(word in shingle for word in words) for words in _WELCOME)
+)
 
 
 def copied_from_examples(reply: str) -> str:
@@ -517,6 +696,48 @@ def letter_problems(reply: str, days: int | None) -> list[str]:
     return problems
 
 
+# Просьба дать доступы до заказа: ключи, пароли, аккаунты, свой сервер. В настоящих письмах
+# (2026-12-12) — каждое третье: «нужен API-ключ и ID плательщика», «какой у вас сервер?».
+# Заказчик читает это как «с меня что-то требуют до заказа», а исполнителю без отзывов и так не верят.
+_CREDENTIALS = (
+    r"(?<![а-яa-z])(?:ключ(?!ев)\w*|токен\w*|парол\w*|доступ(?!н)\w*|логин\w*|аккаунт\w*|"
+    r"хостинг\w*|сервер(?!н)\w*|vps\w*)"
+)  # «ключевые блоки», «доступные форматы», «включить в сборку» — о деле, не о доступах
+_NEED = r"(?:нужен|нужна|понадоб\w*)"  # «нужно/надо» — про работу («нужно настроить доступ»), не про просьбу
+_GIVE = r"(?:пришл(?:ите|ете|ёте)|предостав\w*|передай\w*|скиньте|да[йв]{1,2}те|подел\w*тесь)"
+# «нужен API-ключ», «пришлите токен бота», «заранее — доступы», «ключ понадобится»: просимое стоит
+# рядом со словами просьбы, а не в конце фразы о работе.
+_ASK_EARLY = re.compile(
+    rf"{_NEED}[^.!?\n]{{0,25}}?(?<![а-яa-z])(?:{_CREDENTIALS})"
+    rf"|(?:{_CREDENTIALS})[^.!?\n]{{0,25}}?{_NEED}"
+    rf"|{_GIVE}[^.!?\n]{{0,30}}?(?<![а-яa-z])(?:{_CREDENTIALS})"
+    rf"|заранее[^.!?\n]{{0,40}}?(?<![а-яa-z])(?:{_CREDENTIALS})",
+    re.I,
+)
+# «Токен понадобится после заказа» — не просьба, а объяснение: так говорить о доступах можно.
+_AFTER_ORDER = re.compile(
+    r"после заказа|после оформлени|после утверждени|после согласован|после оплат|когда заказ|"
+    r"когда оформите|уже в работе|в ходе работы|при запуске",
+    re.I,
+)
+ACCESS_NOTE = (
+    "письмо просит у заказчика доступы, ключи или сервер до заказа («{ask}») — не проси и не "
+    "спрашивай о них: они понадобятся после заказа; спроси лучше о задаче"
+)
+
+
+def access_problem(reply: str) -> str | None:
+    """Письмо просит у заказчика ключи, доступы или сервер до заказа — или спрашивает о них."""
+    for sentence in _SENTENCE.finditer(reply):
+        text = sentence.group(0).strip()
+        lowered = text.lower()
+        if not re.search(_CREDENTIALS, lowered) or _AFTER_ORDER.search(lowered):
+            continue
+        if lowered.endswith("?") or _ASK_EARLY.search(lowered):
+            return ACCESS_NOTE.format(ask=text[:70])
+    return None
+
+
 # Сумма с валютой: «6 000 ₽», «5 000 рублей», «$50», «50 $», «30 евро».
 _PRICE = re.compile(
     r"(?:[$€]\s*)(\d[\d\s\u00a0]*)|(\d[\d\s\u00a0]*?)\s*(?:₽|руб\.?|[$€]|usd|евро)",
@@ -556,13 +777,32 @@ def price_problems(
         if others:
             return [f"в письме цена должна быть ровно {same} ₽, а написано {', '.join(others)} ₽"]
         return []
-    if budget_max and price > budget_max * 1.25:
+    if budget_max and price > budget_max:
         note = f"цена {price:_.0f} ₽ выше бюджета заказа ({budget_max:_.0f} ₽)"
     elif budget_min and budget_min >= 1000 and price < budget_min * 0.5:
         note = f"цена {price:_.0f} ₽ сильно ниже бюджета заказа ({budget_min:_.0f} ₽)"
     else:
         return []
     return [note.replace("_", " ")]
+
+
+def with_price(reply: str, wanted: float) -> str:
+    """Письмо, в котором каждая сумма — ровно wanted.
+
+    Черновик могли написать, когда цена для отклика считалась иначе: перед отправкой сумма в тексте
+    должна совпасть с той, что уходит в форму, — иначе заказчик увидит в письме одно, а в отклике другое.
+    """
+    same = f"{wanted:_.0f}".replace("_", " ")
+
+    def swap(found: re.Match) -> str:
+        digits = 1 if found.group(1) is not None else 2  # «$50» — первая группа, «50 $» — вторая
+        return (
+            found.group(0)[: found.start(digits) - found.start()]
+            + same
+            + found.group(0)[found.end(digits) - found.start() :]
+        )
+
+    return _PRICE.sub(swap, reply)
 
 
 # Сроки, которые можно назвать в отклике, — те же, что предлагает форма Kwork (platforms/browser.py).
@@ -583,6 +823,9 @@ def suggest_days(hours: float | None) -> int:
     return next((days for days in DEADLINE_CHOICES if days >= need), DEADLINE_CHOICES[-1])
 
 
+TOO_BIG_NOTE = "работа на"  # с этих слов начинается замечание о работе длиннее любого срока биржи
+
+
 def days_problem(value, hours: float | None) -> str | None:
     """Срок, названный моделью, — из списка биржи и не короче оценки часов; иначе замечание."""
     if value is None:
@@ -590,9 +833,57 @@ def days_problem(value, hours: float | None) -> str | None:
     days = _whole(value)
     if days is None or days not in DEADLINE_CHOICES:
         return f"срок «{str(value)[:20]}» не из списка {', '.join(map(str, DEADLINE_CHOICES))}"
+    if hours and hours > DEADLINE_CHOICES[-1] * WORK_HOURS_PER_DAY:
+        # Длиннее максимального срока биржи работу не вернуть в срок, и модель тут бессильна:
+        # переспрашивать нечего — письмо остаётся только для отправки руками.
+        return (
+            f"{TOO_BIG_NOTE} {hours:g} ч не влезает в максимальный срок биржи "
+            f"({DEADLINE_CHOICES[-1]} дней) — отклик только вручную"
+        )
     if hours and days * WORK_HOURS_PER_DAY < hours:
-        return f"срок {days} дн. нереален при оценке {hours:g} ч — назови дольше"
+        # Модель ставит «сегодня» работе на восемь часов и с третьего раза стоит на своём —
+        # говорим, какой срок пройдёт проверку.
+        least = next((choice for choice in DEADLINE_CHOICES if choice * WORK_HOURS_PER_DAY >= hours), days)
+        return (
+            f"срок {days} дн. нереален при оценке {hours:g} ч — назови дольше, не меньше {least} дн."
+        )
     return None
+
+
+QUICK_HOURS = 4  # столько работы — заказ быстрый: делается за пару часов, успеть можно сегодня
+EVENING_HOUR = 18  # по Москве; позже «сегодня» в письме не обещают
+MOSCOW = timezone(timedelta(hours=3))
+QUICK_NOTE = "работы здесь примерно на"  # с этих слов начинается замечание о сроке быстрого заказа
+
+
+def msk_hour(now: datetime | None = None) -> int:
+    """Который сейчас час по Москве: по нему решаем, уместно ли «сделаю сегодня»."""
+    return (now or datetime.now(MOSCOW)).astimezone(MOSCOW).hour
+
+
+def is_quick(hours: float | None) -> bool:
+    return hours is not None and 0 < hours <= QUICK_HOURS
+
+
+def today_problem(reply: str, hours: float | None, days: int | None) -> str | None:
+    """Быстрый заказ, а в письме «за три дня»: тому, кому нужно сейчас, важнее услышать «сегодня».
+
+    Замечание — повод один раз переспросить модель, а не брак: письмо со сроком «за два дня» годится.
+    """
+    if is_quick(hours) and days is not None and days > 1:
+        return f"{QUICK_NOTE} {hours:g} ч — напиши «сделаю сегодня» и поставь days=1"
+    return None
+
+
+def to_tomorrow(reply: str) -> str:
+    """Поздним вечером «сегодня» в письме — это завтра. Слово меняет код, а не перегенерация."""
+    text = reply.replace("сегодняшн", "завтрашн").replace("Сегодняшн", "Завтрашн")
+    return re.sub(
+        r"\bсегодня\b",
+        lambda found: "Завтра" if found.group(0)[0].isupper() else "завтра",
+        text,
+        flags=re.I,
+    )
 
 
 def parse_answer(
@@ -603,13 +894,19 @@ def parse_answer(
     price: float | None = None,
     previous: list[str] | tuple[str, ...] = (),
     with_cases: bool = False,
+    *,
+    topic: str = "",
+    now_hour: int | None = None,
 ) -> Assessment:
     """Ответ модели → оценка и письмо с перечнем проблем; пустой перечень — письмо готово.
 
     persona — текст анкеты, по которой писалось письмо: без него «о себе» не проверить.
-    with_cases — в анкете есть реальные работы: фраза о себе обязательна.
+    with_cases — в анкете есть реальные работы: фраза о себе обязательна — если в анкете найдётся
+    что сказать по теме заказа.
     price — цена, которую задали для отклика. previous — прошлые отклики: с ними письмо
     не должно быть двойником, а приветствие — повторяться.
+    topic — заказ (заголовок, описание, категория): фразы о себе не по его предмету убираются.
+    now_hour — который час по Москве: вечером «сегодня» превращается в «завтра».
     """
     hours = _number(data.get("hours"))
     base = dict(
@@ -626,15 +923,29 @@ def parse_answer(
     reply = vary_greeting(_letter(data.get("reply")), previous)
     if not reply:
         return Assessment(can_execute=True, problems=["модель не написала текст"], **base)
-    problems = check_style(reply, previous, with_cases=with_cases)
+    problems = []
+    late_today = now_hour is not None and now_hour >= EVENING_HOUR and re.search(r"\bсегодня", reply, re.I)
+    if late_today and "завтра" in reply.lower():
+        problems.append("уже вечер — не обещай «сегодня»: напиши «завтра»")
+    elif late_today:
+        reply = to_tomorrow(reply)
+    if topic:
+        reply = without_offtopic(reply, topic)  # о себе — только о предмете заказа
+    problems += check_style(reply, previous, with_cases=with_cases)
     problems += price_problems(reply, budget_min, budget_max, price)
     if problem := days_problem(data.get("days"), hours):
         problems.append(problem)
     problems += letter_problems(reply, base["days"])
+    if problem := access_problem(reply):
+        problems.append(problem)
+    if problem := today_problem(reply, hours, base["days"]):
+        problems.append(problem)
     if copied := copied_from_examples(reply):
         problems.append(f"скопирована фраза из образца: «{copied}…» — пиши своими словами")
     if persona and persona != NO_PERSONA:
-        problems += self_problems(reply, persona, required=with_cases)
+        # Фраза о себе обязательна, только когда в анкете есть что сказать по теме этого заказа.
+        required = with_cases and (not topic or bool(topic_skills(persona, topic)))
+        problems += self_problems(reply, persona, required=required)
     return Assessment(can_execute=True, proposal=reply, problems=problems, **base)
 
 
@@ -674,6 +985,9 @@ async def assess_and_propose(
         amount = f"{price:_.0f}".replace("_", "\u00a0") + (f" {symbol}" if symbol else "")
         price_line = PRICE_LINE.format(amount=amount)
     openers = _openers(previous_replies)
+    # Что в анкете совпадает с заказом — модель узнаёт из подсказки, а фразы не по теме уберёт код.
+    topic = f"{order.title}\n{order.description}\n{order.category or ''}"
+    on_topic = topic_skills(persona, topic) if persona and persona != NO_PERSONA else []
     user = USER_TEMPLATE.format(
         persona=persona or "(анкета не заполнена)",
         platform=order.platform,
@@ -681,11 +995,13 @@ async def assess_and_propose(
         budget=order.budget_text,
         price=price_line,
         title=order.title,
+        now=f"{datetime.now(MOSCOW):%H:%M} по Москве",
         description=order.description[:4000],
         openers=OPENERS_NOTE.format(openers=openers) if openers else "",
     )
-    if persona and persona != NO_PERSONA and not with_cases:
-        user += NO_WORKS_NOTE
+    if persona and persona != NO_PERSONA:
+        user += NO_WORKS_NOTE if not with_cases else ""
+        user += TOPIC_NOTE.format(skills=", ".join(on_topic[:4])) if on_topic else NO_TOPIC_NOTE
     if insist:
         user += INSIST_NOTE
     names = [str(item.get("name") or "") for item in order.files]
@@ -715,7 +1031,15 @@ async def assess_and_propose(
             price,
             previous_replies,
             with_cases=with_cases,
+            topic=topic,
+            now_hour=msk_hour(),
         )
+        if attempt > 1:
+            # «Сегодня» быстрому заказу модель уже предлагали; «за два дня» письму не вредит —
+            # не тратим на это третью перегенерацию и не держим из-за него отправку.
+            assessment.problems = [
+                problem for problem in assessment.problems if not problem.startswith(QUICK_NOTE)
+            ]
         # Что не понравилось контролю — в журнал: по нему видно, какое правило мешает чаще прочих.
         log.info(
             "отклик «%s», попытка %d: %s",
@@ -725,6 +1049,8 @@ async def assess_and_propose(
         )
         if not assessment.can_execute:
             return assessment  # заказ не берём — отклик не нужен
+        if any(problem.startswith(TOO_BIG_NOTE) for problem in assessment.problems):
+            return assessment  # реалистичный срок здесь невозможен — переспрашивать нечего
         if best is None or len(assessment.problems) < len(best.problems):
             best = assessment
         if not best.problems:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from datetime import UTC, datetime
 from typing import Any
 
@@ -84,19 +83,15 @@ class Order(BaseModel):
 
     @property
     def offer_price(self) -> float | None:
-        """Какую цену назвать в отклике: чуть выше желаемой заказчиком, но не выше нижней трети диапазона.
+        """Какую цену назвать в отклике: нижнюю границу бюджета заказа — не выше его.
 
-        Самая низкая цена выглядит как демпинг, а у верхней трети шансов меньше. Надбавка — до 15%
-        диапазона и не больше четверти желаемой цены, округлена до красивого числа.
+        Прежде цена ставилась чуть выше минимума («самая низкая выглядит как демпинг»). Настоящие
+        отклики это опровергли: за четыре дня заказчики открыли 10 писем из 26 и не наняли ни разу,
+        а в четырёх из девяти прочитанных цена стояла выше бюджета — 3 800 ₽ на заказ за 3 000.
+        У исполнителя без отзывов заказчик сверяет цену с бюджетом первым делом.
         """
         low, high = self.budget_min, self.budget_max
-        if low is None:
-            return high
-        if high is None or high <= low:
-            return low
-        step = 100 if high < 10_000 else 500 if high < 100_000 else 1000
-        bump = min((high - low) * 0.15, low * 0.25)
-        return float(min(high, low + math.ceil(bump / step) * step))
+        return float(low) if low is not None else high
 
 
 def _amount(value: float) -> str:

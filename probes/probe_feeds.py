@@ -24,7 +24,8 @@ CANDIDATES: list[tuple[str, str, str]] = [
     ("freelance_rss", "https://freelance.ru/rss/projects.xml", r"<item>"),
     ("weblancer", "https://www.weblancer.net/jobs/", r"page-content-item|бюджет"),
     ("weblancer_rss", "https://www.weblancer.net/jobs/rss/", r"<item>"),
-    ("workzilla", "https://workzilla.com/all", r"задани|task|order"),
+    # лента Workzilla — только с входом, поэтому здесь страница входа в кабинет
+    ("workzilla_login", "https://client.work-zilla.com/account/login", r"вход|email"),
     ("hh", "https://api.hh.ru/vacancies?text=фриланс&per_page=5", r'"items"'),
     ("mql5", "https://www.mql5.com/ru/job", r"job-item|бюджет"),
     ("freelancercom", "https://www.freelancer.com/jobs/", r"JobSearchCard|project"),

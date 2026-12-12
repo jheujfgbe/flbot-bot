@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import inspect
+import os
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from flbot.platforms import browser
 from probes import check_offer_form, qa
 
 
+# Внутри `python -m probes.qa` тур идёт своей стадией сразу после pytest: там он и проверяется.
+# В наборе тестов он оставался вторым прогоном — и pytest перестал влезать в отведённые минуты.
+@pytest.mark.skipif(os.environ.get("FLBOT_QA") == "1", reason="в probes.qa тур идёт отдельной стадией")
 def test_click_tour_finds_no_bugs_in_both_copies_of_the_bot():
     """Синхронный: каждый сценарий тура идёт в своём событийном цикле, как в `probes.qa`."""
     with tempfile.TemporaryDirectory(prefix="flbot-qa-test-") as folder:

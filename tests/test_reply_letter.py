@@ -17,17 +17,26 @@ from flbot.engine.proposal import (
     SYSTEM,
     _days_named,
     _greeting_key,
+    access_problem,
     assess_and_propose,
     copied_from_examples,
+    days_problem,
     extract_json,
+    is_quick,
     letter_problems,
+    offtopic_sentences,
     parse_answer,
     price_problems,
     self_problems,
     self_sentences,
     split_paragraphs,
     suggest_days,
+    to_tomorrow,
+    today_problem,
+    topic_skills,
     vary_greeting,
+    with_price,
+    without_offtopic,
 )
 from flbot.engine.style import BANNED, PAST_WORK, check_style
 from tests.test_bot_parts import GOOD_PARTS, GOOD_REPLY, PERSONA, StubEngine, _order
@@ -141,10 +150,31 @@ def test_price_in_letter_is_exactly_the_form_price():
     assert price_problems("Цена — 100 000 ₽.", 15_000, 45_000) == ["цена 100 000 ₽ выше бюджета заказа (45 000 ₽)"]  # noqa: E501
 
 
+def test_letter_can_be_repriced_to_the_form_price():
+    old = "Сделаю за два дня. Цена — 3 800 ₽. Стоимость работы — 3 800 руб."
+    fixed = "Сделаю за два дня. Цена — 3 000 ₽. Стоимость работы — 3 000 руб."
+    assert with_price(old, 3000) == fixed
+    assert with_price("Цена $50.", 70) == "Цена $70." and with_price("Цена 50 $.", 70) == "Цена 70 $."
+    assert with_price("Без суммы.", 3000) == "Без суммы."
+
+
 def test_phrase_copied_from_the_examples_is_caught():
-    copied = "Здравствуйте! Единственное, что нужно от вас заранее, — токен бота и чат."
-    assert copied_from_examples(copied) == "единственное что нужно от вас заранее"
+    copied = "Здравствуйте! Напоминания о записи тоже можно поставить в того же бота."
+    assert copied_from_examples(copied) == "напоминания о записи тоже можно поставить"
     assert copied_from_examples(GOOD_REPLY) == ""
+    # А формулы, которыми образцы показывают правила письма на старте, повторяют дословно: без этого
+    # три письма из двенадцати браковались за «Сделаю сегодня, к вечеру» (проба 2026-12-12).
+    assert copied_from_examples("Сделаю сегодня, к вечеру. Цена — 1 500 ₽.") == ""
+    assert copied_from_examples("На второй день пришлю рабочую версию на тестовом боте.") == ""
+    assert copied_from_examples("Понадобятся уже после заказа, при запуске.") == ""
+
+
+def test_bot_talk_is_looked_for_as_words():
+    """«Я бот» — о себе; «у меня бот», «я бота настрою» — о работе заказчика."""
+    bot = check_style("Простите, я бот, отвечаю шаблонно.")
+    assert any(problem.startswith("штамп «я бот»") for problem in bot)
+    assert not any("я бот" in problem for problem in check_style("Покажу, как у меня бот принимает заявку."))
+    assert not any("я бот" in problem for problem in check_style("Сначала я бота напишу, потом таблицу."))
 
 
 def test_about_self_is_looked_for_in_the_letter_itself():
@@ -302,10 +332,10 @@ async def test_unparseable_answer_costs_one_more_call():
 
 
 async def test_best_of_three_is_returned_when_the_model_keeps_failing():
-    order = _order(budget_min=15_000, budget_max=45_000, currency="RUB")  # цена для отклика — 19 000 ₽
-    at_price = GOOD_REPLY.replace("цена — 4 000 ₽.", "цена — 19 000 ₽.")
+    order = _order(budget_min=15_000, budget_max=45_000, currency="RUB")  # цена для отклика — 15 000 ₽
+    at_price = GOOD_REPLY.replace("цена — 4 000 ₽.", "цена — 15 000 ₽.")
     silent = at_price.replace("или только выбранные?", "или только выбранные.")  # одна ошибка
-    wrong_price = silent.replace("19 000", "4 500")  # две: цена и без вопроса
+    wrong_price = silent.replace("15 000", "4 500")  # две: цена и без вопроса
     engine = Sequence(
         [
             GOOD_PARTS | {"reply": wrong_price},
@@ -318,7 +348,7 @@ async def test_best_of_three_is_returned_when_the_model_keeps_failing():
     assert assessment.proposal == silent and assessment.problems == [
         "в письме нет вопроса заказчику — последней строкой задай один короткий вопрос"
     ]
-    assert "не прошёл проверку" in engine.prompts[1] and "ровно 19 000 ₽" in engine.prompts[1]
+    assert "не прошёл проверку" in engine.prompts[1] and "ровно 15 000 ₽" in engine.prompts[1]
 
 
 async def test_model_is_told_straight_that_the_persona_lists_no_real_works():
@@ -343,7 +373,7 @@ async def test_price_for_the_form_is_spelled_out_for_the_model():
     engine = Sequence([GOOD_PARTS])
     order = _order(budget_min=15_000, budget_max=45_000, currency="RUB")
     await assess_and_propose(chain_with(engine), order, PERSONA.as_text())
-    assert "Цена для отклика: 19\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
+    assert "Цена для отклика: 15\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
     assert "Бюджет: от 15\u00a0000 до 45\u00a0000 ₽\n" in engine.prompts[0]
 
 
@@ -380,3 +410,153 @@ async def test_solid_paragraph_letter_passes_on_the_first_try():
     result = await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text())
     assert result is not None and " ".join(result.proposal.split()) == solid and result.problems == []
     assert engine.calls == 1  # без перегенераций: каждая стоила бы ещё двух обращений к модели
+
+
+# --- письмо на старте: правила из настоящих откликов 2026-12-12 (29 писем, 0 заказов) ---
+
+
+def test_prompt_tells_a_seller_without_reviews_how_to_write():
+    assert "понадобятся после заказа" in SYSTEM  # ключи и доступы не просят до заказа
+    assert "о себе не пиши вовсе" in SYSTEM  # «о себе» — только по теме заказа
+    assert "«сделаю сегодня»" in SYSTEM and "«Задача — …»" in SYSTEM
+    # Образец больше не учит просить токен до заказа и показывает короткую работу «на сегодня»
+    assert "нужно от вас заранее" not in EXAMPLES and "понадобятся уже после заказа" in EXAMPLES
+    assert "Сделаю сегодня, к вечеру." in EXAMPLES and "Задача —" not in EXAMPLES
+
+
+def test_promise_to_pay_for_a_service_out_of_own_pocket_is_a_cliche():
+    """Настоящий черновок: «возьму на себя оплату сервиса speech2text» — на заказ за 3 000 ₽."""
+    promise = "Плюс возьму на себя оплату сервиса speech2text за 12 часов."
+    assert any(problem.startswith("штамп «возьму на себя оплат»") for problem in check_style(promise))
+    retold = "Задача — собрать цены из каталога в одну таблицу. " + GOOD_REPLY
+    assert any(problem.startswith("начало — пересказ") for problem in check_style(retold))
+
+
+def test_words_about_another_skill_are_removed_from_the_letter():
+    site = (
+        "Здравствуйте! Создам персональный сайт психолога на Tilda.\n\n"
+        "Пишу боты на Python. Учту вашу профессиональную информацию и услуги.\n\n"
+        "Работаю на Tilda и в веб-разработке. Сделаю за два дня. Цена — 5 000 ₽.\n\n"
+        "Есть ли предпочтения в цветовой гамме?"
+    )
+    topic = "Красивый персональный сайт психолога на Tilda\nСайты\n"
+    assert offtopic_sentences(site, topic) == ["Пишу боты на Python."]  # про Tilda — по теме
+    assert without_offtopic(site, topic) == site.replace("Пишу боты на Python. ", "")
+    assert "Пишу боты на Python." in without_offtopic(site, "Написать бота на python")  # о ботах — по теме
+
+    # Приветствие, оставшееся одно в абзаце, переезжает к следующему
+    hello = "Здравствуйте!\n\nПишу боты на Python.\n\nСоберу сайт на Tilda за два дня."
+    assert without_offtopic(hello, topic) == "Здравствуйте! Соберу сайт на Tilda за два дня."
+
+    # «бот» узнаётся и внутри «SaleBot»; цена и вопрос из письма не пропадают
+    salebot = "Прикручу оплату к SaleBot.\n\nПишу ботов на Python. Цена — 5 000 ₽.\n\nНа каком тарифе?"
+    assert without_offtopic(salebot, "К SaleBot прикрутить оплату") == salebot
+    priced = "Сделаю сайт на Tilda.\n\nРаботаю с парсерами, цена — 5 000 ₽.\n\nКакой стиль?"
+    assert without_offtopic(priced, topic) == priced
+
+
+def test_what_matches_the_order_is_found_in_the_questionnaire():
+    persona = (
+        "Имя: Саня\nУмею: боты; парсеры; 1С Битрикс; сайты на Tilda; распознавание речи\n"
+        "Инструменты: python, excel"
+    )
+    site = "Создать сайт - ворд пресс или тильда\nРазработка сайта\n"
+    assert topic_skills(persona, site) == ["сайты на Tilda"]
+    assert topic_skills(persona, "Спарсить цены в Excel") == ["парсеры"]
+    assert topic_skills(persona, "Доработать каталог на 1С-Битрикс") == ["1С Битрикс"]
+    # Видео на 8–9 часов: цифра 1 в заказе — не повод писать «Делаю на 1С Битрикс» в письме о звуке
+    assert topic_skills(persona, "Перевести видео уроки в текст\nЗаписей: 8-9 часов, 1 месяц") == []
+
+
+def test_letter_asking_for_access_before_the_order_is_sent_back():
+    """Настоящие письма: в каждом третьем — «нужен API-ключ», «какой у вас сервер?»."""
+
+    def problem(sentence: str) -> str | None:
+        return access_problem(f"Сделаю бота для клуба на Python.\n\n{sentence}\n\nЦена — 5 000 ₽.")
+
+    asked = "письмо просит у заказчика доступы"
+    assert asked in problem("Важно: нужен API-ключ и ID плательщика из CloudPayments для проверки статуса.")
+    assert asked in problem("Единственное, что нужно от вас заранее, — токен бота и чат, куда падают заявки.")
+    assert asked in problem("Какой формат у ваших таблиц и где хостинг?")
+    assert asked in problem("Нужен ли доступ к курсу на Геткурс?")
+    assert asked in problem("Пришлите, пожалуйста, доступ к админке сайта.")
+    assert asked in problem("Есть ли у вас готовый VPS для теста или нужно время на подключение?")
+
+    assert problem("Токен и чат для заявок понадобятся уже после заказа, при запуске.") is None
+    assert problem("Для работы потребуется доступ к курсу после оформления заказа.") is None
+    assert problem("Какие ключевые блоки в ТЗ требуют особого внимания?") is None  # «ключевые» — не про ключи
+    assert problem("Заберу данные запросами, с паузами, чтобы сайт не закрыл доступ.") is None
+    assert problem("После утверждения передам вам доступы для установки на ваш хостинг.") is None
+    assert problem("Какой формат файлов для текстов предпочтительнее — docx или txt?") is None
+
+
+def test_quick_job_is_promised_for_today_and_never_today_when_it_is_late():
+    assert is_quick(4) and not is_quick(7) and not is_quick(None)
+    assert today_problem("Сделаю за три дня.", 4, 3) == (
+        "работы здесь примерно на 4 ч — напиши «сделаю сегодня» и поставь days=1"
+    )
+    assert today_problem("Сделаю сегодня.", 4, 1) is None
+    assert today_problem("Сделаю за два дня.", 8, 2) is None  # работы не быстрые — срок любой
+
+    quick = GOOD_PARTS | {
+        "hours": 3,
+        "days": 1,
+        "reply": GOOD_REPLY.replace(TERMS_LINE, "Работу сдам сегодня, цена — 4 000 ₽."),
+    }
+    day = parse_answer(quick, persona=PERSONA.as_text())
+    assert day.quick and day.problems == []
+    evening = parse_answer(quick, persona=PERSONA.as_text(), now_hour=22)
+    assert "сдам завтра" in evening.proposal and "сегодня" not in evening.proposal.lower()
+    assert evening.problems == []  # вечером «сегодня» — это завтра
+    assert to_tomorrow("Сегодня сделаю. Сегодняшние правки.") == "Завтра сделаю. Завтрашние правки."
+    both = parse_answer(quick | {"reply": evening.proposal + " А эскиз пришлю сегодня?"}, now_hour=22)
+    assert both.problems == ["уже вечер — не обещай «сегодня»: напиши «завтра»"]
+
+
+def test_unrealistic_deadline_is_told_how_long_is_enough():
+    assert days_problem(1, 8) == "срок 1 дн. нереален при оценке 8 ч — назови дольше, не меньше 2 дн."
+    assert days_problem(2, 20) == "срок 2 дн. нереален при оценке 20 ч — назови дольше, не меньше 5 дн."
+    too_big = days_problem(10, 120)  # редизайн за 200 000 ₽: в максимальный срок биржи не влезает
+    assert too_big is not None and too_big.startswith("работа на 120 ч") and "только вручную" in too_big
+    assert days_problem(14, 84) is None  # ровно в максимальный срок — успевается
+
+
+def test_json_with_a_bare_word_instead_of_a_string_is_still_read():
+    """Модель пишет «"risk": low» без кавычек — из-за этой описки письмо переспрашивалось целиком."""
+    data = extract_json('{"can_execute": true, "reason": "", "risk": low, "days": 2, "reply": "Сделаю."}')
+    assert data == {"can_execute": True, "reason": "", "risk": "low", "days": 2, "reply": "Сделаю."}
+    with pytest.raises(ValueError):
+        extract_json("Не понял задание.")
+
+
+async def test_model_is_told_what_of_the_questionnaire_suits_this_order_and_the_time():
+    engine = Sequence([GOOD_PARTS])
+    await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text())
+    assert "Время сейчас:" in engine.prompts[0] and "по Москве" in engine.prompts[0]
+    assert "С заказом совпадает то, что ты умеешь: python." in engine.prompts[0]
+
+    engine = Sequence([GOOD_PARTS])
+    site = _order(title="Сайт психолога на Tilda", description="Собрать персональный сайт на Tilda")
+    letter = await assess_and_propose(chain_with(engine), site, PERSONA.as_text())
+    assert "С заказом не совпадает ничего из того, что ты умеешь" in engine.prompts[0]
+    assert "Пишу парсеры" not in letter.proposal and letter.problems == []  # о парсерах — убрано кодом
+
+
+async def test_quick_job_deadline_is_asked_once_and_never_blocks_the_letter():
+    engine = Sequence([GOOD_PARTS | {"hours": 2}])  # работы на два часа, а срок — «за два дня»
+    letter = await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text())
+    assert engine.calls == 2 and "«сделаю сегодня»" in engine.prompts[1]
+    assert letter is not None and letter.problems == []  # модель не послушалась — письмо всё равно уходит
+
+
+async def test_letter_asking_for_access_is_rewritten_by_the_model():
+    pushy = GOOD_PARTS | {
+        "reply": GOOD_REPLY.replace(
+            "В таблице нужны все разделы каталога или только выбранные?",
+            "Пришлите доступ к каталогу, чтобы я посмотрел структуру?",
+        )
+    }
+    engine = Sequence([pushy, GOOD_PARTS])
+    letter = await assess_and_propose(chain_with(engine), _order(), PERSONA.as_text())
+    assert engine.calls == 2 and letter is not None and letter.proposal == GOOD_REPLY
+    assert "доступы, ключи или сервер до заказа" in engine.prompts[1]

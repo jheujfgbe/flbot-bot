@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -80,6 +81,8 @@ def test_sessions_keyboard_lists_every_platform_with_login_and_check():
     rows = [[b.callback_data for b in row] for row in board.inline_keyboard]
     assert ["ses:login:kwork", "ses:check:kwork"] in rows
     assert ["ses:login:flru", "ses:check:flru"] in rows
+    for platform in PLATFORMS:  # у каждой биржи из таблицы — своя пара кнопок
+        assert [f"ses:login:{platform}", f"ses:check:{platform}"] in rows
     assert ["ses:check:all"] == rows[-2]  # в самом низу — переключатель отправки без подтверждения
     assert rows[-1] == ["ses:oneshot"]
 
@@ -88,18 +91,58 @@ def test_login_detection_by_redirect_to_login_form():
     """Вход проверяется по закрытой странице: без входа биржа уводит на форму входа."""
     assert logged_in("kwork", "https://kwork.ru/settings") is True
     assert logged_in("kwork", "https://kwork.ru/settings/") is True
+    assert logged_in("kwork", "https://kwork.ru/settings?ref=mail#top") is True  # запрос и якорь не мешают
     assert logged_in("kwork", "https://kwork.ru/login") is False
     assert logged_in("kwork", "https://kwork.ru/login?next=/settings") is False
     # несуществующая страница не считается входом — на ней бывает кто угодно
     assert logged_in("kwork", "https://kwork.ru/my-messages") is None
     assert logged_in("flru", "https://www.fl.ru/profile/") is True
     assert logged_in("flru", "https://www.fl.ru/account/login/?return=%2F") is False
-    # Workzilla без входа редиректит на лендинг с другим доменом; вошедший остаётся на /tasks
-    assert logged_in("workzilla", "https://workzilla.com/tasks") is True
-    assert logged_in("workzilla", "https://work-zilla.com/") is False
-    # у каждой биржи закрытая страница на https и свой признак не-входа
+
+
+def test_flru_login_counts_when_the_profile_opens_the_users_own_page():
+    """Однажды владелец вошёл на FL.ru, а программа входа десять минут отвечала «не вошёл»:
+    /profile/ перекидывает вошедшего на /users/<логин>/portfolio/, и точное сравнение адресов
+    не узнавало вход."""
+    assert logged_in("flru", "https://www.fl.ru/users/vasya/portfolio/") is True
+    assert logged_in("flru", "https://www.fl.ru/users/vasya/") is True
+    # чужой сайт или страница ошибки входом не считаются
+    assert logged_in("flru", "https://fl.ru/users/vasya/portfolio/") is None
+    assert logged_in("flru", "https://www.fl.ru/error/403.php") is None
+
+
+def test_workzilla_login_lives_in_the_client_cabinet():
+    """Адрес на workzilla.com уводит на рекламную главную без формы входа — владелец не мог
+    войти. Кабинет исполнителя — на поддомене client."""
+    info = PLATFORMS["workzilla"]
+    assert info["login_url"] == "https://client.work-zilla.com/account/login"
+    assert info["private_url"].startswith("https://client.work-zilla.com/")
+    assert logged_in("workzilla", "https://client.work-zilla.com/settings/notifications") is True
+    anonymous = "https://client.work-zilla.com/account/login?ReturnUrl=%2Fsettings%2Fnotifications"
+    assert logged_in("workzilla", anonymous) is False
+    # рекламная главная и старый адрес заданий — не кабинет: входа там не видно
+    assert logged_in("workzilla", "https://work-zilla.com/") is None
+    assert logged_in("workzilla", "https://workzilla.com/tasks") is None
+
+
+def test_mql5_and_freelancer_logins_are_detected_by_the_closed_page():
+    assert logged_in("mql5", "https://www.mql5.com/ru/messages") is True
+    assert logged_in("mql5", "https://www.mql5.com/ru/auth_login?returnUrl=%2Fru%2Fmessages") is False
+    assert logged_in("freelancercom", "https://www.freelancer.com/dashboard") is True
+    assert logged_in("freelancercom", "https://www.freelancer.com/login?next=%252Fdashboard") is False
+    assert logged_in("freelancercom", "https://www.freelancer.com/projects") is None
+
+
+def test_every_platform_can_be_logged_into():
+    """У каждой биржи: адреса на https, свой признак не-входа, вход и закрытая страница
+    на одном сайте, и сказано, что вход даёт."""
     for info in PLATFORMS.values():
         assert info["private_url"].startswith("https://") and info["login_url_part"]
+        assert info["note"] and info["title"]
+        login_host = urlsplit(info["login_url"]).netloc
+        private_host = urlsplit(info["private_url"]).netloc
+        assert login_host.split(".")[-2:] == private_host.split(".")[-2:]
+        assert info["login_url_part"] not in info["private_url"]
 
 
 def test_workzilla_card_parses_and_holds_free_reply():
@@ -117,8 +160,12 @@ def test_workzilla_card_parses_and_holds_free_reply():
     assert order is not None
     assert order.external_id == "12345"
     assert order.budget_min == 1500
+    assert order.url == "https://client.work-zilla.com/task/12345"  # ссылка в кабинете — относительная
     assert order.free_to_reply is None  # решает фильтр «только бесплатные отклики»
     assert parse_card({"href": "/tasks", "title": "не задача"}) is None
+    assert parse_card({"href": "/order/98765", "title": ""}) is None  # без заголовка карточка не считается
+    absolute = parse_card({"href": "https://client.work-zilla.com/order/98765", "title": "Собрать таблицу"})
+    assert absolute is not None and absolute.external_id == "98765"
 
 
 def test_unknown_platform_is_rejected_before_browser_opens():

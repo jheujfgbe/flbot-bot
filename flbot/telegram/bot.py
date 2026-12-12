@@ -49,7 +49,7 @@ from flbot.core.pipeline import (
     Processed,
     digest_page,
     order_card,
-    priority,
+    rank,
     split_pages,
 )
 from flbot.core.stats import Stats
@@ -66,7 +66,13 @@ from flbot.core.tz import (
 from flbot.db import Database, order_from_row
 from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.chain import patience
-from flbot.engine.proposal import Assessment, assess_and_propose, suggest_days
+from flbot.engine.proposal import (
+    Assessment,
+    assess_and_propose,
+    price_problems,
+    suggest_days,
+    with_price,
+)
 from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
 from flbot.market import art, covers
@@ -235,18 +241,24 @@ KW_SUCCESS_KV = "kwork_success"  # надпись, которой Kwork подт
 KW_IDEAS_KV = "kwork_ideas"  # чат → идеи услуг по анкете: какие ещё не использованы
 KW_SEEN_KV = "kwork_seen"  # чат → названия всех кворков, что бот уже придумывал (чтобы не повторяться)
 MARKET_LIMIT = 12  # сколько придуманных кворков и примеров хранится на человека
-KWORK_BATCH = 3  # сколько кворков бот делает сам за раз, когда на бирже их нет или человек попросил
-# Тексты ниже говорят «три услуги» — столько в KWORK_BATCH.
+KWORK_BATCH = 5  # сколько кворков бот делает сам за раз, когда на бирже их нет или человек попросил
+# Тексты ниже говорят «пять услуг» — столько в KWORK_BATCH.
 KWORKS_ANNOUNCE = (
-    "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю три услуги по твоей анкете, "
-    "у каждой своя идея и своя обложка. Это пара минут."
+    "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю пять услуг по твоей анкете, "
+    "у каждой своя идея и своя обложка. Первые — небольшие и недорогие: пока нет отзывов, "
+    "заказчики берут именно такие. Это несколько минут."
 )
 KWORKS_GOING = (
-    "Анкета есть — делаю кворки: три услуги по ней, у каждой своя идея и своя обложка. "
-    "Это пара минут."
+    "Анкета есть — делаю кворки: пять услуг по ней, у каждой своя идея и своя обложка. "
+    "Это несколько минут."
 )
 KWORKS_BY_BUTTON = (
-    "Придумываю три кворка по твоей анкете — у каждого своя идея и своя обложка. Это пара минут."
+    "Придумываю пять кворков по твоей анкете — у каждого своя идея и своя обложка. Это несколько минут."
+)
+# Строка в карточке первых кворков: почему цена низкая и как её поднять.
+KWORK_STARTER_LINE = (
+    "🚀 Для старта: пока нет отзывов, заказчики берут недорогое и быстрое. Цена и срок — кнопками "
+    "под карточкой; поднимешь, когда появятся первые заказы."
 )
 # Говорит «до пяти минут» — столько в chain.PATIENT_WAIT_SEC: запрос по кнопке пережидает модель сам.
 MODEL_WAITING = "Модель сейчас перегружена — не нажимай больше: подожду и сделаю сам, это до пяти минут."
@@ -2295,7 +2307,8 @@ class BotApp(CabinetMixin):
         budget = min(self.config.engine.user_drafts_per_scan, await self.user_drafts_left(chat_id))
         sending = await self.auto_sender_on(chat_id)  # включена ли для него авто-отправка
         shown = queued = 0
-        for row in sorted(rows, key=lambda row: priority(order_from_row(row))):
+        # Быстрые заказы — первыми: оценку заказа хранит решение скана, она одна на всех.
+        for row in sorted(rows, key=lambda row: rank(Processed.from_row(row))):
             if self.paused:
                 break
             order = order_from_row(row)
@@ -2354,10 +2367,12 @@ class BotApp(CabinetMixin):
     ) -> None:
         """Один заказ — полной карточкой, несколько — списком со страницами.
 
+        В списке первыми стоят быстрые заказы — работы на пару часов.
+
         title и note — свой заголовок и строка под ним (у «📚 Заказы» — «открыты сейчас» и
         напоминание про паузу уведомлений); по умолчанию — «📡 Заказы — время».
         """
-        items = sorted(items, key=lambda item: priority(item.order))
+        items = sorted(items, key=rank)
         if len(items) == 1:
             item = items[0]
             await self.bot.send_message(
@@ -3129,7 +3144,7 @@ class BotApp(CabinetMixin):
         for platform, info in PLATFORMS.items():
             state = saved.get(platform)
             mark = "✅ вход есть" if state else ("❌ нет входа" if state is False else "⚪ не проверен")
-            ability = "отклики по кнопке 📤" if platform in SEND_PLATFORMS else "только чтение заказов"
+            ability = "отклики по кнопке 📤" if platform in SEND_PLATFORMS else info["note"]
             lines.append(f"{mark} · <b>{esc(info['title'])}</b> — {ability}")
         if ON_WINDOWS:
             how = (
@@ -3144,7 +3159,8 @@ class BotApp(CabinetMixin):
             )
         return (
             "🌐 <b>Биржи и вход</b>\n\n"
-            "Вход нужен, чтобы я отправлял отклики от твоего имени. Пароли я не храню: ты "
+            "Вход нужен, чтобы работать с биржей от твоего имени: читать то, что видно только "
+            "вошедшим, и откликаться там, где это подключено. Пароли я не храню: ты "
             "входишь сам в обычном окне браузера, а мне остаётся зашифрованный файл сессии — "
             "открыть его могу только я. У каждого пользователя свои входы.\n\n"
             + "\n".join(lines)
@@ -3309,6 +3325,20 @@ class BotApp(CabinetMixin):
         stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
         allowed = [str(chat_id)] + ([""] if self.is_owner(chat_id) else [])
         if stored and stored["text"] and stored.get("persona_key") in allowed:
+            price = order.offer_price
+            if price is not None and price_problems(
+                stored["text"], order.budget_min, order.budget_max, price
+            ):
+                # Черновик писался, когда цена для отклика считалась иначе: в письме должна стоять
+                # ровно та, что уйдёт в форму, — заказчик не должен видеть две разные суммы.
+                await self.db.save_proposal(
+                    order.platform,
+                    order.external_id,
+                    with_price(stored["text"], price),
+                    persona_key=stored.get("persona_key") or "",
+                    decision=stored.get("decision"),
+                )
+                stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
             return stored, None
         persona = await self.persona(chat_id)
         if not persona.filled:
@@ -3585,8 +3615,8 @@ class BotApp(CabinetMixin):
         text += [
             "",
             "Кворки пока ставятся в рубрику «Разработка и IT → Скрипты, боты и mini apps», примеры — "
-            "в рубрики, которые бот умеет рисовать кодом. Кворков на бирже ещё нет? Бот сделает три "
-            "сам — «✨ Сразу 3 кворка».",
+            "в рубрики, которые бот умеет рисовать кодом. Кворков на бирже ещё нет? Бот сделает "
+            "пять сам — «✨ Сразу 5 кворков»: первые — небольшие и недорогие.",
         ]
         rows = [
             (
@@ -3618,11 +3648,20 @@ class BotApp(CabinetMixin):
             titles += await self.kwork_known_titles(chat_id)
         maker = draft_kwork if kind is KW else draft_sample
         known = self.known_tools(chat_id)
+        # На бирже ещё нет ни одной услуги — эти кворки первые: без отзывов заказывают недорогое.
+        starter = kind is KW and not await self.kworks_on_exchange(chat_id)
         try:
             async with self.waiting_for_model(chat_id):
                 if kind is KW and not hint:  # без своей темы — следующая идея по анкете
-                    hint = await self.next_idea(chat_id, persona, titles)
-                made, problems = await maker(self.pipeline.chain, persona.as_text(), titles, hint, known)
+                    hint = await self.next_idea(chat_id, persona, titles, starter=starter)
+                made, problems = await maker(
+                    self.pipeline.chain,
+                    persona.as_text(),
+                    titles,
+                    hint,
+                    known,
+                    **({"starter": starter} if kind is KW else {}),
+                )
         except EngineBusy:
             await self.say(
                 chat_id,
@@ -3649,8 +3688,12 @@ class BotApp(CabinetMixin):
         item_id = uuid.uuid4().hex[:8]
         items[item_id] = {kind.field: made.to_dict(), "hint": hint, "created": time.time()}
         await self.market_save(kind, chat_id, items)
-        await self.show_market(kind, chat_id, item_id, made, problems)
+        await self.show_market(kind, chat_id, item_id, made, problems, starter=starter)
         return True
+
+    async def kworks_on_exchange(self, chat_id: int) -> bool:
+        """Стоят ли у этого человека услуги на бирже — бот узнаёт кнопкой «📥 Взять с Kwork»."""
+        return bool(_strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", [])))
 
     async def make_kworks(self, chat_id: int, *, announce: str = "") -> int:
         """Несколько кворков подряд — по анкете, каждый на свою идею и со своей обложкой.
@@ -3696,9 +3739,9 @@ class BotApp(CabinetMixin):
         self._kworks_wanted.add(chat_id)
         await self.bot.send_message(
             chat_id,
-            "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю три услуги по тому, что ты "
-            "умеешь, и нарисую каждому обложку. Но анкеты пока нет — расскажи о себе одним сообщением, "
-            "своими словами: как тебя зовут, что умеешь и чем пользуешься.\n\n"
+            "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю пять услуг по тому, что ты "
+            "умеешь, небольшие и недорогие, и нарисую каждому обложку. Но анкеты пока нет — расскажи "
+            "о себе одним сообщением, своими словами: как тебя зовут, что умеешь и чем пользуешься.\n\n"
             "«стоп» — передумал.",
             reply_markup=persona_keyboard(),
         )
@@ -3722,12 +3765,15 @@ class BotApp(CabinetMixin):
         if title and title not in seen:
             await self.db.kv_set(f"{KW_SEEN_KV}:{chat_id}", [*seen, title][-40:])
 
-    async def next_idea(self, chat_id: int, persona: Persona, avoid: list[str]) -> str:
+    async def next_idea(
+        self, chat_id: int, persona: Persona, avoid: list[str], *, starter: bool = False
+    ) -> str:
         """Следующая идея услуги по анкете.
 
         Без темы модель пишет общие слова («бот под вашу задачу») и повторяется от запуска к запуску.
         Идеи придумываются парой по двенадцать и тратятся по одной; кончились или анкета изменилась —
         придумываются новые, не похожие на прошлые. Не вышло — пусто: кворк придумается без темы.
+        starter — идеи для первых кворков: небольшие и недорогие.
         """
         stored = await self.db.kv_get(f"{KW_IDEAS_KV}:{chat_id}", {})
         stored = stored if isinstance(stored, dict) else {}
@@ -3741,6 +3787,7 @@ class BotApp(CabinetMixin):
                     persona.as_text(),
                     [*avoid[-6:], *used],
                     self.known_tools(chat_id),
+                    starter=starter,
                 )
             except EngineError as exc:  # включая перегрузку: кворк без темы лучше, чем никакого
                 log.info("идеи услуг не придумались чату %s: %r", chat_id, exc)
@@ -3755,7 +3802,7 @@ class BotApp(CabinetMixin):
         )
         return idea
 
-    def market_caption(self, kind: MarketKind, made) -> str:
+    def market_caption(self, kind: MarketKind, made, *, starter: bool = False) -> str:
         if kind is PF:
             return (
                 "🖼 <b>Пример работы</b>\n"
@@ -3770,6 +3817,7 @@ class BotApp(CabinetMixin):
             f"Тип: {esc(made.type)} · {esc(made.kind)}\n"
             f"Объём: {esc(made.volume or '—')} · срок: {made.days} {plural_days(made.days)}\n"
             f"💰 Заказчику {money(made.price)} → тебе {money(made.seller_price)}"
+            + (f"\n\n{KWORK_STARTER_LINE}" if starter else "")
         )
 
     def market_details(self, kind: MarketKind, made, problems=()) -> str:
@@ -3797,10 +3845,10 @@ class BotApp(CabinetMixin):
         return "\n".join(lines)
 
     async def show_market(
-        self, kind: MarketKind, chat_id: int, item_id: str, made, problems=()
+        self, kind: MarketKind, chat_id: int, item_id: str, made, problems=(), *, starter: bool = False
     ) -> None:
         """Карточка придуманного: картинка с кнопками, под ней — полный текст."""
-        caption = self.market_caption(kind, made)
+        caption = self.market_caption(kind, made, starter=starter)
         can_form = await self.can_send("kwork", chat_id)
         markup = (
             kwork_keyboard(item_id, can_form=can_form, price=made.price, days=made.days)
@@ -3859,7 +3907,7 @@ class BotApp(CabinetMixin):
             return
         if action in {"new", "hint", "batch"}:
             if action == "batch" and chat_id in self._kworks_making:
-                await callback.answer("Уже придумываю три кворка — это пара минут", show_alert=True)
+                await callback.answer("Уже придумываю пять кворков — это несколько минут", show_alert=True)
                 return
             await callback.answer()
             if action == "hint":

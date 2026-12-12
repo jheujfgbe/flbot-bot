@@ -50,6 +50,8 @@ async def market_app(tmp_path, monkeypatch, answers=None, *, login: bool = True)
     app.bot = FakeBot()
     app.owner_id = 1
     await save_persona(db, 1, PERSONA)
+    # Услуга на бирже уже стоит — новые кворки не «первые», проверка «для старта» к ним не относится.
+    await db.kv_set(f"{bot_module.EXISTING_KV}:1", ["Настрою выгрузку из 1С"])
     if login:
         await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
 
@@ -299,7 +301,11 @@ class ByPrompt(Scripted):
         if found:
             self.kwork_hints.append(found.group(1))
         title = f"Сделаю {found.group(1).lower()}" if found else ANSWER["title"]
-        return json.dumps({**ANSWER, "title": title[:70]}, ensure_ascii=False)
+        first = "У продавца на бирже ещё нет отзывов" in user  # первые кворки — небольшие и недорогие
+        return json.dumps(
+            {**ANSWER, "title": title[:70], **({"price": 1500, "days": 1} if first else {})},
+            ensure_ascii=False,
+        )
 
 
 async def test_each_new_kwork_takes_the_next_idea_and_old_ones_are_not_repeated(tmp_path, monkeypatch):
@@ -387,10 +393,10 @@ async def test_invented_project_names_are_not_tools_in_a_sample(tmp_path, monkey
     )  # настоящий инструмент, которого нет в анкете, — по-прежнему замечается
 
 
-# --- сразу три кворка ---
+# --- сразу пять кворков ---
 
 
-async def test_three_kworks_button_makes_three_on_different_ideas(tmp_path, monkeypatch):
+async def test_batch_button_makes_five_kworks_on_different_ideas(tmp_path, monkeypatch):
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     engine = ByPrompt()
     app.pipeline.chain.engines = [engine]
@@ -399,12 +405,29 @@ async def test_three_kworks_button_makes_three_on_different_ideas(tmp_path, monk
     assert "kw:batch" in callbacks(note.sheets[0]) and "Кворков на бирже ещё нет" in note.answers[0]
 
     await app.cb_market(Click(1, "kw:batch"))
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 3
-    assert len(set(engine.kwork_hints)) == 3 and len(app.bot.photos) == 3  # три разных, с обложками
-    assert app.bot.sent[0] == bot_module.KWORKS_BY_BUTTON and "3 кворка ждут решения" in app.bot.sent[-1]
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5
+    assert len(set(engine.kwork_hints)) == 5 and len(app.bot.photos) == 5  # пять разных, с обложками
+    assert app.bot.sent[0] == bot_module.KWORKS_BY_BUTTON and "5 кворков ждут решения" in app.bot.sent[-1]
 
 
-async def test_three_kworks_button_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
+async def test_first_kworks_are_small_and_cheap_while_the_exchange_has_none(tmp_path, monkeypatch):
+    """Кворков на бирже нет — отзывы брать неоткуда: первые заказы приходят на небольшую недорогую работу."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await db.kv_set(f"{bot_module.EXISTING_KV}:1", [])  # «📥 Взять с Kwork» увидел: услуг на бирже нет
+    engine = ByPrompt()
+    app.pipeline.chain.engines = [engine]
+    await app.cb_market(Click(1, "kw:new"))
+    draft = KworkDraft.from_dict((await db.kv_get("kwork_drafts:1", {}))[await stored_id(db)]["draft"])
+    assert draft.price <= 1500 and draft.days <= 2 and engine.calls == 2  # без перегенераций
+    assert "У продавца на бирже ещё нет отзывов" in engine.prompts[0]  # и идеи — небольшие
+    assert bot_module.KWORK_STARTER_LINE in app.bot.photos[-1]
+    click = Click(1, f"kw:price:{await stored_id(db)}")
+    await app.cb_market(click)
+    assert click.answers == ["Цена: теперь 2 000 ₽"]  # цену поднимает кнопка, когда пожелает
+    assert bot_module.KWORK_STARTER_LINE not in app.bot.photos[-1]
+
+
+async def test_batch_button_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
     app, db, engine = await market_app(tmp_path, monkeypatch)
     await save_persona(db, 1, Persona())
     await app.cb_market(Click(1, "kw:batch"))
@@ -412,7 +435,7 @@ async def test_three_kworks_button_without_a_questionnaire_only_explains(tmp_pat
     assert not await db.kv_get("kwork_drafts:1", {})
 
 
-async def test_three_kworks_stop_at_the_first_model_failure(tmp_path, monkeypatch):
+async def test_batch_stops_at_the_first_model_failure(tmp_path, monkeypatch):
     pauses = quick_waits(monkeypatch)  # перегрузку пережидают, но не вечно: человек ждёт
     app, db, _engine = await market_app(tmp_path, monkeypatch, [IDEAS, ANSWER, EngineBusy("перегрузка")])
     await app.cb_market(Click(1, "kw:batch"))
@@ -443,9 +466,9 @@ async def test_kworks_wait_out_the_overloaded_model_and_the_person_presses_nothi
     engine = Flaky(busy_at=[3])  # идеи и первый кворк — сразу, второй — со второй попытки
     app.pipeline.chain.engines = [engine]
     await app.cb_market(Click(1, "kw:batch"))
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 3 and len(app.bot.photos) == 3
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5 and len(app.bot.photos) == 5
     assert pauses == [PATIENT_STEP] and app.bot.sent.count(bot_module.MODEL_WAITING) == 1
-    assert "3 кворка ждут решения" in app.bot.sent[-1] and "не получилось" not in "".join(app.bot.sent)
+    assert "5 кворков ждут решения" in app.bot.sent[-1] and "не получилось" not in "".join(app.bot.sent)
 
 
 async def test_a_card_dropped_while_the_model_was_busy_stays_dropped(tmp_path, monkeypatch):
@@ -472,7 +495,7 @@ async def test_a_card_dropped_while_the_model_was_busy_stays_dropped(tmp_path, m
     assert dropped not in drafts and len(drafts) == 1  # убранное не воскресло вместе с новым
 
 
-async def test_second_press_while_three_kworks_are_being_made_starts_no_second_batch(tmp_path, monkeypatch):
+async def test_second_press_while_kworks_are_being_made_starts_no_second_batch(tmp_path, monkeypatch):
     class Slow(ByPrompt):
         """Модель отвечает, только когда разрешат, — как настоящая: партия занимает пару минут."""
 
@@ -491,11 +514,11 @@ async def test_second_press_while_three_kworks_are_being_made_starts_no_second_b
     await asyncio.sleep(0.05)
     again = Click(1, "kw:batch")
     await app.cb_market(again)
-    assert "Уже придумываю три кворка" in again.answers[0]  # человек не думает, что кнопка умерла
+    assert "Уже придумываю пять кворков" in again.answers[0]  # человек не думает, что кнопка умерла
     assert app.bot.sent == [bot_module.KWORKS_BY_BUTTON]
 
     engine.gate.set()
     await first
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 3  # одна партия, а не две вперемешку
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # одна партия, а не две вперемешку
     await app.cb_market(Click(1, "kw:batch"))  # партия кончилась — кнопка снова делает кворки
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 6
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 10

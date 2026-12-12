@@ -74,6 +74,9 @@ PRICES = (
     *range(55_000, 285_001, 5000),
 )
 PRICE_MAX_ASKED = 10_000  # модель выбирает из этого предела: дороже без разговоров не продаётся
+# Первые кворки — для старта: у продавца без отзывов заказывают то, что недорого и быстро.
+STARTER_PRICE_MAX = 1500
+STARTER_DAYS_MAX = 2
 COMMISSION = 0.8  # столько от цены получает продавец — так считает сама биржа
 
 SYSTEM = """Ты помогаешь фрилансеру выставить услугу на бирже Kwork — «кворк». По его анкете придумай ОДИН \
@@ -114,6 +117,13 @@ USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ
 ЗАДАНИЕ
 Придумай один кворк{hint}."""
 AVOID_NOTE = "\n\nЭти услуги у него уже есть — придумай заметно другую:\n{titles}"
+# Кворки на бирже ещё не стоят — отзывы брать неоткуда. Первые заказы приходят на небольшую работу,
+# за которую не жалко заплатить несправившемуся продавцу.
+STARTER_NOTE = """
+
+У продавца на бирже ещё нет отзывов, и это его первые кворки. Придумай небольшую услугу, которую \
+заказывают не раздумывая: одна понятная работа на пару часов, срок — 1 или 2 дня, цена — не выше \
+1 500 ₽. Инструкции, примеры и описания — как обычно."""
 RETRY_NOTE = """
 
 ПРЕДЫДУЩИЙ ВАРИАНТ НЕ ПРОШЁЛ ПРОВЕРКУ
@@ -298,10 +308,13 @@ def from_answer(data: dict) -> KworkDraft:
     return draft
 
 
-def kwork_problems(draft: KworkDraft, persona: str = "", known: frozenset = frozenset()) -> list[str]:
+def kwork_problems(
+    draft: KworkDraft, persona: str = "", known: frozenset = frozenset(), starter: bool = False
+) -> list[str]:
     """Что не так с кворком по правилам биржи и здравого смысла; пусто — годится.
 
     known — что исполнитель умеет и без анкеты (сам бот делает заказы на этом стеке).
+    starter — кворк из первых, когда на бирже ещё нет отзывов: небольшой и недорогой.
     """
     problems = []
     title = draft.title
@@ -314,6 +327,13 @@ def kwork_problems(draft: KworkDraft, persona: str = "", known: frozenset = froz
             problems.append("название не должно заканчиваться точкой")
         if not _ACTION.match(title.lower()):
             problems.append("название должно начинаться с действия: «Сделаю …», «Напишу …»")
+    if starter and draft.price > STARTER_PRICE_MAX:
+        problems.append(
+            f"для первых кворков цена не выше {STARTER_PRICE_MAX} ₽: у продавца без отзывов "
+            "заказывают недорогое"
+        )
+    if starter and draft.days > STARTER_DAYS_MAX:
+        problems.append(f"для первых кворков срок — не больше {STARTER_DAYS_MAX} дней")
     for name, text, limits, good in (
         ("описание", draft.description, DESCRIPTION_RANGE, DESCRIPTION_GOOD),
         ("«что нужно от заказчика»", draft.instruction, INSTRUCTION_RANGE, INSTRUCTION_GOOD),
@@ -360,13 +380,16 @@ async def draft_kwork(
     avoid: tuple[str, ...] | list[str] = (),
     hint: str = "",
     known: frozenset = frozenset(),
+    starter: bool = False,
 ) -> tuple[KworkDraft | None, list[str]]:
     """Один кворк по анкете: (лучший кворк, что в нём ещё не так). Забракованный проверкой вариант
     модель переписывает. (None, []) — модель ответила не JSON. Перегрузка — EngineBusy, остальные
-    сбои — EngineError."""
+    сбои — EngineError. starter — первые кворки продавца без отзывов: небольшая работа до 1 500 ₽."""
     user = USER_TEMPLATE.format(persona=persona or NO_PERSONA, hint=f" ({hint.strip()})" if hint else "")
     if avoid:
         user += AVOID_NOTE.format(titles="\n".join(f"— {title}" for title in avoid[-12:]))
+    if starter:
+        user += STARTER_NOTE
     best: KworkDraft | None = None
     best_problems: list[str] = []
     for _ in range(3):
@@ -379,7 +402,7 @@ async def draft_kwork(
         except ValueError:
             continue
         draft = from_answer(data)
-        problems = kwork_problems(draft, persona, known)
+        problems = kwork_problems(draft, persona, known, starter=starter)
         problems += [
             f"слишком похоже на «{title}»" for title in avoid if similarity(draft.title, title) > 0.6
         ]
@@ -405,6 +428,7 @@ IDEAS_USER = """АНКЕТА ИСПОЛНИТЕЛЯ
 Придумай 12 разных идей услуг."""
 IDEAS_AVOID = "\n\nЭти услуги у него уже есть или он их только что отверг — придумай другие:\n{titles}\n"
 IDEAS_LIMIT = 12
+IDEAS_STARTER = "\n\nУ продавца на бирже ещё нет отзывов. Для каждой идеи — небольшая работа на пару часов, которую заказывают не раздумывая: одна конкретная услуга за 500–1 500 ₽, сроком в день-два."  # noqa: E501
 
 
 async def kwork_ideas(
@@ -412,13 +436,16 @@ async def kwork_ideas(
     persona: str,
     avoid: tuple[str, ...] | list[str] = (),
     known: frozenset = frozenset(),
+    starter: bool = False,
 ) -> list[str]:
     """Идеи услуг по анкете — чем конкретнее тема, тем менее шаблонным выходит кворк, а разные темы
     не дают модели повторяться. Пусто — модель ответила не по формату или ничего не придумала по
-    анкете. Перегрузка — EngineBusy, остальные сбои — EngineError."""
+    анкете. Перегрузка — EngineBusy, остальные сбои — EngineError. starter — идеи для первых кворков
+    продавца без отзывов: небольшие и недорогие."""
     avoid = [title for title in avoid if title][-12:]
     note = IDEAS_AVOID.format(titles="\n".join(f"— {title}" for title in avoid)) if avoid else ""
-    raw = await chain.complete(IDEAS_SYSTEM, IDEAS_USER.format(persona=persona or NO_PERSONA, avoid=note))
+    prompt = IDEAS_USER.format(persona=persona or NO_PERSONA, avoid=note)
+    raw = await chain.complete(IDEAS_SYSTEM, prompt + (IDEAS_STARTER if starter else ""))
     try:
         data = extract_json(raw)
     except ValueError:

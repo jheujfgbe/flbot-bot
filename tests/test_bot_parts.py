@@ -14,7 +14,7 @@ from flbot.core.persona import Persona
 from flbot.core.pipeline import Pipeline, Processed, order_card
 from flbot.engine.base import EngineError
 from flbot.engine.chain import Chain
-from flbot.engine.proposal import extract_json, parse_answer
+from flbot.engine.proposal import Assessment, extract_json, parse_answer
 from flbot.engine.style import check_style, similarity
 from flbot.models import Order
 from flbot.platforms.kwork import order_files, parse_card
@@ -507,3 +507,20 @@ async def test_chain_counts_only_successful_calls_and_pauses_after_failures():
     assert chain._count == 1 and chain.down_for is not None
     with pytest.raises(EngineError, match="недоступна"):
         await chain.complete("s", "u")
+
+
+def test_quick_orders_lead_the_list_and_are_marked():
+    """«Первые заказы»: работы на пару часов стоят первыми и отмечены ⚡ — с таких заказчик без отзывов
+    начинает."""
+    from flbot.core.pipeline import digest_line, rank
+
+    def item(key: str, hours: float | None) -> Processed:
+        order = _order(external_id=key, title=f"Заказ {key}")
+        return Processed(order, Verdict(True), Assessment(can_execute=True, hours=hours))
+
+    slow, quick, unknown = item("1", 10), item("2", 2), item("3", None)
+    assert sorted([slow, quick, unknown], key=rank) == [quick, slow, unknown]
+    assert "⚡ ~2 ч — быстрый заказ" in order_card(quick) and "🕐 ~10 ч" in order_card(slow)
+    assert "⚡ ~2 ч — быстрый заказ" in digest_line(quick, 1) and "🕐 ~10 ч" in digest_line(slow, 2)
+    assert "🕐 ~— ч" in order_card(unknown) and "⚡" not in order_card(unknown)
+    assert quick.assessment.quick and not slow.assessment.quick and not unknown.assessment.quick

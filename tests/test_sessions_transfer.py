@@ -448,6 +448,28 @@ async def test_send_uses_only_the_draft_written_for_this_user(tmp_path):
         await db.close()
 
 
+async def test_draft_written_with_another_offer_price_is_repriced_before_it_goes(tmp_path):
+    """Черновик писался, когда цена для отклика ставилась выше минимума диапазона. Перед отправкой
+    сумма в письме — та, что уйдёт в форму: заказчик не должен увидеть две разные."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.owner_id = 1
+        order = _order(budget_min=3000, budget_max=9000, currency="RUB")
+        await db.add_orders([order])
+        old = "Сделаю тестирование сервиса за пять дней. Цена — 3 800 ₽.\n\nКакой тип сервера?"
+        await db.save_proposal("kwork", "1", old, persona_key="")
+        stored, problem = await app.draft_for_send(order, 1)
+        assert problem is None and stored["text"] == old.replace("3 800", "3 000")
+        assert (await db.get_proposal("kwork", "1", ""))["text"] == stored["text"]  # и в базе тоже
+        fresh = old.replace("3 800", "3 000")
+        await db.save_proposal("kwork", "1", fresh, persona_key="")
+        stored, problem = await app.draft_for_send(order, 1)
+        assert stored["text"] == fresh  # письмо со своей ценой не трогают
+    finally:
+        await db.close()
+
+
 async def test_session_file_from_chat_is_installed_and_checked(tmp_path, monkeypatch):
     use_test_key(monkeypatch)
     monkeypatch.setattr(session_store, "SESSION_DIR", tmp_path / "sessions")
@@ -542,6 +564,10 @@ def test_setup_files_are_ready_to_hand_out(monkeypatch):
     ps1 = (ROOT / "SETUP-PC.ps1").read_bytes()
     assert ps1.startswith(b"\xef\xbb\xbf")  # BOM: иначе PowerShell читает русский текст неверно
     assert "Скачиваю проект".encode() in ps1 and b"\n" not in ps1.replace(b"\r\n", b"")
+    # Скачанная раньше копия обновляется при каждом запуске установщика — иначе правки бота
+    # не доезжают до компьютера, где вход уже делали; сам проект (с .git) он не трогает.
+    assert b'(Join-Path $Target ".git")' in ps1 and "обновляется при каждом запуске".encode() in ps1
+    assert b'[string]$Repo = "jheujfgbe/flbot-bot"' in ps1  # и у старой копии есть откуда качать
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     assert setup_repo_url() == "https://github.com/jheujfgbe/flbot-bot"
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/other")
@@ -625,6 +651,53 @@ def test_login_probe_reads_shared_cookies_without_a_tab():
     assert login.probe(FakeContext("https://work-zilla.com/"), "workzilla") is False
     assert login.probe(FakeContext("https://kwork.ru/captcha"), "kwork") is False  # непонятно — ждём дальше
     assert login.probe(FakeContext("https://kwork.ru/settings", pages=0), "kwork") is None
+    # вход на FL.ru виден и тогда, когда биржа открыла страницу профиля владельца
+    assert login.probe(FakeContext("https://www.fl.ru/users/vasya/portfolio/"), "flru") is True
+    assert login.probe(FakeContext("https://client.work-zilla.com/settings/notifications"), "workzilla")
+
+
+def test_login_tool_waits_till_the_exchange_confirms_the_login(monkeypatch):
+    """Программа входа сама замечает вход — закрытая страница перестала уводить на форму
+    входа, — и объясняет, почему не подтвердила, если этого не случилось."""
+
+    class Window:
+        def __init__(self, urls: list[str]) -> None:
+            self.urls = iter(urls)
+            self.pages = [object()]
+            self.request = self
+
+        def get(self, url: str, timeout: int):
+            return types.SimpleNamespace(url=next(self.urls))
+
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(login, "clock", lambda: now[0])
+    monkeypatch.setattr(login, "sleep", sleep)
+    monkeypatch.setattr(login, "enter_pressed", lambda: False)
+
+    form = "https://www.fl.ru/account/login/?return=%2F"
+    profile = "https://www.fl.ru/users/vasya/portfolio/"
+    outcome, last = login.wait_login(Window([form, form, profile]), "flru")
+    assert (outcome, last) == (login.IN, profile)
+    assert now[0] == 3 * login.STEP_SEC + 2  # вход заметен на третьей проверке
+
+    window = Window([])  # окно закрыли
+    window.pages = []
+    assert login.wait_login(window, "flru") == (login.CLOSED, "")
+
+    now[0] = 0.0
+    outcome, last = login.wait_login(Window([form] * 50), "flru", minutes=1)
+    assert (outcome, last) == (login.TIMEOUT, form) and now[0] == 60
+    assert "биржа всё это время показывала" in login._timeout_text("flru", form)
+    unknown = login._timeout_text("flru", "https://www.fl.ru/check/captcha/")
+    assert "captcha" in unknown and "нажми Enter" in unknown
+
+    monkeypatch.setattr(login, "enter_pressed", lambda: True)
+    now[0] = 0.0
+    assert login.wait_login(Window([form]), "flru") == (login.FORCED, form)  # человек подтвердил сам
 
 
 def test_login_tool_asks_for_telegram_id_and_exchange(monkeypatch):

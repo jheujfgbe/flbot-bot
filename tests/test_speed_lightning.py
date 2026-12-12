@@ -96,15 +96,18 @@ async def drained(app) -> None:
 # --- цена и срок в отклике ---
 
 
-def test_offer_price_sits_a_little_above_what_the_client_wants():
+def test_offer_price_never_exceeds_what_the_client_offers():
+    """Раньше цена стояла чуть выше минимума диапазона. Настоящие отклики (2026-12-12): заказчики
+    открыли 10 писем из 26, не наняли ни разу, а в четырёх из девяти цена была выше бюджета."""
+
     def price(low, high):
         order = Order(platform="kwork", external_id="1", title="Т", budget_min=low, budget_max=high)
         return order.offer_price
 
-    assert price(1000, 3000) == 1300  # +25 % к желаемому, округлено до сотен
-    assert price(5000, 10_000) == 6000  # 15 % диапазона, округлено до пятисот
-    assert price(10_000, 50_000) == 12_500
-    assert price(1000, 1100) == 1100  # выше потолка заказа не называем
+    assert price(1000, 3000) == 1000  # 3 800 ₽ на заказ за 3 000 больше не повторится
+    assert price(5000, 10_000) == 5000
+    assert price(10_000, 50_000) == 10_000
+    assert price(1000, 1100) == 1000
     assert price(5000, 5000) == 5000
     assert price(None, 2000) == 2000  # один бюджет — его и называем
     assert price(None, None) is None
@@ -117,7 +120,7 @@ def test_deadline_is_short_but_realistic():
     assert suggest_days(120) == DEADLINE_CHOICES[-1]  # крупнее, чем предлагает биржа, — самый длинный
     assert days_problem(None, 20) is None  # срок не назван — код поставит свой
     assert days_problem(5, 20) is None
-    assert days_problem(2, 20) == "срок 2 дн. нереален при оценке 20 ч — назови дольше"
+    assert days_problem(2, 20) == "срок 2 дн. нереален при оценке 20 ч — назови дольше, не меньше 5 дн."
     assert "не из списка" in days_problem(4, 2)  # у Kwork нет срока «4 дня»
     assert days_problem("soon", 2) is not None
 
@@ -599,7 +602,7 @@ async def test_the_very_first_reply_is_shown_before_it_goes(tmp_path, monkeypatc
         monkeypatch.setattr(bot_module, "prepare_offer", prepare)
         monkeypatch.setattr(bot_module, "submit_offer", submit)
         await app.cb_send(FakeCallback(1, "send:kwork:1"))
-        assert prepared == [(REPLY, 6000, 2)] and submitted == []  # снимок и подтверждение
+        assert prepared == [(REPLY, 5000, 2)] and submitted == []  # снимок и подтверждение; цена — бюджет
         await app.cb_send_go(FakeCallback(1, "sendgo:kwork:1"))
         assert submitted == [REPLY]
         assert (await app.stats.snapshot())["today"]["sent"] == 1

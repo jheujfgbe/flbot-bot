@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -132,8 +133,8 @@ KWORK = {
         "бот должен работать. Если бота для этого ещё нет, помогу его создать — там пара шагов."
     ),
     "volume": "1 бот",
-    "price": 2500,
-    "days": 3,
+    "price": 1500,  # первые кворки — недорогие и быстрые: заглушка проходит проверку «для старта»
+    "days": 1,
     "languages": ["Python"],
     "platforms": ["Telegram"],
     "cover_tag": "Чат-бот",
@@ -167,10 +168,10 @@ SAMPLE_WORK = {
         },
     ],
 }
-# Другие сюжеты того же бота — для «🔄 Другой вариант» и «✨ Сразу 3 кворка»: (название, что делает).
+# Другие сюжеты того же бота — для «🔄 Другой вариант» и «✨ Сразу 5 кворков»: (название, что делает).
 # В анкете тура python, боты и сайты (её рассказывают позже), поэтому все варианты — про ботов,
 # но с разными словами: проверка бракует кворк, слишком похожий названием на уже придуманные.
-# За тур один человек получает девять разных кворков — сюжетов должно хватить на всех.
+# За тур один человек получает больше десяти разных кворков — сюжетов должно хватить на всех.
 KWORK_THEMES = (
     ("Создам бота с напоминаниями о встречах", "напоминает о встрече, уроке или приёме"),
     ("Напишу бота для опросов и голосований", "проводит опросы: задаёт вопросы и считает голоса"),
@@ -182,6 +183,9 @@ KWORK_THEMES = (
     ("Настрою бота приёма оплат и чеков", "принимает оплату и присылает чек"),
     ("Соберу бота регистрации гостей на мероприятие", "записывает гостей на мероприятие и выдаёт билет"),
     ("Разработаю бота отчётов по продажам за неделю", "собирает продажи за неделю и присылает отчёт"),
+    ("Сделаю бота записи на консультацию", "показывает свободные часы и записывает на консультацию"),
+    ("Напишу бота ежедневника с задачами", "хранит задачи и напоминает о них в срок"),
+    ("Соберу бота анонимных отзывов для команды", "принимает анонимные отзывы и собирает их в список"),
 )
 
 
@@ -928,9 +932,9 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             ):
                 if piece not in said:
                     bug("кворки", "после «Придумать» нет кусочка карточки", piece)
-            if "Заказчику 2 500 ₽" not in said or "Заказчику 3 000 ₽" not in said:
+            if "Заказчику 1 500 ₽" not in said or "Заказчику 2 000 ₽" not in said:
                 bug("кворки", "кнопка цены не сменила цену на карточке кворка")
-            if "срок: 4 дня" not in said:
+            if "срок: 2 дня" not in said:
                 bug("кворки", "кнопка срока не сменила срок на карточке кворка")
             weak = next((text for text in report.said if "⚠️ Модель не исправила" in text), "")
             if weak:
@@ -1003,7 +1007,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         if not scenario.inside and scenario.paid and "9 000 ₽" not in joined:
             bug("доступ", "человеку без доступа не показана цена подписки")
         if scenario.inside and (
-            "сделаю их сам" not in joined or "Готово: 3 кворка ждут решения" not in joined
+            "сделаю их сам" not in joined or "Готово: 5 кворков ждут решения" not in joined
         ):
             bug("кворки", "кворков на Kwork нет — а бот их сам не сделал")
         if scenario.actor == EXPIRED and "Подписка закончилась" not in joined:
@@ -1067,11 +1071,20 @@ def self_check() -> list[str]:
 
 
 def run_tests() -> list[str]:
-    """ruff и pytest; возвращается список найденных проблем (пустой — всё зелёное)."""
+    """ruff и pytest; возвращается список найденных проблем (пустой — всё зелёное).
+
+    Тур в наборе тестов пропускается (FLBOT_QA): сразу после этой стадии `probes.qa` гоняет
+    его сам по всем ролям — второго прогона в тех же минутах не нужно.
+    """
     problems = []
-    for name, command in (
-        ("ruff", [sys.executable, "-m", "ruff", "check", "flbot", "tests", "probes", "--output-format", "concise"]),  # noqa: E501
-        ("pytest", [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"]),
+    environment = {**os.environ, "FLBOT_QA": "1"}
+    for name, command, limit in (
+        (
+            "ruff",
+            [sys.executable, "-m", "ruff", "check", "flbot", "tests", "probes", "--output-format", "concise"],  # noqa: E501
+            120,
+        ),
+        ("pytest", [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"], 1500),
     ):
         started = time.monotonic()
         try:
@@ -1082,7 +1095,8 @@ def run_tests() -> list[str]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=900,
+                env=environment,
+                timeout=limit,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             problems.append(f"{name} не запустился: {exc}")
