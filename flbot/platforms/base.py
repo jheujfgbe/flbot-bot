@@ -17,6 +17,12 @@ class PlatformError(Exception):
     """Биржа не отдала заказы: сеть, капча, изменившаяся разметка."""
 
 
+class NoSession(PlatformError):
+    """Входа на биржу у этого аккаунта нет вовсе — не сбой: читать нечем, тревожить не о чем.
+
+    Биржа лишь изредка проверяет, не появился ли вход, и пишет об этом в строку статуса."""
+
+
 class PlatformAdapter(ABC):
     id: ClassVar[str]
     title: ClassVar[str]

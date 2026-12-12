@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
+
 from flbot.models import Order
-from flbot.platforms.base import PlatformAdapter
+from flbot.platforms.base import NoSession, PlatformAdapter, PlatformError
 from flbot.platforms.flru import FlruAdapter
 from flbot.platforms.freelancercom import FreelancerAdapter
-from flbot.platforms.http_utils import HttpClient
+from flbot.platforms.http_utils import FetchError, HttpClient
 from flbot.platforms.kwork import KworkAdapter
 from flbot.platforms.mql5 import Mql5Adapter
 from flbot.platforms.tg_channels import TelegramChannelsAdapter
@@ -22,6 +25,23 @@ from flbot.platforms.zelenka import ZelenkaAdapter
 log = logging.getLogger(__name__)
 
 MAX_BACKOFF = timedelta(minutes=60)
+NO_SESSION_RETRY = timedelta(minutes=30)  # входа на биржу нет — раз в полчаса: не появился ли
+_HTTP_CODE = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def failure_of(result: BaseException) -> str:
+    """Что писать в журнал о падении биржи. Журнал публичный: слова PlatformError — наши
+    собственные, без адресов и cookie; чужая ошибка — только класс, у HTTP-ответа — ещё код:
+    по одному «FetchError» не понять, то ли биржа не отдала ленту, то ли сеть пропала."""
+    if isinstance(result, PlatformError):
+        return str(result)[:160]
+    code = None
+    if isinstance(result, FetchError):
+        found = _HTTP_CODE.search(str(result))
+        code = found.group(1) if found else None
+    elif isinstance(result, httpx.HTTPStatusError):
+        code = str(result.response.status_code)
+    return f"{type(result).__name__} HTTP {code}" if code else type(result).__name__
 
 
 @dataclass
@@ -30,6 +50,7 @@ class PlatformStatus:
     failures: int = 0
     retry_at: datetime | None = None
     error: str | None = None
+    missing: str | None = None  # входа на биржу нет вовсе: не ошибка, только пояснение в строке
     last_count: int | None = None
     last_ok: datetime | None = None  # когда биржу в последний раз удалось прочитать
     prev_ok: datetime | None = None  # когда — в предыдущий раз: заказ, замеченный сейчас, не старше
@@ -41,6 +62,8 @@ class PlatformStatus:
         title = self.adapter.title
         if self.last_count == 0 and isinstance(self.adapter, TelegramChannelsAdapter):
             return f"· {title}: каналы не заданы (telegram_channels в config/settings.yaml)"
+        if self.missing:
+            return f"· {title}: {self.missing}"
         if self.retry_at is not None and self.retry_at > now:
             wait = self.retry_at - now
             minutes = max(1, int(wait.total_seconds() // 60))
@@ -113,17 +136,23 @@ class Registry:
         orders: list[Order] = []
         self.fetched = set()
         for status, result in zip(active, results, strict=True):
-            if isinstance(result, BaseException):
-                # В журнале — только название: текст ошибки уходит человеку в статус, а журнал
-                # открыт всем, и в тексте могут быть адреса запросов биржи.
-                log.warning("%s не прочиталась: %s", status.adapter.title, type(result).__name__)
+            if isinstance(result, NoSession):
+                # Входа на биржу нет вовсе — не сбой: без журнала и тревоги, только строка статуса.
+                status.failures = 0
+                status.retry_at = now + NO_SESSION_RETRY
+                status.error = None
+                status.missing = str(result)[:200]
+            elif isinstance(result, BaseException):
+                log.warning("%s не прочиталась: %s", status.adapter.title, failure_of(result))
                 status.failures += 1
                 status.error = str(result)[:200]
+                status.missing = None
                 status.retry_at = now + min(timedelta(minutes=5 * 2 ** (status.failures - 1)), MAX_BACKOFF)
             else:
                 status.failures = 0
                 status.retry_at = None
                 status.error = None
+                status.missing = None
                 status.last_count = len(result)
                 status.prev_ok, status.last_ok = status.last_ok, now
                 self.fetched.add(status.adapter.id)

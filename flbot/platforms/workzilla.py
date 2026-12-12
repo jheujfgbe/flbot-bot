@@ -26,8 +26,8 @@ from typing import ClassVar
 
 from flbot.models import Order
 from flbot.platforms import session_store
-from flbot.platforms.base import PlatformAdapter, PlatformError
-from flbot.platforms.browser import HOWTO, ON_WINDOWS, SCREENSHOTS
+from flbot.platforms.base import NoSession, PlatformAdapter, PlatformError
+from flbot.platforms.browser import ON_WINDOWS, SCREENSHOTS
 from flbot.platforms.browser_launch import launch_profile_viewport, session_window
 from flbot.platforms.http_utils import HttpClient
 
@@ -186,7 +186,8 @@ class WorkzillaAdapter(PlatformAdapter):
                 yield context
             return
         if not ON_WINDOWS:
-            raise PlatformError(f"входа нет — лента заданий видна только вошедшим: {HOWTO}")
+            # Входа на биржу этому аккаунту не передавали: это не сбой — читать нечем.
+            raise NoSession("входа нет — лента заданий видна только вошедшим")
         context = launch_profile_viewport(playwright, self.profile_dir)
         try:
             yield context
@@ -216,7 +217,9 @@ class WorkzillaAdapter(PlatformAdapter):
                         return rows, shown
                 if shown:
                     return [], shown
-                shot = SCREENSHOTS / f"workzilla-unparsed-{int(time.time())}.png"
+                # Имя снимка постоянное: текст ошибки не меняется от раза к разу, и владелец
+                # получает одну тревогу на запуск, а не по одной в час.
+                shot = SCREENSHOTS / "workzilla-unparsed.png"
                 SCREENSHOTS.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(shot), full_page=True)
                 raise PlatformError(

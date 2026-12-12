@@ -5,18 +5,21 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from flbot.core.pipeline import PLATFORM_TITLES, Processed, Verdict, order_card
 from flbot.platforms import workzilla
-from flbot.platforms.base import PlatformError
-from flbot.platforms.http_utils import HttpClient
-from flbot.platforms.registry import PlatformStatus, Registry
+from flbot.platforms.base import NoSession, PlatformError
+from flbot.platforms.http_utils import FetchError, HttpClient
+from flbot.platforms.registry import NO_SESSION_RETRY, PlatformStatus, Registry, failure_of
 from flbot.platforms.workzilla import SHOWCASE, SHOWCASE_NOTE, SIMPLE, WorkzillaAdapter, parse_card
+
+NO_LOGIN = "входа нет — лента заданий видна только вошедшим"
 
 # Страница заданий как её рисует биржа без подписки: карточка — кнопка без ссылки, заказ —
 # в React над ней. Названия выдуманные, номера — из головы.
@@ -212,15 +215,27 @@ async def test_orders_with_links_are_brought_even_beside_a_showcase(tmp_path, mo
 async def test_page_without_orders_says_so_with_a_screenshot(tmp_path, monkeypatch):
     page = FakePage({SHOWCASE: [], SIMPLE: []})
     adapter = _fake_adapter(page, tmp_path, monkeypatch)
-    with pytest.raises(PlatformError, match="заданий на странице не нашлось.*снимок: workzilla-unparsed-"):
+    with pytest.raises(PlatformError, match="заданий на странице не нашлось.*снимок: workzilla-unparsed.png"):
         await adapter.fetch_orders()
     assert page.visited == [SHOWCASE, SIMPLE]
-    assert len(page.shots) == 1 and Path(page.shots[0]).name.startswith("workzilla-unparsed-")
+    # имя снимка постоянное: текст ошибки от раза к разу тот же — одна тревога на запуск
+    assert page.shots and Path(page.shots[0]).name == "workzilla-unparsed.png"
     # второй адрес ждём меньше: первый уже показал, что вход жив; на обоих ждали до конца
     assert [workzilla.wait_budget(0), workzilla.wait_budget(1)] == [600, 300]
     assert page.now == pytest.approx(1.5)  # на обоих ждали до конца; срок округляется вверх до паузы
     assert page.reads == [SHOWCASE] * 3 + [SIMPLE] * 2
     assert adapter.remark == ""
+
+
+async def test_no_login_at_all_is_not_a_failure(tmp_path, monkeypatch):
+    """Платному боту вход на Workzilla не передавали: читать нечего, но это не сбой — без пауз
+    и без инструкции «как войти» в каждой строке статуса."""
+    monkeypatch.setattr(workzilla, "ON_WINDOWS", False)
+    monkeypatch.setattr(workzilla.session_store, "read", lambda *_args: None)
+    adapter = WorkzillaAdapter(HttpClient(), tmp_path / "profile")
+    with pytest.raises(NoSession, match="^входа нет — лента заданий видна только вошедшим$") as caught:
+        await adapter.fetch_orders()
+    assert isinstance(caught.value, PlatformError)
 
 
 async def test_away_to_login_is_reported_at_once(tmp_path, monkeypatch):
@@ -295,9 +310,59 @@ def test_status_line_explains_a_showcase():
     assert "— " not in PlatformStatus(SimpleNamespace(title="Kwork"), last_count=3).line(now)
 
 
+def test_the_log_names_a_failure_without_its_secrets():
+    """Журнал открыт всем: чужая ошибка — только класс (в её тексте бывает адрес с ключом),
+    у HTTP-ответа — ещё код, а слова PlatformError — наши собственные, идут целиком."""
+    request = httpx.Request("GET", "https://example.test/rss")
+    response = httpx.Response(403, request=request)
+    http_error = httpx.HTTPStatusError(
+        "403 — https://example.test/rss?key=секрет", request=request, response=response
+    )
+    assert failure_of(http_error) == "HTTPStatusError HTTP 403"
+    # «HTTP 403 — адрес ленты»: адрес не показываем, код — показываем
+    refused = FetchError("HTTP 403 — https://example.test/rss?key=секрет")
+    assert failure_of(refused) == "FetchError HTTP 403"
+    assert failure_of(FetchError("ReadTimeout — https://example.test/rss")) == "FetchError"
+    assert failure_of(OSError("секрет в адресе запроса")) == "OSError"
+    words = "Kwork: каталог не загрузился (категория 14, стр. 1: TimeoutError)"
+    assert failure_of(PlatformError(words)) == words
+    assert failure_of(PlatformError("а" * 300)) == "а" * 160
+
+
+async def test_no_login_at_all_is_quiet(tmp_path, monkeypatch, caplog):
+    """Платному боту вход на Workzilla никто не передавал. Это не сбой: в журнале — ни строки,
+    в статусе — спокойная строка вместо «паузы после ошибки», а раз в полчаса биржа
+    проверяет, не появился ли вход. Появился — строка становится обычной."""
+    monkeypatch.setattr(workzilla, "ON_WINDOWS", False)  # на сервере профиля компьютера нет
+    monkeypatch.setattr(workzilla.session_store, "read", lambda *_args: None)
+    registry = Registry(HttpClient(), workzilla_profile=tmp_path / "profile")
+    for status in registry.statuses.values():  # прочие биржи в тесте молчат — без сети
+        if status is not registry.statuses["workzilla"]:
+            monkeypatch.setattr(status.adapter, "fetch_orders", empty_fetch)
+    with caplog.at_level(logging.WARNING, logger="flbot.platforms.registry"):
+        assert await registry.fetch_orders() == []
+    assert "Workzilla" not in caplog.text
+    status = registry.statuses["workzilla"]
+    assert (status.error, status.failures, status.missing) == (None, 0, NO_LOGIN)
+    now = datetime.now(UTC)
+    assert status.line(now) == f"· Workzilla: {NO_LOGIN}"
+    assert not status.available(now) and status.available(now + NO_SESSION_RETRY)
+
+    monkeypatch.setattr(workzilla, "ON_WINDOWS", True)  # вход появился
+    monkeypatch.setattr(WorkzillaAdapter, "fetch_orders", lambda _self: orders_fetch())
+    status.retry_at = now - timedelta(seconds=1)  # …и прошла пауза, через которую биржа проверяется
+    assert len(await registry.fetch_orders()) == 2
+    assert (status.error, status.missing) == (None, None)
+    assert status.line(now) == "· Workzilla: 2 заказов"
+
+
+async def orders_fetch():
+    return [SimpleNamespace(), SimpleNamespace()]
+
+
 async def test_a_failed_exchange_leaves_a_trace_without_its_words(tmp_path, monkeypatch, caplog):
-    """Почему биржа замолчала, видно в журнале — но только названием ошибки: текст уходит
-    человеку в статус, а журнал открыт всем."""
+    """Почему биржа замолчала, видно в журнале — но без её текста: он уходит человеку
+    в статус, а журнал открыт всем."""
     registry = Registry(HttpClient(), workzilla_profile=tmp_path / "profile")
     for status in registry.statuses.values():  # прочие биржи в тесте молчат — без сети
         monkeypatch.setattr(status.adapter, "fetch_orders", empty_fetch)
