@@ -65,8 +65,8 @@ def _token() -> str:
     raise RuntimeError("в .env нет TELEGRAM_BOT_TOKEN")
 
 
-def live_session() -> dict | None:
-    """Вход владельца на Kwork из сохранения сервера — в памяти, без копий на диске.
+def live_session(platform: str = "kwork") -> dict | None:
+    """Вход владельца на биржу из сохранения сервера — в памяти, без копий на диске.
 
     Только владельца: в состоянии лежат и входы других людей, пользующихся ботом, — их аккаунт
     бот открывает лишь для их собственных дел, а не для проб хозяина.
@@ -82,11 +82,12 @@ def live_session() -> dict | None:
     ).stdout
     owner = ""
     files: dict[str, bytes] = {}
+    folder_prefix = f"data/sessions/{platform}-"
     with tarfile.open(fileobj=io.BytesIO(vault.unseal(packed, token)), mode="r:gz") as archive:
         for member in archive.getmembers():
             name = member.name.rsplit("/", 1)[-1]
-            if member.name.startswith("data/sessions/kwork-") and name.endswith(".flbot"):
-                who = name.removesuffix(".flbot").removeprefix("kwork-")
+            if member.name.startswith(folder_prefix) and name.endswith(".flbot"):
+                who = name.removesuffix(".flbot").removeprefix(f"{platform}-")
                 files[who] = archive.extractfile(member).read()
             elif member.name == "data/flbot.db":
                 with tempfile.TemporaryDirectory(prefix="flbot-owner-") as folder:

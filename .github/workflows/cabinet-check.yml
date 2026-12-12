@@ -1,15 +1,19 @@
 name: cabinet-check
 
-# Диагностика вручную: чем Kwork отвечает чтению кабинета с сервера (защита биржи иначе
-# встречает облачный адрес, чем домашний). Ничего не отправляет и состояние не сохраняет:
-# восстанавливает зашифрованный архив, читает «Мои отклики» и «Чат» входом владельца и
-# печатает диагноз. Запуск — кнопка Run workflow.
+# Диагностика вручную: чем биржи отвечают чтению с сервера (защита биржи иначе встречает
+# облачный адрес, чем домашний). Ничего не отправляет и состояние не сохраняет: восстанавливает
+# зашифрованный архив, читает «Мои отклики» и «Чат» входом владельца и печатает диагноз; по
+# флажку workzilla — вместо кабинета Kwork страницу заданий Workzilla. Запуск — кнопка Run workflow.
 
 on:
   workflow_dispatch:
     inputs:
       load:
         description: "Заодно читать кабинет под одновременным обходом каталога — как в работающем боте"
+        type: boolean
+        default: false
+      workzilla:
+        description: "Только Workzilla: чем серверу отвечает страница заданий (Kwork не читается)"
         type: boolean
         default: false
 
@@ -43,4 +47,4 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LOAD: ${{ inputs.load }}
-        run: python -m probes.server_cabinet ${{ inputs.load == true && '--load' || '' }}
+        run: python -m probes.server_cabinet ${{ inputs.load == true && '--load' || '' }} ${{ inputs.workzilla == true && '--workzilla' || '' }}
