@@ -1,13 +1,18 @@
-"""Workzilla — биржа заказов: лента заданий и кабинет исполнителя видны только вошедшим.
+"""Workzilla — биржа заказов за платной подпиской исполнителя.
 
 Кабинет — на поддомене client.work-zilla.com: адрес на workzilla.com уводит на рекламную
 главную, где заданий нет. Чтение идёт с входом владельца из файла сессии (программа входа →
-файл в чат бота), а пока файла нет — через профиль браузера на компьютере.
+файл в чат бота, или вход с телефона), а пока файла нет — через профиль браузера на компьютере.
 
-Разметку кабинета я видел только снаружи, без входа: адаптер ищет на странице ссылки на
-задания и снимает текст вокруг каждой — заголовок, описание, цену. Ни одной ссылки не нашёл —
-делает снимок и отключается с понятной ошибкой: по снимку разметку подстроят после первого
-входа.
+Аккаунт без подписки видит не список заданий, а витрину: «Сейчас размещено N заданий» и
+карточки-примеры. Карточка — кнопка без ссылки: нажатие листает к покупке подписки, своего
+адреса у задания нет; отклик и чат с заказчиком тоже закрыты. Такие задания бот в список
+не приносит — откликнуться по ним нельзя, — а пишет причину в строку статуса и раз в
+полчаса смотрит, не появилась ли подписка. С подпиской страница становится обычным списком
+со ссылками на задания — вот их адаптер и читает.
+
+Карточки витрины узнают по данным заказа, которые React держит над карточкой: так витрина
+отличается и от пустой страницы, и от разметки, которую биржа поменяла.
 """
 
 from __future__ import annotations
@@ -16,7 +21,6 @@ import asyncio
 import re
 import time
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
@@ -28,12 +32,54 @@ from flbot.platforms.browser_launch import launch_profile_viewport, session_wind
 from flbot.platforms.http_utils import HttpClient
 
 CABINET = "https://client.work-zilla.com"
-FEED_URLS = (f"{CABINET}/freelancer", f"{CABINET}/")  # страница исполнителя; запас — главная кабинета
+SHOWCASE = f"{CABINET}/freelancer"  # страница заданий: без подписки — витрина
+SIMPLE = f"{CABINET}/simple-orders"  # «Без подписки»: недорогие задания, если биржа их открывает
+FEED_URLS = (SHOWCASE, SIMPLE)
 LOGIN_PART = "/account/login"  # сюда уводит каждого, кто ещё не вошёл
 TASK_LINK = re.compile(r"/(?:order|task)s?/(\d+)")  # ссылка на задание в кабинете
+PAGE_WAIT_MS = 20_000  # сколько ждать задания на первой странице: она собирается скриптом
+POLL_MS = 500  # пауза между чтениями, пока страница не покажет задания
+RECHECK_MS = 1_000  # пауза перед повторным чтением списка: карточки могли ещё подгрузиться
+SHOWCASE_NOTE = (
+    "без платной подписки биржи откликнуться нельзя: сейчас на витрине {count} заданий, "
+    "а отклик и чат с заказчиком открывает только подписка — оформишь, заказы пойдут сами"
+)
+SHOWCASE_AGAIN_SEC = 30 * 60  # подписку не покупали — страницу не перечитываем каждый круг
+CLOCK = time.monotonic  # часы адаптера: тесты их переводят
+
+
+def wait_budget(place: int) -> int:
+    """Сколько миллисекунд ждать задания на странице по счёту: первая открывается дольше всех,
+    на остальных хватает половины — вход на ней уже подтвердился."""
+    return PAGE_WAIT_MS if place == 0 else PAGE_WAIT_MS // 2
+
 _JS_EXTRACT = r"""
 () => {
     const text = (el) => el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+    const orderOf = (card) => {
+        // Заказ лежит в React над карточкой: поднимаемся, пока в свойствах не появится order
+        const key = Object.keys(card).find((name) => name.startsWith('__reactFiber$'));
+        let fiber = key ? card[key] : null;
+        for (let i = 0; fiber && i < 12; i++, fiber = fiber.return) {
+            const props = fiber.memoizedProps;
+            if (props && typeof props === 'object' && props.order && typeof props.order === 'object') {
+                return props.order;
+            }
+        }
+        return null;
+    };
+    const cards = [];
+    const seen = new Set();
+    for (const card of Array.from(document.querySelectorAll('.subscription-landing-open-order'))
+            .slice(0, 80)) {
+        const order = orderOf(card);
+        const id = order ? String(order.id || '') : '';
+        if (id && !seen.has(id)) {
+            seen.add(id);
+            cards.push({id});
+        }
+    }
+    if (cards.length) return cards;
     const price = (box) => {
         const own = box.querySelector(
             "[class*='price'], [class*='cost'], [class*='budget'], [class*='amount']");
@@ -44,11 +90,11 @@ _JS_EXTRACT = r"""
     const links = Array.from(document.querySelectorAll('a[href]'))
         .filter(a => /\/(?:order|task)s?\/\d+/.test(a.getAttribute('href') || ''));
     const rows = [];
-    const seen = new Set();
+    const used = new Set();
     for (const a of links.slice(0, 80)) {
         const href = a.getAttribute('href');
-        if (seen.has(href)) continue;
-        seen.add(href);
+        if (used.has(href)) continue;
+        used.add(href);
         let box = a;  // поднимаемся, пока вокруг ссылки не появится цена или длинный текст
         for (let i = 0; i < 8 && box.parentElement; i++) {
             box = box.parentElement;
@@ -82,19 +128,21 @@ def parse_card(row: dict) -> Order | None:
     title = (row.get("title") or "").strip()
     if not match or not title:
         return None
+    budget = _amount(row.get("price"))
     return Order(
         platform=WorkzillaAdapter.id,
         external_id=match.group(1),
         title=title[:200],
         description=(row.get("description") or "").strip(),
         url=href if href.startswith("http") else f"{CABINET}{href}",
-        budget_min=_amount(row.get("price")),
-        budget_max=_amount(row.get("price")),
-        currency="RUB" if _amount(row.get("price")) else None,
+        budget_min=budget,
+        budget_max=budget,
+        currency="RUB" if budget is not None else None,
         category=(row.get("category") or "")[:60],
-        published_at=datetime.now(UTC),
-        # На Workzilla отклик платный (подписка), но фильтр «только бесплатные» пропускает None:
-        # решает владелец — если отклики не нужны, выключи биржу в filters.platforms.
+        # Даты публикации у списка нет: заказы стоят по времени, когда бот их увидел.
+        published_at=None,
+        # Ссылка на задание — значит, страница не витрина и подписка у аккаунта, скорее всего, есть:
+        # платен ли теперь отклик, решает владелец фильтром «только бесплатные отклики».
         free_to_reply=None,
     )
 
@@ -108,11 +156,21 @@ class WorkzillaAdapter(PlatformAdapter):
         self.profile_dir = profile_dir
         self.token = token  # им открываются файлы сессий пользователей
         self.owner_id: int | None = None  # чьим входом читается лента: только владельца бота
+        self.remark = ""  # пояснение к строке статуса: почему биржа не приносит заказы
+        self._showcase_seen = 0.0  # когда в последний раз видели витрину (monotonic)
 
     async def fetch_orders(self) -> list[Order]:
-        rows = await asyncio.to_thread(self._fetch_sync)
-        orders = [parse_card(row) for row in rows]
-        return [order for order in orders if order is not None]
+        if self.remark and CLOCK() - self._showcase_seen < SHOWCASE_AGAIN_SEC:
+            return []  # без подписки страница та же — биржу лишний раз не открываем
+        rows, shown = await asyncio.to_thread(self._fetch_sync)
+        if not rows and shown:
+            # Витрина: задания на ней показывают всем, а откликнуться можно только по подписке.
+            self._showcase_seen = CLOCK()
+            self.remark = SHOWCASE_NOTE.format(count=shown)
+            return []
+        self.remark = ""
+        parsed = [parse_card(row) for row in rows]
+        return [order for order in parsed if order is not None]
 
     @contextmanager
     def _context(self, playwright):
@@ -135,28 +193,54 @@ class WorkzillaAdapter(PlatformAdapter):
         finally:
             context.close()
 
-    def _fetch_sync(self) -> list[dict]:
+    def _fetch_sync(self) -> tuple[list[dict], int]:
+        """(строки заданий, сколько заданий на витрине). Витринные карточки — не задания:
+        отклик по ним закрыт, поэтому они только считаются."""
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as playwright, self._context(playwright) as context:
             page = context.new_page()
             try:
-                for url in FEED_URLS:
+                shown = 0
+                for place, url in enumerate(FEED_URLS):
                     page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                    page.wait_for_timeout(5_000)
                     if LOGIN_PART in page.url:
                         raise PlatformError("входа нет — лента заданий видна только вошедшим")
-                    rows = page.evaluate(_JS_EXTRACT)
+                    rows = self._rows(page, wait_budget(place))
+                    if LOGIN_PART in page.url:  # биржа могла увести на вход скриптом, не сразу
+                        raise PlatformError("входа нет — лента заданий видна только вошедшим")
+                    if any("id" in row for row in rows):
+                        shown = max(shown, len(rows))
+                        continue  # витрина: смотрим следующий адрес
                     if rows:
-                        return rows
+                        return rows, shown
+                if shown:
+                    return [], shown
                 shot = SCREENSHOTS / f"workzilla-unparsed-{int(time.time())}.png"
                 SCREENSHOTS.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(shot), full_page=True)
                 raise PlatformError(
                     f"кабинет открылся, но заданий на странице не нашлось (снимок: {shot.name}) — "
-                    "разметку ленты подстрою по снимку после первого входа"
+                    "похоже, биржа поменяла страницу заданий"
                 )
             except PlatformError:
                 raise
             except Exception as exc:  # noqa: BLE001 — наверх один тип ошибки
                 raise PlatformError(f"страница не открылась ({exc.__class__.__name__})") from exc
+
+    def _rows(self, page, wait_ms: int) -> list[dict]:
+        """Строки заданий. Страница собирается скриптом, и данные биржи приходят позже
+        разметки: перечитываем, пока задания не найдутся или не выйдет срок. Нашли — ещё раз
+        через секунду: список мог успеть вырасти."""
+        deadline = CLOCK() + wait_ms / 1000
+        rows = page.evaluate(_JS_EXTRACT)
+        while not rows and LOGIN_PART not in page.url and CLOCK() < deadline:
+            page.wait_for_timeout(POLL_MS)
+            rows = page.evaluate(_JS_EXTRACT)
+        if rows:
+            page.wait_for_timeout(RECHECK_MS)
+            fresh = page.evaluate(_JS_EXTRACT)
+            if len(fresh) >= len(rows):
+                rows = fresh
+        return rows
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,8 @@ from flbot.platforms.mql5 import Mql5Adapter
 from flbot.platforms.tg_channels import TelegramChannelsAdapter
 from flbot.platforms.workzilla import WorkzillaAdapter
 from flbot.platforms.zelenka import ZelenkaAdapter
+
+log = logging.getLogger(__name__)
 
 MAX_BACKOFF = timedelta(minutes=60)
 
@@ -43,7 +46,9 @@ class PlatformStatus:
             minutes = max(1, int(wait.total_seconds() // 60))
             return f"· {title}: пауза на {minutes} мин после ошибки — {self.error}"
         count = f"{self.last_count} заказов" if self.last_count is not None else "ещё не опрашивалась"
-        return f"· {title}: {count}"
+        # пояснение биржи: почему заказов много, а в списке их нет
+        remark = getattr(self.adapter, "remark", "")
+        return f"· {title}: {count} — {remark}" if remark else f"· {title}: {count}"
 
 
 class Registry:
@@ -109,6 +114,9 @@ class Registry:
         self.fetched = set()
         for status, result in zip(active, results, strict=True):
             if isinstance(result, BaseException):
+                # В журнале — только название: текст ошибки уходит человеку в статус, а журнал
+                # открыт всем, и в тексте могут быть адреса запросов биржи.
+                log.warning("%s не прочиталась: %s", status.adapter.title, type(result).__name__)
                 status.failures += 1
                 status.error = str(result)[:200]
                 status.retry_at = now + min(timedelta(minutes=5 * 2 ** (status.failures - 1)), MAX_BACKOFF)

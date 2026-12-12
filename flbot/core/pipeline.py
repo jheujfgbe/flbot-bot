@@ -20,6 +20,8 @@ PLATFORM_TITLES = {
     "kwork": "Kwork",
     "mql5": "MQL5",
     "freelancer": "Freelancer.com",
+    "workzilla": "Workzilla",
+    "zelenka": "Zelenka.work",
 }
 DRAFT_PREVIEW = 1500  # знаков черновика в карточке: длиннее Telegram не примет
 DESCRIPTION_PREVIEW = 1200  # знаков текста заказа в полной карточке

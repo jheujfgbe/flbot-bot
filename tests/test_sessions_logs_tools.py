@@ -145,29 +145,6 @@ def test_every_platform_can_be_logged_into():
         assert info["login_url_part"] not in info["private_url"]
 
 
-def test_workzilla_card_parses_and_holds_free_reply():
-    from flbot.platforms.workzilla import parse_card
-
-    order = parse_card(
-        {
-            "href": "/task/12345",
-            "title": "Настроить рекламную кампанию",
-            "description": "Нужен специалист по Яндекс Директ",
-            "price": "1 500 ₽",
-            "category": "Реклама",
-        }
-    )
-    assert order is not None
-    assert order.external_id == "12345"
-    assert order.budget_min == 1500
-    assert order.url == "https://client.work-zilla.com/task/12345"  # ссылка в кабинете — относительная
-    assert order.free_to_reply is None  # решает фильтр «только бесплатные отклики»
-    assert parse_card({"href": "/tasks", "title": "не задача"}) is None
-    assert parse_card({"href": "/order/98765", "title": ""}) is None  # без заголовка карточка не считается
-    absolute = parse_card({"href": "https://client.work-zilla.com/order/98765", "title": "Собрать таблицу"})
-    assert absolute is not None and absolute.external_id == "98765"
-
-
 def test_unknown_platform_is_rejected_before_browser_opens():
     sessions = Sessions()
     try:
