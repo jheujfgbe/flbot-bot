@@ -522,3 +522,62 @@ async def test_second_press_while_kworks_are_being_made_starts_no_second_batch(t
     assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # одна партия, а не две вперемешку
     await app.cb_market(Click(1, "kw:batch"))  # партия кончилась — кнопка снова делает кворки
     assert len(await db.kv_get("kwork_drafts:1", {})) == 10
+
+
+# --- сразу пять примеров ---
+
+
+async def test_batch_button_draws_five_samples(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch, [SAMPLE] * 5)
+    note = Note(1, "🛒 Кворки")
+    await app.cmd_kworks(note)
+    assert "pf:batch" in callbacks(note.sheets[0]) and "Сразу 5 примеров" in note.answers[0]
+
+    await app.cb_market(Click(1, "pf:batch"))
+    assert len(await db.kv_get("pf_drafts:1", {})) == 5 and engine.calls == 5
+    assert app.bot.sent[0] == bot_module.SAMPLES_GOING
+    assert "5 примеров ждут решения" in app.bot.sent[-1] and "✅ Сохранить" in app.bot.sent[-1]
+    assert len(app.bot.photos) >= 10  # у каждого примера — свои кадры в чате
+
+
+async def test_samples_batch_stops_at_the_first_model_failure(tmp_path, monkeypatch):
+    quick_waits(monkeypatch)
+    app, db, _engine = await market_app(tmp_path, monkeypatch, [SAMPLE, EngineBusy("перегрузка")])
+    await app.cb_market(Click(1, "pf:batch"))
+    assert len(await db.kv_get("pf_drafts:1", {})) == 1  # первый успел, второго модель так и не дала
+    assert "Модель сейчас перегружена" in app.bot.sent[-2] and "1 пример ждёт решения" in app.bot.sent[-1]
+
+
+async def test_samples_batch_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    await save_persona(db, 1, Persona())
+    await app.cb_market(Click(1, "pf:batch"))
+    assert engine.calls == 0 and "Сначала заполни анкету" in app.bot.sent[-1]
+    assert not await db.kv_get("pf_drafts:1", {})
+
+
+async def test_second_press_while_samples_are_being_drawn_starts_no_second_batch(tmp_path, monkeypatch):
+    class Slow(Scripted):
+        """Модель отвечает, только когда разрешат, — как настоящая: партия занимает пару минут."""
+
+        def __init__(self) -> None:
+            super().__init__([SAMPLE] * 5)
+            self.gate = asyncio.Event()
+
+        async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+            await self.gate.wait()
+            return await super().complete(system, user, timeout_sec=timeout_sec)
+
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    engine = Slow()
+    app.pipeline.chain.engines = [engine]
+    first = asyncio.create_task(app.cb_market(Click(1, "pf:batch")))
+    await asyncio.sleep(0.05)
+    again = Click(1, "pf:batch")
+    await app.cb_market(again)
+    assert "Уже рисую пять примеров" in again.answers[0]
+    assert app.bot.sent == [bot_module.SAMPLES_GOING]
+
+    engine.gate.set()
+    await first
+    assert len(await db.kv_get("pf_drafts:1", {})) == 5  # одна партия, а не две вперемешку

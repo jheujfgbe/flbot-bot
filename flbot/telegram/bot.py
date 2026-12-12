@@ -255,6 +255,10 @@ KWORKS_GOING = (
 KWORKS_BY_BUTTON = (
     "Придумываю пять кворков по твоей анкете — у каждого своя идея и своя обложка. Это несколько минут."
 )
+SAMPLE_BATCH = 5  # сколько примеров работ бот рисует сам за раз — «🖼 Сразу 5 примеров»
+SAMPLES_GOING = (
+    "Рисую пять примеров работ по твоей анкете — у каждого своя работа и свои кадры. Это несколько минут."
+)
 # Строка в карточке первых кворков: почему цена низкая и как её поднять.
 KWORK_STARTER_LINE = (
     "🚀 Для старта: пока нет отзывов, заказчики берут недорогое и быстрое. Цена и срок — кнопками "
@@ -287,6 +291,22 @@ class MarketKind:
 KW = MarketKind("kwork", KW_DRAFTS_KV, "kw", "🛒", "кворк", "draft")
 PF = MarketKind("sample", PF_DRAFTS_KV, "pf", "🖼", "пример", "work")
 MARKET_KINDS = {kind.prefix: kind for kind in (KW, PF)}
+# Что сказать, когда партия готова: сколько ждёт решения и какими кнопками уходит на биржу…
+BATCH_DONE = {
+    KW: lambda made: (
+        f"✅ <b>Готово: {kworks_count(made)} решения</b> — все в «🛒 Кворки». На биржу каждый уходит "
+        "после «📦 Заполнить форму» и «✅ Готово»; не нравится — «🔄 Другой вариант» под карточкой."
+    ),
+    PF: lambda made: (
+        f"✅ <b>Готово: {samples_count(made)}</b> — все в «🛒 Кворки». На биржу каждый уходит после "
+        "«📤 Заполнить форму на Kwork» и «✅ Сохранить»; не нравится — «🔄 Другой вариант» под карточкой."
+    ),
+}
+# …и когда человек жмёт кнопку второй раз, не дождавшись партии.
+BATCH_BUSY = {
+    KW: "Уже придумываю пять кворков — это несколько минут",
+    PF: "Уже рисую пять примеров — это несколько минут",
+}
 MARKET_ACTIONS = frozenset(  # что умеют кнопки кворков и примеров
     ("new", "batch", "hint", "show", "price", "days", "more", "drop", "form", "go", "yes", "no", "edit")
 )
@@ -298,6 +318,13 @@ def kworks_count(count: int) -> str:
         return f"{count} кворок ждёт"
     few = count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}
     return f"{count} {'кворка' if few else 'кворков'} ждут"
+
+
+def samples_count(count: int) -> str:
+    """«1 пример ждёт решения», «3 примера ждут решения», «5 примеров ждут решения»."""
+    few = count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}
+    word = "пример" if count == 1 else ("примера" if few else "примеров")
+    return f"{count} {word} {'ждёт' if count == 1 else 'ждут'} решения"
 
 
 def _strings(value: object) -> list[str]:
@@ -511,6 +538,7 @@ class BotApp(CabinetMixin):
         self._naming: dict[int, tuple[Persona, float]] = {}  # чат → (черновик анкеты, когда спросили имя)
         self._kworks_wanted: set[int] = set()  # кому бот обещал кворки, как только появится анкета
         self._kworks_making: set[int] = set()  # чаты, у которых сейчас делается партия кворков
+        self._samples_making: set[int] = set()  # …и партия примеров работ
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
         self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
 
@@ -3616,7 +3644,8 @@ class BotApp(CabinetMixin):
             "",
             "Кворки пока ставятся в рубрику «Разработка и IT → Скрипты, боты и mini apps», примеры — "
             "в рубрики, которые бот умеет рисовать кодом. Кворков на бирже ещё нет? Бот сделает "
-            "пять сам — «✨ Сразу 5 кворков»: первые — небольшие и недорогие.",
+            "пять сам — «✨ Сразу 5 кворков»: первые — небольшие и недорогие. Примеры работ — так же "
+            "по пять: «🖼 Сразу 5 примеров».",
         ]
         rows = [
             (
@@ -3695,36 +3724,37 @@ class BotApp(CabinetMixin):
         """Стоят ли у этого человека услуги на бирже — бот узнаёт кнопкой «📥 Взять с Kwork»."""
         return bool(_strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", [])))
 
-    async def make_kworks(self, chat_id: int, *, announce: str = "") -> int:
-        """Несколько кворков подряд — по анкете, каждый на свою идею и со своей обложкой.
+    async def make_batch(
+        self, kind: MarketKind, chat_id: int, *, announce: str = ""
+    ) -> int:
+        """Несколько кворков или примеров подряд — по анкете, каждый со своей идеей и картинкой.
 
         announce — что сказать перед началом. Возвращает, сколько карточек показано; на первой
         неудаче останавливается — объяснение человек уже получил. Партия делается пару минут, и
-        вторая для того же человека не начинается, пока эта не кончилась: вернётся 0 — кнопки
+        вторая у того же человека не начинается, пока эта не кончилась: вернётся 0 — кнопки
         объясняют сами.
         """
-        if chat_id in self._kworks_making:
+        busy = self._kworks_making if kind is KW else self._samples_making
+        if chat_id in busy:
             return 0
-        self._kworks_making.add(chat_id)
+        busy.add(chat_id)
         try:
             if announce:
                 await self.say(chat_id, announce)
             made = 0
-            for _ in range(KWORK_BATCH):
-                if not await self.make_market(KW, chat_id):
+            for _ in range(KWORK_BATCH if kind is KW else SAMPLE_BATCH):
+                if not await self.make_market(kind, chat_id):
                     break
                 made += 1
             if made:
-                await self.say(
-                    chat_id,
-                    f"✅ <b>Готово: {kworks_count(made)} решения</b> — все в «🛒 Кворки». На биржу "
-                    "каждый уходит после «📦 Заполнить форму» и «✅ Готово»; не нравится — "
-                    "«🔄 Другой вариант» под карточкой.",
-                    reply_markup=self.menu(chat_id),
-                )
+                await self.say(chat_id, BATCH_DONE[kind](made), reply_markup=self.menu(chat_id))
             return made
         finally:
-            self._kworks_making.discard(chat_id)
+            busy.discard(chat_id)
+
+    async def make_kworks(self, chat_id: int, *, announce: str = "") -> int:
+        """Партия кворков — когда на бирже их нет или человек попросил кнопкой."""
+        return await self.make_batch(KW, chat_id, announce=announce)
 
     async def kworks_from_nothing(self, chat_id: int) -> None:
         """Кворков на бирже нет — бот сделает их сам. Нет и анкеты — сначала человек расскажет о себе,
@@ -3906,8 +3936,9 @@ class BotApp(CabinetMixin):
             await callback.answer()
             return
         if action in {"new", "hint", "batch"}:
-            if action == "batch" and chat_id in self._kworks_making:
-                await callback.answer("Уже придумываю пять кворков — это несколько минут", show_alert=True)
+            busy = self._kworks_making if kind is KW else self._samples_making
+            if action == "batch" and chat_id in busy:
+                await callback.answer(BATCH_BUSY[kind], show_alert=True)
                 return
             await callback.answer()
             if action == "hint":
@@ -3920,9 +3951,11 @@ class BotApp(CabinetMixin):
                 return
             if action == "batch":
                 if not (await self.persona(chat_id)).filled:
-                    await self.make_market(KW, chat_id)  # объяснит, что без анкеты не выйдет
+                    await self.make_market(kind, chat_id)  # объяснит, что без анкеты не выйдет
                 else:
-                    await self.make_kworks(chat_id, announce=KWORKS_BY_BUTTON)
+                    await self.make_batch(
+                        kind, chat_id, announce=KWORKS_BY_BUTTON if kind is KW else SAMPLES_GOING
+                    )
                 return
             await self.make_market(kind, chat_id)
             return
