@@ -46,7 +46,9 @@ PROFILE, STATE = "profile", "state"  # источники входа: профи
 
 # private_url открывается только вошедшим: без входа биржа перекидывает на login_url_part.
 # signed_in_parts — начала путей, на которые биржа сама перекидывает закрытую страницу уже
-# вошедшего (FL.ru так открывает страницу его профиля). note — что даёт вход, для панели бирж.
+# вошедшего (FL.ru так открывает страницу его профиля, MQL5 — его сообщения). note — что даёт
+# вход и что биржа требует от аккаунта перед формой отклика (прочитано 2026-12-12 на страницах
+# заказов под входом владельца: без этого биржа форму не показывает), для панели бирж.
 # Адреса каждой биржи проверены без входа: закрытая страница уводит на форму входа.
 PLATFORMS: dict[str, dict] = {
     "kwork": {
@@ -62,7 +64,11 @@ PLATFORMS: dict[str, dict] = {
         "private_url": "https://www.fl.ru/profile/",
         "login_url_part": "/account/login",
         "signed_in_parts": ("/users/",),  # /profile/ вошедшего уводит на /users/<логин>/portfolio/
-        "note": "только чтение заказов",
+        "note": (
+            "заказы читаются; отклик — вручную: биржа открывает форму отклика только "
+            "верифицированным (Сбер ID, Альфа ID, самозанятый или подтверждение данных), "
+            "и бесплатно — лишь на заказы «для всех»"
+        ),
     },
     "workzilla": {
         "title": "Workzilla",
@@ -71,21 +77,28 @@ PLATFORMS: dict[str, dict] = {
         "login_url": "https://client.work-zilla.com/account/login",
         "private_url": "https://client.work-zilla.com/settings/notifications",
         "login_url_part": "/account/login",
-        "note": "лента заданий видна только с входом",
+        "note": "задания видны только с входом, а отклик и чат — только по платной подписке биржи",
     },
     "mql5": {
         "title": "MQL5",
         "login_url": "https://www.mql5.com/ru/auth_login",
         "private_url": "https://www.mql5.com/ru/messages",
         "login_url_part": "/auth_login",
-        "note": "только чтение заказов",
+        "signed_in_parts": ("/ru/users/", "/en/users/"),  # /messages вошедшего уводит на его страницу
+        "note": (
+            "заказы читаются; отклик — вручную: заявку на заказ подают только продавцы — "
+            "нужно зарегистрироваться продавцом на MQL5"
+        ),
     },
     "freelancercom": {
         "title": "Freelancer.com",
         "login_url": "https://www.freelancer.com/login",
         "private_url": "https://www.freelancer.com/dashboard",
         "login_url_part": "/login",
-        "note": "только чтение заказов",
+        "note": (
+            "заказы читаются; отклик — вручную: биржа пускает к ставкам после заполнения профиля "
+            "(навыки, подтвердить почту, профиль), а часть заказов — только при балансе от $20"
+        ),
     },
 }
 

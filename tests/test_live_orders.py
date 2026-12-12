@@ -478,6 +478,33 @@ def test_freelancer_days_left_is_not_mistaken_for_the_age_of_the_order():
     assert "старше" not in verdict.reason  # по возрасту больше не отсекается
 
 
+def test_freelancer_page_keeps_every_card():
+    """Страница отдаёт пятьдесят карточек — заказов должно быть столько же. Сбитый отступ в цикле
+    (53e313d, 2026-12-06) оставлял от страницы одну карточку, последнюю: бот шесть дней видел
+    с биржи три заказа вместо ста пятидесяти."""
+    card = FREELANCER_CARD.replace('<div id="project-list-bottom"></div>', "")
+    given = (
+        ("build-a-telegram-bot-40863014", "Build a Telegram bot", "$ 150 "),
+        ("fix-a-parser-40863015", "Fix a parser", "$ 30 "),
+        ("write-five-posts-40863016", "Write five posts", "$ 200 "),
+    )
+    page = (
+        "".join(
+            card.replace("build-a-telegram-bot", slug).replace("Build a Telegram bot", title).replace(
+                "$ 150 ", price
+            )
+            for slug, title, price in given
+        )
+        + '<div id="project-list-bottom"></div>'
+    )
+    orders = parse_page(page)
+    assert [(order.external_id, order.title, order.budget_min) for order in orders] == [
+        (slug, title, float(price.strip("$ ")))
+        for slug, title, price in given
+    ]
+    assert orders[1].url == "https://www.freelancer.com/projects/python/fix-a-parser-40863015"
+
+
 # --- первые заказы ---
 
 async def test_quick_orders_are_listed_first_with_a_flash(tmp_path):

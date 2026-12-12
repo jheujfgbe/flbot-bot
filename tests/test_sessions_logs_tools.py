@@ -128,9 +128,28 @@ def test_workzilla_login_lives_in_the_client_cabinet():
 def test_mql5_and_freelancer_logins_are_detected_by_the_closed_page():
     assert logged_in("mql5", "https://www.mql5.com/ru/messages") is True
     assert logged_in("mql5", "https://www.mql5.com/ru/auth_login?returnUrl=%2Fru%2Fmessages") is False
+    # страницу сообщений вошедшего биржа сама уводит на его личную страницу — вход виден по ней
+    # (иначе владельцу писали «не удалось понять, есть ли вход», хотя вход был)
+    assert logged_in("mql5", "https://www.mql5.com/ru/users/vasya/messages") is True
+    assert logged_in("mql5", "https://www.mql5.com/en/users/vasya/messages") is True
+    assert logged_in("mql5", "https://www.mql5.com/ru/forum") is None
     assert logged_in("freelancercom", "https://www.freelancer.com/dashboard") is True
     assert logged_in("freelancercom", "https://www.freelancer.com/login?next=%252Fdashboard") is False
     assert logged_in("freelancercom", "https://www.freelancer.com/projects") is None
+
+
+def test_exchange_panel_says_what_blocks_the_reply():
+    """На FL.ru, MQL5 и Freelancer.com аккаунт владельца не допущен до формы отклика, а на
+    Workzilla отклик — платная подписка: панель бирж говорит причину словами, а не «только чтение»."""
+    for platform, words in {
+        "flru": ("верифицированным", "для всех"),
+        "mql5": ("продавцом",),
+        "freelancercom": ("профиля", "$20"),
+        "workzilla": ("подписке",),
+    }.items():
+        note = PLATFORMS[platform]["note"]
+        assert all(word in note for word in words), (platform, note)
+        assert "вручную" in note or platform == "workzilla"
 
 
 def test_every_platform_can_be_logged_into():

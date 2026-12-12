@@ -49,27 +49,31 @@ def parse_page(page: str) -> list[Order]:
         budget = _BUDGET.search(block)
         low = _money(budget.group("lo")) if budget else None
         high = _money(budget.group("hi")) if budget and budget.group("hi") else low
-    offers = _OFFERS.search(block)
-    left = _LEFT.search(block)
-    # «N days left» — сколько ещё принимаются заявки, а не возраст заказа: новый проект открыт
-    # семь дней. Даты публикации в списке нет — живость заказа покажет его присутствие в выдаче.
-    meta = {key: int(found.group("n")) for key, found in (("offers", offers), ("days_left", left)) if found}
-    orders.append(
-        Order(
-            platform=FreelancerAdapter.id,
-            external_id=link.group(2),
-            title=_strip(link.group(3))[:200],
-            description=_strip(description.group(1)) if description else "",
-            url=f"https://www.freelancer.com{link.group(1)}",
-            budget_min=low,
-            budget_max=high,
-            currency="USD" if low is not None else None,
-            category=link.group(1).split("/")[2],
-            client_name="",
-            free_to_reply=True,
-            raw=meta,
+        offers = _OFFERS.search(block)
+        left = _LEFT.search(block)
+        # «N days left» — сколько ещё принимаются заявки, а не возраст заказа: новый проект открыт
+        # семь дней. Даты публикации в списке нет — живость заказа покажет его присутствие в выдаче.
+        meta = {
+            key: int(found.group("n"))
+            for key, found in (("offers", offers), ("days_left", left))
+            if found
+        }
+        orders.append(
+            Order(
+                platform=FreelancerAdapter.id,
+                external_id=link.group(2),
+                title=_strip(link.group(3))[:200],
+                description=_strip(description.group(1)) if description else "",
+                url=f"https://www.freelancer.com{link.group(1)}",
+                budget_min=low,
+                budget_max=high,
+                currency="USD" if low is not None else None,
+                category=link.group(1).split("/")[2],
+                client_name="",
+                free_to_reply=True,
+                raw=meta,
+            )
         )
-    )
     return orders
 
 
