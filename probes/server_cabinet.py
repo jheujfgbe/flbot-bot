@@ -253,10 +253,62 @@ def run(sessions, chat_id: int, workzilla: tuple[dict | None, int | None, str] |
                 f" · {time.monotonic() - started:.0f} с",
                 flush=True,
             )
-    if "--load" in sys.argv:
+    if "--load" in sys.argv and "--workzilla" not in sys.argv:
         under_load(sessions, chat_id)
     if workzilla is not None:
         workzilla_report(*workzilla)
+        if "--load" in sys.argv:
+            asyncio.run(registry_rounds(*workzilla))
+
+
+async def registry_rounds(session: dict | None, owner: int | None, token: str, rounds: int = 3) -> None:
+    """Как в работающем боте: один обход всех бирж сразу — каталог Kwork одним браузером,
+    страница заданий Workzilla другим, в тот же момент. Одиночный заход может удаваться,
+    а под соседним обходом — нет."""
+    from collections import Counter
+
+    from flbot.config import load_config
+    from flbot.platforms.http_utils import HttpClient
+    from flbot.platforms.registry import Registry
+
+    config = load_config(ROOT / "config" / "settings.yaml")
+    key = token or Env().session_key
+    registry = Registry(
+        HttpClient(),
+        config.telegram_channels,
+        config.kwork.categories,
+        kwork_quick=config.kwork.quick,
+        freelancer_pages=config.freelancer_pages,
+        mql5_pages=config.mql5_pages,
+        workzilla_profile=ROOT / "workspace" / "profiles" / "workzilla",
+        workzilla_token=key,
+    )
+    registry.set_owner(owner)
+    saved = session_store.read
+    if session is not None:
+        session_store.read = (
+            lambda platform, chat_id=None, secret="": session
+            if platform == "workzilla"
+            else saved(platform, chat_id, secret)
+        )
+    try:
+        for number in range(1, rounds + 1):
+            started = time.monotonic()
+            orders = await registry.fetch_orders()
+            counts = dict(sorted(Counter(order.platform for order in orders).items()))
+            errors = {
+                status.adapter.title: mask(str(status.error))
+                for status in registry.statuses.values()
+                if status.error
+            }
+            print(
+                f"обход всех бирж {number}: {time.monotonic() - started:.0f} с · заказов {counts}",
+                flush=True,
+            )
+            print(f"    ошибки: {errors or '—'}", flush=True)
+            await asyncio.sleep(5)
+    finally:
+        session_store.read = saved
 
 
 WORKZILLA_STATE_JS = r"""
