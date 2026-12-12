@@ -22,6 +22,8 @@ INSTRUCTION_GOOD = (120, 420)
 VOLUME_MAX = 30  # знаков на «объём услуги»: «1 бот», «1 парсер»
 DAYS_ASKED = 7  # модель выбирает срок из этого предела; форма биржи допускает и больше
 TYPE_PARENT, CATEGORY = "11", "41"  # Разработка и IT → «Скрипты, боты и mini apps»
+CATEGORY_NAME = "Скрипты, боты и mini apps"  # рубрика, в которую кворки встают по умолчанию
+TYPE_MAX = 60  # знаков на «вид работы» в любой другой рубрике
 TYPES = (
     "Парсеры",
     "Чат-боты",
@@ -84,8 +86,7 @@ SYSTEM = """Ты помогаешь фрилансеру выставить ус
 заплатить. Пиши так, как написал бы сам исполнитель, — живым языком, по делу, без рекламы.
 
 Верни ТОЛЬКО JSON:
-{"type": "<один из: Парсеры | Чат-боты | Скрипты | Telegram Mini Apps | ИИ-агенты | ИИ-боты | \
-Машинное обучение>",
+{"type": <<TYPE>>,
  "title": "<название, до 70 знаков: что получит заказчик, например «Сделаю Telegram-бота \
 для записи клиентов»>",
  "description": "<описание услуги, 300–900 знаков, 2–4 абзаца обычным текстом: что входит, \
@@ -110,6 +111,26 @@ Slack | Discord | Kik | Email | SMS | WhatsApp | Другие>; иначе []>],
 — Название начинается с действия («Сделаю», «Напишу», «Настрою», «Спарсю») и без точки в конце.
 — Цена для заказчика — одно из чисел: 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000, \
 6000, 7000, 8000, 9000, 10000. Простая работа — ближе к нижним, ёмкая — к средним."""
+# Чем заполнить «type»: в родной рубрике — готовый список типов формы, в любой другой — свободная
+# фраза (какие наборы характеристик там откроются, форме известно лучше нас).
+TYPE_ENUM = '"<один из: Парсеры | Чат-боты | Скрипты | Telegram Mini Apps | ИИ-агенты | ИИ-боты | Машинное обучение>"'  # noqa: E501
+TYPE_FREE = '"<вид работы одной фразой, до 40 знаков: например «Тестирование сайта», «Чистка базы данных»>"'  # noqa: E501
+
+
+def system_prompt(rubric: str = "") -> str:
+    """Системный текст для рубрики: пустая или родная — со списком типов, другая — со свободным видом."""
+    return SYSTEM.replace("<<TYPE>>", TYPE_ENUM if rubric in ("", CATEGORY_NAME) else TYPE_FREE)
+
+
+def rubric_notes(rubric: str, demand=()) -> str:
+    """Что добавить к заданию, когда кворк идёт в другую рубрику: сама рубрика и свежий спрос в ней."""
+    if not rubric or rubric == CATEGORY_NAME:
+        return ""
+    note = RUBRIC_NOTE.format(rubric=rubric)
+    titles = [str(title) for title in demand if title][:8]
+    if titles:
+        note += DEMAND_NOTE.format(titles="\n".join(f"— {title[:100]}" for title in titles))
+    return note
 
 USER_TEMPLATE = """АНКЕТА ИСПОЛНИТЕЛЯ
 {persona}
@@ -130,6 +151,13 @@ RETRY_NOTE = """
 {problems}
 Напиши другой вариант без этих ошибок."""
 NO_PERSONA = "(анкета не заполнена)"
+RUBRIC_NOTE = """
+
+РУБРИКА БИРЖИ
+Кворк встаёт в рубрику «{rubric}». Это должна быть работа, которую заказывают именно в этой рубрике \
+и которую исполнитель умеет делать по анкете; в названии и описании — тот же предмет, что в заказах \
+этой рубрики."""
+DEMAND_NOTE = "\nВот что заказывали в ней за последнюю неделю:\n{titles}"
 
 _BANNED = re.compile(
     r"https?://|www\.|[\w.]+@[\w.]+|\+?\d[\d\s()\-]{9,}\d"  # контакты
@@ -245,6 +273,7 @@ class KworkDraft:
     price: int = 0  # сколько платит заказчик
     days: int = 0
     type: str = ""
+    category: str = CATEGORY_NAME  # подрубрика биржи, в которую кворк встанет
     kind: str = KIND
     languages: tuple[str, ...] = ("Python",)
     platforms: tuple[str, ...] = ()
@@ -290,7 +319,7 @@ def snap_price(price: object) -> int:
     return min(PRICES, key=lambda allowed: abs(allowed - value))
 
 
-def from_answer(data: dict) -> KworkDraft:
+def from_answer(data: dict, category: str = CATEGORY_NAME) -> KworkDraft:
     draft = KworkDraft(
         title=_plain(data.get("title"), TITLE_MAX + 20),
         description=_plain(data.get("description"), 2500),
@@ -299,6 +328,7 @@ def from_answer(data: dict) -> KworkDraft:
         price=snap_price(data.get("price")),
         days=int(data["days"]) if str(data.get("days", "")).isdigit() else 0,
         type=str(data.get("type") or "").strip(),
+        category=category,
         languages=_languages(data.get("languages", data.get("language"))),
         cover_tag=re.sub(r"[^А-ЯЁA-Z0-9 \-+]", "", _plain(data.get("cover_tag"), 30).upper())[:14].strip(),
         cover_title=_plain(data.get("cover_title"), 80)[:36],
@@ -346,7 +376,12 @@ def kwork_problems(
         problems.append(f"цена — не число из списка: от 500 до {PRICE_MAX_ASKED}, шагом 500")
     if not 1 <= draft.days <= DAYS_ASKED:
         problems.append(f"срок — целое число дней от 1 до {DAYS_ASKED}")
-    if draft.type not in TYPES:
+    if draft.category != CATEGORY_NAME:  # другая рубрика: вида работы в форме нет, тип — свободная фраза
+        if not draft.type:
+            problems.append("не указан вид работы («type»)")
+        elif len(draft.type) > TYPE_MAX:
+            problems.append(f"вид работы («type») длиннее {TYPE_MAX} знаков")
+    elif draft.type not in TYPES:
         problems.append(f"«type» должен быть одним из: {', '.join(TYPES)}")
     elif persona and persona != NO_PERSONA and not re.search(TYPE_WORDS[draft.type], persona, re.I):
         problems.append(f"в анкете нет умения, из которого делается кворк «{draft.type}»")
@@ -381,27 +416,33 @@ async def draft_kwork(
     hint: str = "",
     known: frozenset = frozenset(),
     starter: bool = False,
+    rubric: str = "",
+    demand: list[str] | tuple[str, ...] = (),
 ) -> tuple[KworkDraft | None, list[str]]:
     """Один кворк по анкете: (лучший кворк, что в нём ещё не так). Забракованный проверкой вариант
     модель переписывает. (None, []) — модель ответила не JSON. Перегрузка — EngineBusy, остальные
-    сбои — EngineError. starter — первые кворки продавца без отзывов: небольшая работа до 1 500 ₽."""
+    сбои — EngineError. starter — первые кворки продавца без отзывов: небольшая работа до 1 500 ₽.
+    rubric — подрубрика биржи, если не родная; demand — свежие заказы в ней, чтобы услуга попала
+    в настоящий спрос."""
     user = USER_TEMPLATE.format(persona=persona or NO_PERSONA, hint=f" ({hint.strip()})" if hint else "")
     if avoid:
         user += AVOID_NOTE.format(titles="\n".join(f"— {title}" for title in avoid[-12:]))
     if starter:
         user += STARTER_NOTE
+    user += rubric_notes(rubric, demand)
+    system = system_prompt(rubric)
     best: KworkDraft | None = None
     best_problems: list[str] = []
     for _ in range(3):
         prompt = user
         if best is not None and best_problems:
             prompt += RETRY_NOTE.format(problems="; ".join(best_problems))
-        raw = await chain.complete(SYSTEM, prompt)
+        raw = await chain.complete(system, prompt)
         try:
             data = extract_json(raw)
         except ValueError:
             continue
-        draft = from_answer(data)
+        draft = from_answer(data, rubric or CATEGORY_NAME)
         problems = kwork_problems(draft, persona, known, starter=starter)
         problems += [
             f"слишком похоже на «{title}»" for title in avoid if similarity(draft.title, title) > 0.6
@@ -437,15 +478,19 @@ async def kwork_ideas(
     avoid: tuple[str, ...] | list[str] = (),
     known: frozenset = frozenset(),
     starter: bool = False,
+    rubric: str = "",
+    demand: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
     """Идеи услуг по анкете — чем конкретнее тема, тем менее шаблонным выходит кворк, а разные темы
     не дают модели повторяться. Пусто — модель ответила не по формату или ничего не придумала по
     анкете. Перегрузка — EngineBusy, остальные сбои — EngineError. starter — идеи для первых кворков
-    продавца без отзывов: небольшие и недорогие."""
+    продавца без отзывов: небольшие и недорогие. rubric с demand — идеи под другую рубрику."""
     avoid = [title for title in avoid if title][-12:]
     note = IDEAS_AVOID.format(titles="\n".join(f"— {title}" for title in avoid)) if avoid else ""
     prompt = IDEAS_USER.format(persona=persona or NO_PERSONA, avoid=note)
-    raw = await chain.complete(IDEAS_SYSTEM, prompt + (IDEAS_STARTER if starter else ""))
+    prompt += IDEAS_STARTER if starter else ""
+    prompt += rubric_notes(rubric, demand)
+    raw = await chain.complete(IDEAS_SYSTEM, prompt)
     try:
         data = extract_json(raw)
     except ValueError:

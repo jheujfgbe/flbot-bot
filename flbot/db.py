@@ -287,6 +287,26 @@ class Database:
             )
         return int((await cursor.fetchone())[0])
 
+    async def niche_orders(self, platform: str, since: str) -> list[dict]:
+        """Заказы биржи, впервые увиденные с момента since, — ровно то, что нужно для разбора ниш:
+        рубрика, бюджет, статус и карточные числа биржи («Предложений»)."""
+        cursor = await self.conn.execute(
+            "SELECT category, budget_min, fetched_at, status, raw FROM orders "
+            "WHERE platform = ? AND fetched_at >= ? AND category != ''",
+            (platform, since),
+        )
+        columns = [column[0] for column in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
+
+    async def recent_titles(self, platform: str, category: str, limit: int = 10) -> list[str]:
+        """Свежие названия заказов рубрики — по ним видно, что в ней заказывают."""
+        cursor = await self.conn.execute(
+            "SELECT title FROM orders WHERE platform = ? AND category = ? AND status != 'skipped' "
+            "ORDER BY fetched_at DESC LIMIT ?",
+            (platform, category, limit),
+        )
+        return [str(row[0]) for row in await cursor.fetchall()]
+
     async def current_orders(self, chat_id: int, limit: int = 200) -> list[dict]:
         """Отобранные за последние трое суток заказы — живые среди них отберёт бот по выдаче биржи.
 

@@ -23,6 +23,7 @@ BTN_MODE = "🎛 Режим"
 BTN_USERS = "👥 Доступ"
 BTN_JOBS = "🛠 Работы"
 BTN_KWORKS = "🛒 Кворки"
+BTN_ASSISTANT = "🧭 Ассистент"
 BTN_SESSIONS = "🌐 Биржи"
 BTN_LOGS = "📋 Логи"
 BTN_HELP = "❓ Помощь"
@@ -56,12 +57,12 @@ def main_menu(
         last.append(KeyboardButton(text=BTN_SUBSCRIPTION))
     rows = [
         [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
+        [KeyboardButton(text=BTN_ASSISTANT), KeyboardButton(text=BTN_KWORKS)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
         [
             KeyboardButton(text=BTN_SESSIONS),
             persona,
             KeyboardButton(text=BTN_FILTERS),
-            KeyboardButton(text=BTN_KWORKS),
         ],
         last,
     ]
@@ -319,6 +320,42 @@ def sessions_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def assistant_keyboard(step, *, callback: str = "") -> InlineKeyboardMarkup:
+    """Экран «🧭 Ассистент»: главное — кнопка того шага, что советует ассистент; ниже — разбор ниш,
+    разговор и обновление."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=step.button[:60], callback_data=callback or step.callback)],
+            [
+                InlineKeyboardButton(text="🔍 Ниша под нас", callback_data="ast:niches"),
+                InlineKeyboardButton(text="💬 Спросить", callback_data="ast:chat"),
+            ],
+            [InlineKeyboardButton(text="🔄 Обновить совет", callback_data="ast:step")],
+        ]
+    )
+
+
+def niches_keyboard(rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+    """Экран ниш: под каждую подходящую рубрику — кнопка «кворки сюда»; rows — (текст кнопки, callback)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            *[[InlineKeyboardButton(text=text, callback_data=data)] for text, data in rows],
+            [InlineKeyboardButton(text="🔄 Пересчитать", callback_data="ast:niches:fresh")],
+            [InlineKeyboardButton(text="⬅️ К совету", callback_data="ast:step")],
+        ]
+    )
+
+
+def assistant_chat_keyboard(button: str = "", callback: str = "") -> InlineKeyboardMarkup:
+    """Разговор с ассистентом: под ответом — кнопка того шага, что он советует (модель кнопок не
+    называет: выдумывала несуществующие), и выход из разговора."""
+    rows = (
+        [[InlineKeyboardButton(text=button[:60], callback_data=callback)]] if button and callback else []
+    )
+    rows.append([InlineKeyboardButton(text="✖ Закончить разговор", callback_data="ast:stop")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def home_keyboard(notify_paused: bool, *, summary: bool = False) -> InlineKeyboardMarkup:
     """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день» (у владельца): вечерняя
     сводка приходит сама, а эту можно попросить в любой момент."""
@@ -326,9 +363,9 @@ def home_keyboard(notify_paused: bool, *, summary: bool = False) -> InlineKeyboa
         text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
         callback_data="home:notify",
     )
-    tail = [[notify]]
-    if summary:
-        tail[0].append(InlineKeyboardButton(text="📊 Сводка за день", callback_data="home:summary"))
+    tail = [[notify, InlineKeyboardButton(text="🧭 Ассистент", callback_data="ast:step")]]
+    if summary:  # отдельной строкой: трём длинным кнопкам в ряду тесно на телефоне
+        tail.append([InlineKeyboardButton(text="📊 Сводка за день", callback_data="home:summary")])
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

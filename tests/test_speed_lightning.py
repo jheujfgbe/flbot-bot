@@ -633,6 +633,7 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
         assert "Уведомления: пауза" in text
         assert "Открытых заказов: 1" in text and "Готовы к отклику: 1" in text
         assert "Молния: работает · сегодня отправлено 0 из" in text
+        assert "🧭 Ассистент: " in text  # совет — одной строкой прямо в «Главном»
         assert_well_formed([text])
         msg, shown = message(1)
         await app.cmd_home(msg)
@@ -641,10 +642,12 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
             "home:reply",
             "home:jobs",
             "home:notify",
+            "ast:step",  # «🧭 Ассистент»: кнопка ведёт к совету с его кнопкой
             "home:summary",  # вечерняя сводка приходит сама, но попросить можно в любой момент
         ]
         labels = [button.text for row in shown[0][1].inline_keyboard for button in row]
         assert "🔔 Уведомления (пауза)" in labels and "📊 Сводка за день" in labels
+        assert "🧭 Ассистент" in labels
         await app.cb_home(FakeCallback(1, "home:orders"))
         assert any("Сделать парсер товаров" in text for text in app.bot.sent)  # список открытых заказов
     finally:

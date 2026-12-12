@@ -51,6 +51,7 @@ from flbot.telegram import bot as bot_module  # noqa: E402
 from flbot.telegram.access import APPROVED, USERS_KEY, subscription_end  # noqa: E402
 from flbot.telegram.bot import BotApp  # noqa: E402
 from flbot.telegram.keyboards import (  # noqa: E402
+    BTN_ASSISTANT,
     BTN_FILTERS,
     BTN_HELP,
     BTN_HOME,
@@ -544,12 +545,25 @@ class Model:
         self.calls = 0
         self.titles: list[str] = []
         self.market: list[str] = []  # запросы «придумай кворк / пример» — с темой или без
+        self.asked = ""  # последний вопрос к ассистенту — с цифрами человека
 
     def status(self) -> str:
         return "заглушка QA"
 
     async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
         self.calls += 1
+        if system.startswith("Ты — личный ассистент на бирже Kwork"):  # оценка рубрик
+            # Спокойную рубрику оцениваем выше родной: туру нужна кнопка «кворки сюда».
+            rubrics = [
+                {"category": category, "fit": 85 if "Юзабилити" in category else 80, "hours": 2,
+                 "why": "типичный заказ — отчёт по чек-листу", "idea": "Проверю сайт на ошибки"}
+                for category in re.findall(r"^— (.+?): заказов в день", user, re.M)
+            ]
+            return json.dumps({"rubrics": rubrics}, ensure_ascii=False)
+        if system.startswith("Ты — личный ассистент фрилансера"):  # ответ на вопрос словами
+            self.asked = user
+            return "По твоим цифрам первый шаг — открой «📚 Заказы» и отправь готовое письмо. "
+            "Потом вернись сюда: совет обновится."
         if system.startswith("Ты помогаешь фрилансеру выставить услуги"):  # идеи услуг по анкете
             return json.dumps(
                 {"ideas": ["бот записи клиентов для барбершопа", "бот напоминаний об оплате"]},
@@ -716,7 +730,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
         if scenario.inside:
             menu = sorted(
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
-                 BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS, BTN_MODE,
+                 BTN_ASSISTANT, BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS, BTN_MODE,
                  *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
             catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние
@@ -1000,6 +1014,72 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                     bug("автоматика", "переключатель остался включён, хотя тур его погасил")
             elif "автоматика — у подписчиков" not in "\n".join(alerts) or auto.auto_jobs:
                 bug("автоматика", "владелец платного бота смог включить автоматику", str(alerts))
+
+        if scenario.inside:
+            # 2e. Личный ассистент: совет по цифрам этого человека — с кнопкой, которая его закрывает;
+            # разбор ниш по заказам, что бот сам прочитал за неделю; пять кворков в спокойную рубрику,
+            # где бот справится (на биржу и они уходят после кнопки человека); разговор текстом —
+            # ответ по его же цифрам. Владельцу платного бота автоматика не предлагается — это ловит
+            # общий смотр «автоматика» выше.
+            calm = "Юзабилити, тесты и помощь"
+            await db.add_orders(
+                [
+                    Order(
+                        platform="kwork",
+                        external_id=f"calm-{number}",
+                        title=f"Проверить сайт №{number} на ошибки",
+                        description="Нужен отчёт: что сломано и где. Подробности вышлю в переписке.",
+                        url=f"https://kwork.ru/projects/9{number}",
+                        budget_min=2000,
+                        budget_max=3000,
+                        currency="RUB",
+                        category=calm,
+                        free_to_reply=True,
+                        raw={"offers": 3},
+                    )
+                    for number in range(1, 9)
+                ]
+            )
+            model = app.pipeline.chain.engines[0]
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, BTN_ASSISTANT, app.bot))
+            inspect()
+            shown = last_text()
+            if stage.mark() == mark or "🧭 <b>Ассистент</b>" not in shown or "👉 <b>" not in shown:
+                bug("ассистент", "«🧭 Ассистент» не показал цифры и главный совет", shown[:160])
+            screen = await click("ast:niches:fresh")
+            niche = [data for data in callbacks_of(mine()[-1]) if data.startswith("ast:niche:")]
+            if "🔍 <b>Ниша под нас</b>" not in screen or calm not in screen or not niche:
+                bug("ассистент", "разбор ниш не показал спокойную рубрику с кнопкой кворков", screen[:200])
+            else:
+                prompts = len(model.market)
+                await click(niche[0])
+                drafts = await app.market_items(bot_module.KW, actor)
+                made = [item for item in drafts.values() if item["draft"].get("category") == calm]
+                if len(made) != 5:
+                    bug("ассистент", "кворки для рубрики не сделались или сделались не там", str(len(made)))
+                if not any(f"рубрику «{calm}»" in prompt for prompt in model.market[prompts:]):
+                    bug("ассистент", "рубрика не дошла до модели, которая придумывала кворки")
+                if not any(f"Рубрика: {calm}" in (m.caption or "") for m in mine() if m.photo):
+                    bug("ассистент", "на карточке кворка не видно, в какую рубрику он встанет")
+                if "5 кворков ждут решения" not in "\n".join(report.said[-6:]):
+                    bug("ассистент", "партия кворков для рубрики не доложила, что готова")
+            asked = await click("ast:chat")
+            if "Задай вопрос" not in asked:
+                bug("ассистент", "«💬 Спросить» не пригласил задать вопрос", asked[:120])
+            model.asked = ""
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, "почему меня не берут?", app.bot))
+            inspect()
+            shown = last_text()
+            if stage.mark() == mark or "отправь готовое письмо" not in shown:
+                bug("ассистент", "вопрос текстом не получил ответа ассистента", shown[:160])
+            if "Откликов отправлено всего" not in model.asked or "почему меня не берут?" not in model.asked:
+                bug("ассистент", "вопрос не дошёл до модели вместе с цифрами человека")
+            await dispatch(app, "message", stage.incoming(actor, "стоп", app.bot))
+            inspect()
+            if "Разговор закончен" not in last_text():
+                bug("ассистент", "«стоп» не закончил разговор с ассистентом", last_text()[:120])
 
         # 3. Что должно быть именно так. Смотрим на всё, что человек видел: первое сообщение
         # бот мог потом убрать — например, цену подписки после «Я оплатил».

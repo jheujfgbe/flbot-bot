@@ -16,7 +16,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from flbot.market import covers
-from flbot.market.drafts import BOT_TYPE, CATEGORY, KIND, LANGUAGE_LABELS, PLATFORM_LIMIT, TYPE_PARENT
+from flbot.market.drafts import (
+    BOT_TYPE,
+    CATEGORY,
+    CATEGORY_NAME,
+    KIND,
+    LANGUAGE_LABELS,
+    PLATFORM_LIMIT,
+    TYPE_PARENT,
+)
 from flbot.platforms.browser import (
     AUTH_LOST,
     HOWTO,
@@ -36,7 +44,6 @@ PARENT_WRAPPER = ".js-category-parent-wrapper"
 PARENT_NAME = "Разработка и IT"
 CATEGORY_SELECT = "select[name=category_id]"
 SUB_WRAPPER = ".js-category-sub-wrapper"
-CATEGORY_NAME = "Скрипты, боты и mini apps"
 COVER_INPUT = "input.js-kwork-photo-input[name='first-kwork-photo[]']"
 COVER_PREVIEW = ".js-first-photo-block img, .js-first-photo-block [style*=background-image]"
 NEXT_BUTTON = ".js-next-step-btn:visible"
@@ -126,6 +133,16 @@ VALUE_JS = "(selector) => document.querySelector(selector)?.value ?? null"
 HAS_OPTION_JS = """
 ([selector, value]) => !!document.querySelector(selector)?.querySelector('option[value="' + value + '"]')
 """
+PARENT_OPTIONS_JS = r"""
+(selector) => { const s = document.querySelector(selector); if (!s) return [];
+  const list = [...s.options].filter(o => o.value);
+  return list.map(o => ({value: o.value, text: o.text.replace(/\s+/g, ' ').trim()})); }
+"""
+OPTION_BY_TEXT_JS = r"""
+([selector, text]) => { const s = document.querySelector(selector); if (!s) return null;
+  const option = [...s.options].find(o => o.text.replace(/\s+/g, ' ').trim() === text);
+  return option ? option.value : null; }
+"""
 
 
 @dataclass(frozen=True)
@@ -147,6 +164,7 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
     принятый для этой рубрики («Написание и доработка», Python, Telegram), а если и их нет — первый.
     """
     text = f"{draft.title} {draft.description} {draft.instruction}".lower()
+    native = getattr(draft, "category", CATEGORY_NAME) == CATEGORY_NAME  # родная рубрика — свои умолчания
     for name, group in groups.items():
         if group["checked"]:
             continue
@@ -158,9 +176,11 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
             return name, hit or options[:1]
         limit = min(group["max"] or 3, PLATFORM_LIMIT) if group["type"] == "checkbox" else 1
         wanted: list[dict] = []
-        names = [draft.kind, draft.language]
-        names += [label for language in draft.languages for label in LANGUAGE_LABELS.get(language, ())]
-        names += list(draft.platforms) if draft.type == BOT_TYPE else []
+        names = [draft.kind, draft.language] if native else []
+        if native:
+            names += [label for language in draft.languages for label in LANGUAGE_LABELS.get(language, ())]
+            if draft.type == BOT_TYPE:
+                names += list(draft.platforms)
         for wanted_name in names:
             hit = [o for o in options if o["label"].strip() == wanted_name]
             if hit and hit[0] not in wanted:
@@ -172,12 +192,13 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
                 wanted.append(option)
                 if len(wanted) >= limit:
                     return name, wanted
-        for word in (KIND, "Python", "Telegram"):
-            hit = [o for o in options if o["label"].strip() == word and o not in wanted]
-            if hit:
-                wanted.append(hit[0])
-                if len(wanted) >= limit:
-                    break
+        if native:
+            for word in (KIND, "Python", "Telegram"):
+                hit = [o for o in options if o["label"].strip() == word and o not in wanted]
+                if hit:
+                    wanted.append(hit[0])
+                    if len(wanted) >= limit:
+                        break
         return name, wanted or options[:limit]
     return None
 
@@ -245,6 +266,38 @@ def _set_category(
         )
 
 
+_rubric_parents: dict[str, tuple[str, str]] = {}  # подрубрика → (родительская рубрика, её значение)
+
+
+def find_rubric(page, category: str) -> tuple[str, str, str]:
+    """Где в форме лежит подрубрика: (родительская рубрика, её значение, значение подрубрики).
+
+    Родная рубрика известна заранее. В другой подрубрики в списке нет, пока не выбрана
+    родительская, — перебираем родительские, начиная с той, что подошла в прошлый раз.
+    """
+    if category == CATEGORY_NAME:
+        return PARENT_NAME, TYPE_PARENT, CATEGORY
+    parents = [_rubric_parents[category]] if category in _rubric_parents else []
+    parents += [
+        (item["text"], str(item["value"]))
+        for item in page.evaluate(PARENT_OPTIONS_JS, PARENT_SELECT)
+        if (item["text"], str(item["value"])) not in parents
+    ]
+    for parent_name, parent_value in parents:
+        _set_category(page, PARENT_WRAPPER, PARENT_SELECT, parent_name, parent_value, "Рубрика")
+        deadline = time.monotonic() + 8  # подрубрики появляются после выбора рубрики
+        while time.monotonic() < deadline:
+            value = page.evaluate(OPTION_BY_TEXT_JS, [CATEGORY_SELECT, category])
+            if value:
+                _rubric_parents[category] = (parent_name, parent_value)
+                return parent_name, parent_value, str(value)
+            page.wait_for_timeout(700)
+    raise FormProblem(
+        f"На Kwork не нашлась подрубрика «{category}» — возможно, биржа переименовала рубрики.",
+        _screenshot(page, "kwork-new"),
+    )
+
+
 def _fill_basics(page, draft, cover: Path) -> None:
     """Шаг «Основное»: название, рубрика, характеристики, обложка."""
     page.locator(TITLE_EDITOR).first.click(timeout=15_000)
@@ -255,11 +308,13 @@ def _fill_basics(page, draft, cover: Path) -> None:
         raise FormProblem(
             "На форме нет выбора рубрики — страница изменилась.", _screenshot(page, "kwork-new")
         )
-    _set_category(page, PARENT_WRAPPER, PARENT_SELECT, PARENT_NAME, TYPE_PARENT, "Рубрика")
+    category = getattr(draft, "category", CATEGORY_NAME)
+    parent_name, parent_value, category_value = find_rubric(page, category)
+    _set_category(page, PARENT_WRAPPER, PARENT_SELECT, parent_name, parent_value, "Рубрика")
     deadline = time.monotonic() + 10  # подрубрики появляются после выбора рубрики
-    while not page.evaluate(HAS_OPTION_JS, [CATEGORY_SELECT, CATEGORY]) and time.monotonic() < deadline:
+    while not page.evaluate(HAS_OPTION_JS, [CATEGORY_SELECT, category_value]) and time.monotonic() < deadline:
         page.wait_for_timeout(700)
-    _set_category(page, SUB_WRAPPER, CATEGORY_SELECT, CATEGORY_NAME, CATEGORY, "Подрубрика")
+    _set_category(page, SUB_WRAPPER, CATEGORY_SELECT, category, category_value, "Подрубрика")
     page.wait_for_timeout(3_000)
     if page.evaluate(UNCHECK_JS):  # от прошлого захода могло остаться отмеченным
         page.wait_for_timeout(2_000)

@@ -1,0 +1,38 @@
+"""Общее для всех проверок."""
+
+from __future__ import annotations
+
+import asyncio
+
+import aiosqlite
+import pytest
+
+
+@pytest.fixture(autouse=True)
+async def tidy_loop(monkeypatch):
+    """Каждый тест оставляет после себя чистый цикл: открытые за тест базы закрываются, пока цикл
+    работает, и фоновые задачи бота останавливаются.
+
+    Поток sqlite живёт, пока жив объект соединения. Отчёт о провалившемся тесте держит кадры
+    его стека — а в них базу, — так что без закрытия поток остаётся навсегда и pytest не
+    завершается: в общем прогоне это выглядело бы как таймаут вместо настоящего провала.
+    Незакрытая база и брошенная задача, доделывающая свой запрос к базе в закрытом цикле, —
+    ещё и предупреждения, за которыми не видно настоящих.
+    """
+    opened: list[aiosqlite.Connection] = []
+    connect = aiosqlite.connect
+
+    def remember(*args, **kwargs) -> aiosqlite.Connection:
+        connection = connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(aiosqlite, "connect", remember)
+    yield
+    current = asyncio.current_task()
+    pending = [task for task in asyncio.all_tasks() if task is not current]
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    for connection in opened:
+        await connection.close()

@@ -34,6 +34,24 @@ from aiogram.types import (
 
 from flbot import updates
 from flbot.config import ROOT, AutoConfig, BotConfig, Env
+from flbot.core.assistant import (
+    DAYS as NICHE_DAYS,
+)
+from flbot.core.assistant import (
+    MIN_ORDERS,
+    Facts,
+    Niche,
+    Step,
+    answer_question,
+    better_niche,
+    facts_text,
+    next_step,
+    niche_line,
+    niche_table,
+    ranked,
+    rate_niches,
+)
+from flbot.core.assistant import Verdict as NicheVerdict
 from flbot.core.filters import FilterEngine, FilterRules, Verdict
 from flbot.core.persona import (
     QUESTIONS,
@@ -77,6 +95,7 @@ from flbot.executor.documents import unreadable_kind
 from flbot.executor.runner import JobRunner, brief_file
 from flbot.market import art, covers
 from flbot.market.drafts import (
+    CATEGORY_NAME,
     DAYS_ASKED,
     FIELD_ASK,
     FIELD_LABELS,
@@ -113,6 +132,7 @@ from flbot.platforms.browser import (
     restore_success,
     submit_offer,
 )
+from flbot.platforms.kwork_cabinet import ORDERED, VIEWED
 from flbot.telegram.access import (
     APPROVED,
     BLOCKED,
@@ -135,6 +155,7 @@ from flbot.telegram.access import (
 )
 from flbot.telegram.cabinet import CabinetMixin
 from flbot.telegram.keyboards import (
+    BTN_ASSISTANT,
     BTN_CANCEL,
     BTN_FILTERS,
     BTN_HELP,
@@ -159,6 +180,8 @@ from flbot.telegram.keyboards import (
     PAGE_SIZE,
     access_decision_keyboard,
     access_panel_keyboard,
+    assistant_chat_keyboard,
+    assistant_keyboard,
     attach_keyboard,
     card_keyboard,
     case_keyboard,
@@ -175,6 +198,7 @@ from flbot.telegram.keyboards import (
     market_keyboard,
     mode_keyboard,
     money,
+    niches_keyboard,
     notify_keyboard,
     order_key,
     persona_keyboard,
@@ -258,6 +282,13 @@ KWORKS_BY_BUTTON = (
 SAMPLE_BATCH = 5  # сколько примеров работ бот рисует сам за раз — «🖼 Сразу 5 примеров»
 SAMPLES_GOING = (
     "Рисую пять примеров работ по твоей анкете — у каждого своя работа и свои кадры. Это несколько минут."
+)
+# Личный ассистент: совет по цифрам и разбор ниш.
+NICHE_TTL_SEC = 6 * 3600  # сколько держится разбор ниш: спрос меняется медленнее, чем считает модель
+NICHE_RETRY_SEC = 5 * 60  # модель не оценила рубрики — спрос показан, а оценка повторится скорее
+NICHE_KWORKS_GOING = (
+    "Делаю пять кворков для рубрики «{rubric}» — по тому, что в ней заказывают на этой неделе. "
+    "Это несколько минут."
 )
 # Строка в карточке первых кворков: почему цена низкая и как её поднять.
 KWORK_STARTER_LINE = (
@@ -539,6 +570,13 @@ class BotApp(CabinetMixin):
         self._kworks_wanted: set[int] = set()  # кому бот обещал кворки, как только появится анкета
         self._kworks_making: set[int] = set()  # чаты, у которых сейчас делается партия кворков
         self._samples_making: set[int] = set()  # …и партия примеров работ
+        self._niche_ids: dict[str, str] = {}  # короткий номер → рубрика: название в кнопку не влезает
+        # чат → (когда посчитано, рубрики по рангу, нынешняя рубрика кворков, сколько держится)
+        self._niches: dict[int, tuple[float, list, Niche | None, int]] = {}
+        self._niches_busy: set[int] = set()  # с кем разбор ниш сейчас считает фоновая задача
+        self._market_rubric: dict[int, str] = {}  # чат → рубрика следующей партии кворков
+        self._rubric_ideas: dict[tuple[int, str], list[str]] = {}  # (чат, рубрика) → идеи, что остались
+        self._assistant_chat: set[int] = set()  # с кем ассистент говорит текстом
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
         self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
 
@@ -638,6 +676,7 @@ class BotApp(CabinetMixin):
             (("filters",), self.cmd_filters),
             (("users",), self.cmd_users),
             (("jobs",), self.cmd_jobs),
+            (("assistant",), self.cmd_assistant),
             (("kworks",), self.cmd_kworks),
             (("sessions",), self.cmd_sessions),
             (("logs",), self.cmd_logs),
@@ -655,6 +694,7 @@ class BotApp(CabinetMixin):
             (BTN_USERS, self.cmd_users),
             (BTN_JOBS, self.cmd_jobs),
             (BTN_KWORKS, self.cmd_kworks),
+            (BTN_ASSISTANT, self.cmd_assistant),
             (BTN_SESSIONS, self.cmd_sessions),
             (BTN_LOGS, self.cmd_logs),
             (BTN_HELP, self.cmd_help),
@@ -690,6 +730,7 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith("ntf:"))(self.cb_notify)
         dp.callback_query(F.data.startswith("log:"))(self.cb_logs)
         dp.callback_query(F.data.startswith(("kw:", "pf:")))(self.cb_market)
+        dp.callback_query(F.data.startswith("ast:"))(self.cb_assistant)
         dp.callback_query(F.data == "noop")(self.noop_callback)
         # Последние три — общий приём: любой файл, любое фото или видео, любой текст. Они должны
         # стоять в конце, иначе заберут сообщения себе раньше кнопок панели и команд.
@@ -1700,6 +1741,9 @@ class BotApp(CabinetMixin):
         if market is not None:
             await self.take_market_hint(message, market)
             return
+        if entry is None and chat_id in self._assistant_chat:  # разговор с ассистентом текстом
+            await self.take_assistant_question(message)
+            return
         if entry is None:
             await message.answer("Не понял. Воспользуйся кнопками панели.", reply_markup=self.menu(chat_id))
             return
@@ -2164,6 +2208,8 @@ class BotApp(CabinetMixin):
             f"🛠 Работы: {jobs['running']} в работе · {jobs['ready']} готовы · "
             f"{jobs['review']} с замечаниями"
         )
+        # Что советует ассистент — строкой на экране: видно, чем заняться сейчас.
+        lines.append(f"🧭 Ассистент: {esc((await self.assistant_step(chat_id)).title)}")
         return "\n".join(lines), muted
 
     async def cmd_home(self, message: Message) -> None:
@@ -3590,6 +3636,240 @@ class BotApp(CabinetMixin):
                 log.warning("не обновились кнопки подтверждения", exc_info=True)
         await self.report_send(chat_id, order, result)
 
+    # --- личный ассистент ---
+
+    async def assistant_facts(self, chat_id: int) -> Facts:
+        """Цифры человека для ассистента — всё, что бот и так хранит: анкета, входы, кворки, примеры,
+        отклики и что с ними стало по кабинету Kwork."""
+        persona = await self.persona(chat_id)
+        sessions = await self.db.kv_get(f"{SESSIONS_KV}:{chat_id}", {})
+        kworks, samples = await self.market_items(KW, chat_id), await self.market_items(PF, chat_id)
+        published = {
+            self.market_object(KW, item).title for item in kworks.values() if item.get("sent")
+        }
+        published |= set(_strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", [])))
+        offers = await self.offer_records(chat_id)
+        states = [
+            record.get("state") for record in offers.values() if isinstance(record, dict)
+        ]
+        week = (await self.stats.snapshot())["week"]
+        made = {
+            str(item["draft"].get("category") or CATEGORY_NAME)
+            for item in kworks.values()
+            if isinstance(item, dict) and isinstance(item.get("draft"), dict)
+        }
+        return Facts(
+            persona=persona.filled,
+            kwork_login=bool(sessions.get("kwork")) if isinstance(sessions, dict) else False,
+            kworks_on_exchange=len(published),
+            kworks_waiting=len(await self.market_waiting(KW, chat_id)),
+            samples_waiting=len(await self.market_waiting(PF, chat_id)),
+            samples_saved=sum(1 for item in samples.values() if item.get("sent")),
+            shown_week=week["shown"],
+            sent_total=len(await self.replied_keys(chat_id)),
+            viewed=states.count(VIEWED),
+            orders=states.count(ORDERED),
+            auto=await self.person_mode(chat_id) == "auto",
+            automation=await self.automation_for(chat_id),
+            rubrics=frozenset(made),
+        )
+
+    async def niche_picture_quietly(self, chat_id: int) -> None:
+        """Разбор ниш без кнопки человека: для совета в «Главном» и в сводке. Не вышло — совет
+        обойдётся без ниши, человек об этом не узнаёт."""
+        self._niches_busy.add(chat_id)
+        try:
+            await self.niche_picture(chat_id, patient=False)
+        except Exception:  # noqa: BLE001
+            log.info("разбор ниш в стороне не получился чату %s", chat_id, exc_info=True)
+        finally:
+            self._niches_busy.discard(chat_id)
+
+    def niches_fresh(self, chat_id: int) -> bool:
+        cached = self._niches.get(chat_id)
+        return cached is not None and time.time() - cached[0] < cached[3]
+
+    async def refresh_owner_niches(self) -> None:
+        """Раз в срок держит разбор ниш владельца свежим — иначе совет в вечерней сводке не знает
+        про спокойную рубрику, пока владелец сам не откроет «🔍 Ниша под нас»."""
+        if self.owner_id is not None and not self.niches_fresh(self.owner_id):
+            if self.owner_id not in self._niches_busy:
+                self.spawn(self.niche_picture_quietly(self.owner_id))
+
+    async def assistant_step(self, chat_id: int, facts: Facts | None = None) -> Step:
+        """Совет ассистента по цифрам человека; рубрики уже разобраны — с учётом ниши. Разбор
+        устарел — его пересчитает фоновая задача, а пока совет стоит на остальном."""
+        facts = facts or await self.assistant_facts(chat_id)
+        if self.niches_fresh(chat_id):
+            _when, rows, current, _ttl = self._niches[chat_id]
+            best = better_niche(rows, current)
+            facts.current = current
+            # кворки для этой рубрики уже придуманы — повторно звать туда незачем
+            facts.niche = best if best is not None and best[0].category not in facts.rubrics else None
+        elif chat_id not in self._niches_busy:
+            self.spawn(self.niche_picture_quietly(chat_id))
+        return next_step(facts)
+
+    def niche_callback(self, category: str) -> str:
+        """Кнопка кворков для рубрики: короткий номер вместо названия — в callback_data всего 64 байта."""
+        known = [key for key, name in self._niche_ids.items() if name == category]
+        if known:
+            return known[0]
+        number = uuid.uuid4().hex[:8]
+        self._niche_ids[number] = category
+        return number
+
+    async def niche_picture(
+        self, chat_id: int, *, fresh: bool = False, patient: bool = True
+    ) -> tuple[float, list, Niche | None, int]:
+        """Рубрики со свежими заказами и оценка бота по каждой: (когда посчитано, рубрики по рангу,
+        нынешняя рубрика кворков, сколько держится). Считается минуту и держится шесть часов.
+        Модель не ответила — спрос показан без оценки, и через пять минут её можно спросить снова.
+        patient — запрос по кнопке человека: перегрузку пережидает, предупредив; фоновому
+        пересчёту (patient=False) предупреждать некого и ждать незачем."""
+        cached = self._niches.get(chat_id)
+        if cached and not fresh and time.time() - cached[0] < cached[3]:
+            return cached
+        since = (datetime.now(UTC) - timedelta(days=NICHE_DAYS)).isoformat(timespec="seconds")
+        niches = niche_table(await self.db.niche_orders("kwork", since))
+        # Редких рубрик модель не оценивает: по двум заказам судить не о чем.
+        frequent = []
+        for niche in niches:
+            if niche.total >= MIN_ORDERS:
+                frequent.append((niche, await self.db.recent_titles("kwork", niche.category)))
+        verdicts: dict[str, NicheVerdict] = {}
+
+        async def rate() -> dict[str, NicheVerdict]:
+            persona = (await self.persona(chat_id)).as_text() or "(анкета не заполнена)"
+            return await rate_niches(self.pipeline.chain, persona, frequent)
+
+        try:
+            if patient:
+                async with self.waiting_for_model(chat_id):
+                    verdicts = await rate()
+            else:
+                verdicts = await rate()
+        except EngineError as exc:  # включая перегрузку: покажем один спрос, без оценки бота
+            log.info("ниши не оценились чату %s: %r", chat_id, exc)
+        picture = (
+            time.time(),
+            ranked(niches, verdicts),
+            next((niche for niche in niches if niche.category == CATEGORY_NAME), None),
+            NICHE_TTL_SEC if verdicts or not frequent else NICHE_RETRY_SEC,
+        )
+        self._niches[chat_id] = picture
+        return picture
+
+    def step_callback(self, step: Step, facts: Facts) -> str:
+        """Кнопка совета; для рубрики — её короткий номер: название в кнопку не влезает."""
+        if step.callback == "ast:niche" and facts.niche is not None:
+            return f"ast:niche:{self.niche_callback(facts.niche[0].category)}"
+        return step.callback
+
+    async def assistant_screen(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        """Экран ассистента: цифры, главный совет и кнопки."""
+        facts = await self.assistant_facts(chat_id)
+        step = await self.assistant_step(chat_id, facts)
+        callback = self.step_callback(step, facts)
+        text = (
+            "🧭 <b>Ассистент</b>\n\n"
+            + esc(facts_text(facts))
+            + f"\n\n👉 <b>{esc(step.title)}</b>\n"
+            + esc(step.text)
+        )
+        return text, assistant_keyboard(step, callback=callback)
+
+    async def cmd_assistant(self, message: Message) -> None:
+        self._assistant_chat.discard(message.chat.id)
+        text, markup = await self.assistant_screen(message.chat.id)
+        await message.answer(text, reply_markup=markup)
+
+    async def cb_assistant(self, callback: CallbackQuery) -> None:
+        """Кнопки ассистента: совет, разбор ниш, кворки в рубрику, разговор текстом."""
+        chat_id = callback.from_user.id
+        action, _, rest = (callback.data or "").partition(":")[2].partition(":")
+        answer = self.answer_to(chat_id, callback.message)
+        if action == "niche":
+            category = self._niche_ids.get(rest)
+            if category is None:
+                await callback.answer("Сначала открой «🔍 Ниша под нас» — рубрика устарела", show_alert=True)
+                return
+            await callback.answer(f"Делаю 5 кворков: «{category[:24]}»")
+            self._market_rubric[chat_id] = category
+            try:
+                await self.make_batch(KW, chat_id, announce=NICHE_KWORKS_GOING.format(rubric=category))
+            finally:
+                self._market_rubric.pop(chat_id, None)
+            return
+        await callback.answer()
+        if action == "chat":
+            self._assistant_chat.add(chat_id)
+            await answer(
+                "💬 Задай вопрос своими словами — например, «почему меня не берут?» или «куда "
+                "лучше поставить кворки?». Отвечу по твоим цифрам.\n\n"
+                "«стоп» — закончить разговор.",
+                reply_markup=assistant_chat_keyboard(),
+            )
+            return
+        if action == "stop":
+            self._assistant_chat.discard(chat_id)
+            text, markup = await self.assistant_screen(chat_id)
+            await answer(text, reply_markup=markup)
+            return
+        if action == "market":
+            text, markup = await self.market_panel(chat_id)
+            await answer(text, reply_markup=markup)
+            return
+        if action == "niches":
+            _when, rows, current, _ttl = await self.niche_picture(chat_id, fresh=rest == "fresh")
+            lines = [f"🔍 <b>Ниша под нас</b> — по заказам, что бот читал на Kwork за {NICHE_DAYS} дней", ""]
+            lines += [esc(niche_line(niche, verdict)) for niche, verdict in rows[:6]]
+            if current is not None:
+                lines += ["", "Сейчас твои кворки встают в рубрику: " + esc(niche_line(current, None))]
+            buttons = [
+                (f"✨ 5 кворков: {niche.category[:26]}", f"ast:niche:{self.niche_callback(niche.category)}")
+                for niche, verdict in rows[:3]
+                if verdict is not None and (current is None or niche.category != current.category)
+            ]
+            if not rows:
+                lines += [
+                    "",
+                    "Рубрик, где за неделю хватает заказов для вывода, пока нет — загляни через день-два.",
+                ]
+            await answer("\n".join(lines), reply_markup=niches_keyboard(buttons))
+            return
+        text, markup = await self.assistant_screen(chat_id)
+        await answer(text, reply_markup=markup)
+
+    async def take_assistant_question(self, message: Message) -> None:
+        """Вопрос ассистенту текстом — ответ по цифрам этого же человека."""
+        chat_id = message.chat.id
+        question = (message.text or "").strip()
+        if question.lower() == BTN_CANCEL or question.startswith("/"):
+            self._assistant_chat.discard(chat_id)
+            text, markup = await self.assistant_screen(chat_id)
+            await message.answer("Разговор закончен.\n\n" + text, reply_markup=markup)
+            return
+        facts = await self.assistant_facts(chat_id)
+        step = await self.assistant_step(chat_id, facts)  # модель объясняет совет, а не выдумывает свой
+        try:
+            async with self.waiting_for_model(chat_id):
+                reply = await answer_question(
+                    self.pipeline.chain,
+                    facts_text(facts, asking=True),
+                    question[:1500],
+                    advice=f"{step.title}. {step.text}",
+                )
+        except EngineBusy:
+            await message.answer("Модель сейчас перегружена — спроси ещё раз через пару минут.")
+            return
+        except EngineError as exc:
+            await message.answer(f"Ответить не получилось: {esc(humanize(exc))}. Спроси ещё раз.")
+            return
+        await message.answer(
+            esc(reply), reply_markup=assistant_chat_keyboard(step.button, self.step_callback(step, facts))
+        )
+
     # --- кворки и примеры работ ---
 
     @property
@@ -3622,8 +3902,8 @@ class BotApp(CabinetMixin):
         fresh = [(key, item) for key, item in items.items() if not item.get("sent")]
         return sorted(fresh, key=lambda pair: pair[1].get("created", 0))
 
-    async def cmd_kworks(self, message: Message) -> None:
-        chat_id = message.chat.id
+    async def market_panel(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        """Панель «🛒 Кворки»: что ждёт решения и кнопки придумать новое."""
         kworks, samples = await self.market_waiting(KW, chat_id), await self.market_waiting(PF, chat_id)
         text = [
             "🛒 <b>Кворки и примеры работ</b>",
@@ -3642,8 +3922,9 @@ class BotApp(CabinetMixin):
         text += [f"· «{esc(self.market_object(PF, item).title[:50])}»" for _, item in samples[:6]]
         text += [
             "",
-            "Кворки пока ставятся в рубрику «Разработка и IT → Скрипты, боты и mini apps», примеры — "
-            "в рубрики, которые бот умеет рисовать кодом. Кворков на бирже ещё нет? Бот сделает "
+            "Кворки по умолчанию встают в рубрику «Скрипты, боты и mini apps», примеры — "
+            "в рубрики, которые бот умеет рисовать кодом; где сейчас спокойнее — подскажет "
+            "«🧭 Ассистент» → «🔍 Ниша под нас». Кворков на бирже ещё нет? Бот сделает "
             "пять сам — «✨ Сразу 5 кворков»: первые — небольшие и недорогие. Примеры работ — так же "
             "по пять: «🖼 Сразу 5 примеров».",
         ]
@@ -3655,7 +3936,11 @@ class BotApp(CabinetMixin):
             for kind, waiting in ((KW, kworks), (PF, samples))
             for key, item in waiting[:6]
         ]
-        await message.answer("\n".join(text), reply_markup=market_keyboard(rows))
+        return "\n".join(text), market_keyboard(rows)
+
+    async def cmd_kworks(self, message: Message) -> None:
+        text, markup = await self.market_panel(message.chat.id)
+        await message.answer(text, reply_markup=markup)
 
     async def make_market(
         self, kind: MarketKind, chat_id: int, *, replace: str = "", hint: str = ""
@@ -3679,10 +3964,20 @@ class BotApp(CabinetMixin):
         known = self.known_tools(chat_id)
         # На бирже ещё нет ни одной услуги — эти кворки первые: без отзывов заказывают недорогое.
         starter = kind is KW and not await self.kworks_on_exchange(chat_id)
+        # Рубрика партии — та, что выбрал ассистент; другой вариант остаётся в рубрике заменяемого.
+        rubric = self._market_rubric.get(chat_id, "") if kind is KW and not replace else ""
+        if kind is KW and replace:
+            old = items.get(replace)
+            rubric = self.market_object(KW, old).category if old else ""
+        rubric = "" if rubric == CATEGORY_NAME else rubric
+        demand = await self.db.recent_titles("kwork", rubric) if rubric else []
+        extra = {"rubric": rubric, "demand": demand} if rubric else {}
         try:
             async with self.waiting_for_model(chat_id):
                 if kind is KW and not hint:  # без своей темы — следующая идея по анкете
-                    hint = await self.next_idea(chat_id, persona, titles, starter=starter)
+                    hint = await self.next_idea(
+                        chat_id, persona, titles, starter=starter, rubric=rubric, demand=demand
+                    )
                 made, problems = await maker(
                     self.pipeline.chain,
                     persona.as_text(),
@@ -3690,6 +3985,7 @@ class BotApp(CabinetMixin):
                     hint,
                     known,
                     **({"starter": starter} if kind is KW else {}),
+                    **(extra if kind is KW else {}),
                 )
         except EngineBusy:
             await self.say(
@@ -3796,15 +4092,41 @@ class BotApp(CabinetMixin):
             await self.db.kv_set(f"{KW_SEEN_KV}:{chat_id}", [*seen, title][-40:])
 
     async def next_idea(
-        self, chat_id: int, persona: Persona, avoid: list[str], *, starter: bool = False
+        self,
+        chat_id: int,
+        persona: Persona,
+        avoid: list[str],
+        *,
+        starter: bool = False,
+        rubric: str = "",
+        demand: list[str] | None = None,
     ) -> str:
         """Следующая идея услуги по анкете.
 
         Без темы модель пишет общие слова («бот под вашу задачу») и повторяется от запуска к запуску.
         Идеи придумываются парой по двенадцать и тратятся по одной; кончились или анкета изменилась —
         придумываются новые, не похожие на прошлые. Не вышло — пусто: кворк придумается без темы.
-        starter — идеи для первых кворков: небольшие и недорогие.
+        starter — идеи для первых кворков: небольшие и недорогие. rubric с demand — идеи под другую
+        рубрику: своя партия по свежим заказам в ней.
         """
+        if rubric:  # под конкретную рубрику — своя партия идей, общие здесь не годятся
+            key = (chat_id, rubric)
+            left = self._rubric_ideas.get(key) or []
+            if not left:
+                try:
+                    left = await kwork_ideas(
+                        self.pipeline.chain,
+                        persona.as_text(),
+                        avoid[-6:],
+                        self.known_tools(chat_id),
+                        starter=starter,
+                        rubric=rubric,
+                        demand=demand,
+                    )
+                except EngineError as exc:  # включая перегрузку: кворк без темы лучше, чем никакого
+                    log.info("идеи для рубрики не придумались чату %s: %r", chat_id, exc)
+            self._rubric_ideas[key] = left[1:]
+            return left[0] if left else ""
         stored = await self.db.kv_get(f"{KW_IDEAS_KV}:{chat_id}", {})
         stored = stored if isinstance(stored, dict) else {}
         same = stored.get("persona") == persona.as_text()  # анкета та же, для которой придумывали
@@ -3844,7 +4166,8 @@ class BotApp(CabinetMixin):
         return (
             "🛒 <b>Кворк</b>\n"
             f"«{esc(made.title)}»\n\n"
-            f"Тип: {esc(made.type)} · {esc(made.kind)}\n"
+            + (f"Рубрика: {esc(made.category)}\n" if made.category != CATEGORY_NAME else "")
+            + f"Тип: {esc(made.type)} · {esc(made.kind)}\n"
             f"Объём: {esc(made.volume or '—')} · срок: {made.days} {plural_days(made.days)}\n"
             f"💰 Заказчику {money(made.price)} → тебе {money(made.seller_price)}"
             + (f"\n\n{KWORK_STARTER_LINE}" if starter else "")
@@ -4652,6 +4975,12 @@ class BotApp(CabinetMixin):
             + (f" — из них «Молнией» {today['auto']}" if today["auto"] else ""),
             f"🛠 Работ выполнено: {today['jobs']}",
         ]
+        if self.owner_id is not None:  # совет ассистента — одна строка: что делать завтра первым делом
+            try:
+                advice = await self.assistant_step(self.owner_id)
+                lines.append(f"🧭 Ассистент: {esc(advice.title)}")
+            except Exception:  # noqa: BLE001
+                log.warning("совет ассистента для сводки не посчитался", exc_info=True)
         if self.paid:  # владельцу сервиса — ещё и кто платит
             users = (await self.db.kv_get(USERS_KEY, {})) or {}
             active = sum(1 for info in users.values() if info and subscribed(info, now.timestamp()))
@@ -4685,6 +5014,7 @@ class BotApp(CabinetMixin):
                 next_full = time.monotonic() + interval + random.uniform(0, jitter)
             for step in (
                 self.check_subscriptions,
+                self.refresh_owner_niches,
                 self.scheduled_reports,
                 self.run_scan if full else self.quick_scan,
             ):
