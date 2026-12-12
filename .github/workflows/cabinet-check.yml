@@ -3,7 +3,8 @@ name: cabinet-check
 # Диагностика вручную: чем биржи отвечают чтению с сервера (защита биржи иначе встречает
 # облачный адрес, чем домашний). Ничего не отправляет и состояние не сохраняет: восстанавливает
 # зашифрованный архив, читает «Мои отклики» и «Чат» входом владельца и печатает диагноз; по
-# флажку workzilla — вместо кабинета Kwork страницу заданий Workzilla. Запуск — кнопка Run workflow.
+# флажку workzilla — вместо кабинета Kwork страницу заданий Workzilla; по флажку flru — одну
+# ленту заказов FL.ru без входа. Запуск — кнопка Run workflow.
 
 on:
   workflow_dispatch:
@@ -14,6 +15,10 @@ on:
         default: false
       workzilla:
         description: "Только Workzilla: чем серверу отвечает страница заданий (Kwork не читается)"
+        type: boolean
+        default: false
+      flru:
+        description: "FL.ru: чем серверу отвечает лента заказов — обычным запросом и браузером"
         type: boolean
         default: false
 
@@ -47,4 +52,4 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LOAD: ${{ inputs.load }}
-        run: python -m probes.server_cabinet ${{ inputs.load == true && '--load' || '' }} ${{ inputs.workzilla == true && '--workzilla' || '' }}
+        run: python -m probes.server_cabinet ${{ inputs.load == true && '--load' || '' }} ${{ inputs.workzilla == true && '--workzilla' || '' }} ${{ inputs.flru == true && '--flru' || '' }}

@@ -165,6 +165,7 @@ ruff check flbot tests
 python -m probes.qa            # тесты + клик-тур: все кнопки в обеих копиях бота
 python -m probes.qa --live     # ещё и живая форма отклика Kwork — без отправки
 python -m probes.server_cabinet --live   # живой кабинет Kwork настоящим кодом бота — только чтение, вход владельца
+python -m probes.server_cabinet --flru   # чем отвечает FL.ru: лента заказов обычным запросом и браузером — без входа
 ```
 
 QA-прогон (`probes/qa.py`) играет за семь человек — владелец в основном боте, владелец в

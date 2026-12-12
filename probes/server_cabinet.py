@@ -3,14 +3,16 @@
     python -m probes.server_cabinet             # на сервере: после восстановления состояния
     python -m probes.server_cabinet --live      # на компьютере: входы владельца из ветки state
     python -m probes.server_cabinet --workzilla # только Workzilla, без кабинета Kwork
+    python -m probes.server_cabinet --flru      # только FL.ru: чем отвечает лента заказов
 
 Kwork: открывает вход владельца так же, как бот, на нескольких страницах биржи — каталог,
 настройки, «Мои отклики», «Чат» — и печатает, что из этого вышло: открылась ли страница, какой
 статус ответа, её путь без параметров, на месте ли данные и как наполняется список откликов.
 Затем — настоящий код бота целиком. Workzilla: страница заданий по шагам (карточки витрины,
-данные React, ошибки страницы) и настоящий код адаптера. В выводе только диагноз: без cookies,
-имён заказчиков и идентификаторов. Ничего не отправляет и ничего не сохраняет. Журнал
-публичного репозитория читают все — это здесь учтено.
+данные React, ошибки страницы) и настоящий код адаптера. FL.ru: лента заказов без входа —
+обычным запросом и браузером, с заголовками и первыми словами отказа. В выводе только диагноз:
+без cookies, имён заказчиков и идентификаторов. Ничего не отправляет и ничего не сохраняет.
+Журнал публичного репозитория читают все — это здесь учтено.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import platform
 import re
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from urllib.parse import urlsplit
 
 from flbot.config import ROOT, Env
@@ -237,9 +239,18 @@ def under_load(sessions, chat_id: int, rounds: int = 10) -> None:
     print(f"под обходом каталога: из {rounds} чтений не удалось {failed} · {notes or 'обход не спотыкался'}")
 
 
-def run(sessions, chat_id: int, workzilla: tuple[dict | None, int | None, str] | None = None) -> None:
+def run(
+    sessions,
+    chat_id: int,
+    workzilla: tuple[dict | None, int | None, str] | None = None,
+    flru: bool = False,
+) -> None:
     print(f"машина: {platform.platform()} · Python {platform.python_version()}", flush=True)
-    if "--workzilla" not in sys.argv:
+    if flru:
+        flru_report()
+    # только FL.ru: без кабинета Kwork и без Workzilla — проба занимает полминуты
+    flru_alone = flru and "--workzilla" not in sys.argv and "--load" not in sys.argv
+    if "--workzilla" not in sys.argv and not flru_alone:
         for label, url, ready, _ in PAGES:
             visit(sessions, chat_id, label, url, ready, wait_until="domcontentloaded")
         label, url, ready, _ = PAGES[2]
@@ -255,10 +266,112 @@ def run(sessions, chat_id: int, workzilla: tuple[dict | None, int | None, str] |
             )
     if "--load" in sys.argv and "--workzilla" not in sys.argv:
         under_load(sessions, chat_id)
-    if workzilla is not None:
+    if workzilla is not None and not flru_alone:
         workzilla_report(*workzilla)
         if "--load" in sys.argv:
             asyncio.run(registry_rounds(*workzilla))
+
+
+FLRU_FEEDS = ("https://www.fl.ru/rss/all.xml", "https://fl.ru/rss/all.xml")
+FLRU_CATALOG = "https://www.fl.ru/projects/"
+GUARDS = ("ddos", "qrator", "cloudflare", "akamai", "stormwall", "регион", "стран", "ip-адрес")
+# Заголовки отказа, которые стоит показать: служба и кэш. Cookie и адреса — нет.
+SAFE_HEADERS = ("server", "via", "x-powered-by", "cf-ray", "x-cache", "cache-control", "retry-after")
+
+
+def _shape(status: int, headers, body: bytes) -> str:
+    """Статус, тип, размер и число заказов в ответе — и ничего из самого ответа."""
+    text = body.decode("utf-8", errors="replace")
+    kind = headers.get("content-type", "?")
+    return f"{status} · {kind} · {len(body)} байт · заказов {text.count('<item>')}"
+
+
+def _refused(status: int, headers, body: bytes) -> str:
+    """Чем биржа объяснила отказ: заголовки без cookie и начало текста — без адресов и цифр.
+    Страница защиты может назвать причину или службу, которая не пускает."""
+    shown = {name: headers[name] for name in SAFE_HEADERS if name in headers}
+    text = body.decode("utf-8", errors="replace")
+    text = re.sub(r"<(script|style)\b.*?</\1>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\d{1,3}(?:\.\d{1,3}){3}", "<ip>", text)  # адрес машины — не для журнала
+    text = re.sub(r"\d+", "<n>", re.sub(r"\s+", " ", text)).strip()
+    lower = text.lower()
+    return (
+        f"    заголовки {shown or '—'} · слова защиты: {[word for word in GUARDS if word in lower] or '—'}"
+        f" · статус {status} · текст: «{text[:240]}»"
+    )
+
+
+def flru_report() -> None:
+    """Чем отвечает FL.ru чтению с этой машины. Лента заказов читается без входа, и бот читает
+    её обычным запросом. Дома и, как правило, на сервере это 200, но сервер получал и 403 —
+    здесь та же лента открывается всеми способами, какими бот мог бы её читать (обычный запрос,
+    запрос из браузера, страница в браузере и она же после перезагрузки), чтобы было видно,
+    что именно не пускает и какой запасной путь работает. Только чтение, без входа: печатаются
+    статусы и размеры, а из отказа — заголовки и первые слова его текста."""
+    import httpx
+    from playwright.sync_api import sync_playwright
+
+    from flbot.platforms.browser_launch import launch_browser
+    from flbot.platforms.http_utils import BROWSER_UA
+
+    print(f"\nFL.ru: машина ходит в сеть из {_country()}", flush=True)
+    plain = httpx.Client(headers={"User-Agent": BROWSER_UA}, follow_redirects=True, timeout=45)
+    for url in (*FLRU_FEEDS, FLRU_CATALOG):
+        started = time.monotonic()
+        try:
+            answer = plain.get(url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"обычный запрос {url}: не ответил — {exc.__class__.__name__}", flush=True)
+            continue
+        print(
+            f"обычный запрос {url}: {_shape(answer.status_code, answer.headers, answer.content)}"
+            f" · {time.monotonic() - started:.1f} с",
+            flush=True,
+        )
+        if answer.status_code != 200:
+            print(_refused(answer.status_code, answer.headers, answer.content), flush=True)
+    feed = FLRU_FEEDS[0]
+    with sync_playwright() as playwright, closing(launch_browser(playwright)) as browser:
+        context = browser.new_context(locale="ru-RU", viewport={"width": 1366, "height": 900})
+        started = time.monotonic()
+        try:
+            answer = context.request.get(feed, timeout=60_000)
+            print(
+                f"запрос из браузера: {_shape(answer.status, answer.headers, answer.body())}"
+                f" · {time.monotonic() - started:.1f} с",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"запрос из браузера: не ответил — {reason(exc)}", flush=True)
+        page = context.new_page()
+        for label in ("страница в браузере", "страница второй раз (cookie с первой уже стоят)"):
+            started = time.monotonic()
+            try:
+                response = page.goto(feed, wait_until="domcontentloaded", timeout=60_000)
+                status, headers, body = response.status, response.headers, response.body()
+                print(
+                    f"{label}: {_shape(status, headers, body)} · путь {path_of(page.url)}"
+                    f" · {time.monotonic() - started:.1f} с",
+                    flush=True,
+                )
+                if status != 200:
+                    print(_refused(status, headers, body), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"{label}: не открылась — {reason(exc)}", flush=True)
+            page.wait_for_timeout(5_000)
+
+
+def _country() -> str:
+    """Из какой страны машина ходит в сеть — двумя буквами; сам адрес не печатается."""
+    import httpx
+
+    try:
+        answer = httpx.get("https://ipinfo.io/country", timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        return f"страны, которой не узнать ({exc.__class__.__name__})"
+    code = answer.text.strip()
+    return code if re.fullmatch(r"[A-Z]{2}", code) else f"неизвестной страны (код {answer.status_code})"
 
 
 async def registry_rounds(session: dict | None, owner: int | None, token: str, rounds: int = 3) -> None:
@@ -425,13 +538,17 @@ async def owner_id() -> int | None:
 
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    flru = "--flru" in sys.argv
+    if flru and "--workzilla" not in sys.argv and "--load" not in sys.argv:
+        run(Live({}), 1, None, flru=True)  # лента FL.ru читается без входа — состояние не нужно
+        return
     if "--live" in sys.argv:
         from probes.check_offer_form import _token, live_session
 
         session = live_session("workzilla")
         if session is None:
             raise SystemExit("в сохранении состояния нет входа владельца на Workzilla")
-        run(Live(session), 1, (session, None, _token()))
+        run(Live(session), 1, (session, None, _token()), flru=flru)
         return
     owner = asyncio.run(owner_id())
     if owner is None:
@@ -441,6 +558,7 @@ def main() -> None:
         ReadOnly(Env().telegram_bot_token),
         int(owner),
         (session_store.read("workzilla", int(owner), token), int(owner), token),
+        flru=flru,
     )
 
 
