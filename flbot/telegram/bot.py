@@ -4129,7 +4129,9 @@ class BotApp(CabinetMixin):
         await answer(text, reply_markup=markup)
 
     async def take_assistant_question(self, message: Message) -> None:
-        """Вопрос ассистенту текстом — ответ по цифрам этого же человека."""
+        """Вопрос ассистенту текстом — ответ по цифрам этого же человека: посчитанный совет, его цифры
+        или честное «не знаю». Словами модели ответ не пишется (см. answer_question), так что ждать
+        перегруженную модель из-за вопроса нечего."""
         chat_id = message.chat.id
         question = (message.text or "").strip()
         if question.lower() == BTN_CANCEL or question.startswith("/"):
@@ -4138,21 +4140,10 @@ class BotApp(CabinetMixin):
             await message.answer("Разговор закончен.\n\n" + text, reply_markup=markup)
             return
         facts = await self.assistant_facts(chat_id)
-        step = await self.assistant_step(chat_id, facts)  # модель объясняет совет, а не выдумывает свой
-        try:
-            async with self.waiting_for_model(chat_id):
-                reply = await answer_question(
-                    self.pipeline.chain,
-                    facts_text(facts, asking=True),
-                    question[:1500],
-                    advice=f"{step.title}. {step.text}",
-                )
-        except EngineBusy:
-            await message.answer("Модель сейчас перегружена — спроси ещё раз через пару минут.")
-            return
-        except EngineError as exc:
-            await message.answer(f"Ответить не получилось: {esc(humanize(exc))}. Спроси ещё раз.")
-            return
+        step = await self.assistant_step(chat_id, facts)
+        reply = await answer_question(
+            self.pipeline.chain, facts, question[:1500], advice=f"{step.title}. {step.text}"
+        )
         await message.answer(
             esc(reply), reply_markup=assistant_chat_keyboard(step.button, self.step_callback(step, facts))
         )

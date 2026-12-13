@@ -40,6 +40,7 @@ from aiogram.dispatcher.event.bases import UNHANDLED  # noqa: E402
 from aiogram.types import CallbackQuery, Chat, Document, File, Message, PhotoSize, User  # noqa: E402
 
 from flbot.config import Env, load_config  # noqa: E402
+from flbot.core.assistant import NUMBERS_HEAD  # noqa: E402
 from flbot.core.filters import FilterEngine, Verdict  # noqa: E402
 from flbot.core.persona import Persona, save_persona  # noqa: E402
 from flbot.core.pipeline import Pipeline, Processed  # noqa: E402
@@ -562,10 +563,9 @@ class Model:
                 for category in re.findall(r"^— (.+?): заказов в день", user, re.M)
             ]
             return json.dumps({"rubrics": rubrics}, ensure_ascii=False)
-        if system.startswith("Ты — личный ассистент фрилансера"):  # ответ на вопрос словами
+        if system.startswith("Ты — личный ассистент фрилансера"):  # род вопроса, когда его слов мало
             self.asked = user
-            return "По твоим цифрам первый шаг — открой «📚 Заказы» и отправь готовое письмо. "
-            "Потом вернись сюда: совет обновится."
+            return json.dumps({"kind": "numbers" if "оформлено" in user else "other"}, ensure_ascii=False)
         if system.startswith("Ты помогаешь фрилансеру выставить услуги"):  # идеи услуг по анкете
             return json.dumps(
                 {"ideas": ["бот записи клиентов для барбершопа", "бот напоминаний об оплате"]},
@@ -1074,10 +1074,31 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             await dispatch(app, "message", stage.incoming(actor, "почему меня не берут?", app.bot))
             inspect()
             shown = last_text()
-            if stage.mark() == mark or "отправь готовое письмо" not in shown:
-                bug("ассистент", "вопрос текстом не получил ответа ассистента", shown[:160])
-            if "Откликов отправлено всего" not in model.asked or "почему меня не берут?" not in model.asked:
-                bug("ассистент", "вопрос не дошёл до модели вместе с цифрами человека")
+            advice = await app.assistant_step(actor)
+            # Спрашивал, что делать, — посчитанный совет и ничьи слова больше: живьём модель в свободном
+            # ответе советовала другой шаг и звала к кнопкам, которых в боте нет.
+            if stage.mark() == mark or not shown.startswith(f"{advice.title}. "):
+                bug("ассистент", "на вопрос «что делать» не пришёл посчитанный совет", shown[:160])
+            if model.asked:
+                bug("ассистент", "ясный по словам вопрос ушли к модели", model.asked[:120])
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, "заказов оформлено много?", app.bot))
+            inspect()
+            shown = last_text()
+            if (
+                stage.mark() == mark
+                or not shown.startswith(f"{NUMBERS_HEAD}\n")
+                or "оформлено заказов" not in shown
+            ):
+                bug("ассистент", "вопрос о числах не получил в ответ цифры этого человека", shown[:160])
+            if "заказов оформлено много?" not in model.asked or "Откликов отправлено" in model.asked:
+                bug("ассистент", "род вопроса модель узнаёт по одним словам — без цифр человека")
+            mark = stage.mark()
+            await dispatch(app, "message", stage.incoming(actor, "а какая у тебя модель?", app.bot))
+            inspect()
+            shown = last_text()
+            if stage.mark() == mark or "На это у меня ответа нет" not in shown:
+                bug("ассистент", "вне цифр ассистент не сказал честное «не знаю»", shown[:160])
             await dispatch(app, "message", stage.incoming(actor, "стоп", app.bot))
             inspect()
             if "Разговор закончен" not in last_text():

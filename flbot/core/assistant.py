@@ -18,6 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from flbot.engine.base import EngineError
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json
 from flbot.market.drafts import CATEGORY_NAME
@@ -244,12 +245,9 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     return f"{count} {one if count == 1 else few if few_ok else many}"
 
 
-def facts_text(facts: Facts, *, asking: bool = False) -> str:
-    """Цифры человека словами — для экрана ассистента и для вопроса модели (asking: добавляется,
-    чего модели предлагать нельзя)."""
+def facts_text(facts: Facts) -> str:
+    """Цифры человека словами — для экрана ассистента и для ответа на вопрос о числах."""
     automation = "доступна" if facts.automation else "недоступна в этой копии бота"
-    if asking and not facts.automation:
-        automation += " — она только у подписчиков, не предлагай её включить"
     return "\n".join(
         (
             f"Анкета заполнена: {'да' if facts.persona else 'нет'}",
@@ -395,41 +393,104 @@ def niche_line(niche: Niche, verdict: Verdict | None) -> str:
     return line
 
 
-ASK_SYSTEM = """Ты — личный ассистент фрилансера, который берёт заказы на бирже Kwork с помощью бота: бот \
-пишет отклики и делает работу сам, человек решает и нажимает кнопки. Отвечай на вопрос по его настоящим \
-цифрам — они даны ниже. Простым языком, по-русски, на «ты», коротко — до 700 знаков, без разметки и эмодзи. \
-Главный совет уже посчитан по этим цифрам и дан ниже. Если вопрос о том, что делать, — ответом будет он: \
-объясни своими словами, почему именно это, и как сделать это кнопками бота, а не на сайте биржи. Другого \
-совета не предлагай. Если вопрос о другом — ответь по цифрам; чего в них нет, того не выдумывай и честно \
-скажи, что этого не знаешь. Не обещай результата. Кнопки по имени не называй: нужную бот покажет сам."""
+KIND_SYSTEM = """Ты — личный ассистент фрилансера в Telegram-боте для биржи Kwork. Определи, о чём человек \
+спрашивает. Верни ТОЛЬКО JSON: {"kind": "<advice, numbers или other>"}
+advice — спрашивает, что ему делать, куда поставить кворки, почему его не берут, что улучшить, нужна ли \
+ему какая-то возможность бота (авто-режим и подобное), просит совета.
+numbers — спрашивает о своих числах или том, что у него уже стоит (сколько, как часто, какой режим, \
+включено ли, есть ли у него кворки или примеры).
+other — всё остальное: про бота и технологии, оплата, просьба сделать что-то за него, болтовня."""
+KIND_USER = "ВОПРОС\n{question}"
+KINDS = ("advice", "numbers")
+NOT_IN_NUMBERS = (
+    "На это у меня ответа нет: я считаю по твоим цифрам — заказы, кворки, примеры работ и отклики на Kwork — "
+    "и не буду выдумывать. Спроси, что делать дальше, куда поставить кворки или почему не берут: отвечу по "
+    "твоим числам. Про сам бот и его кнопки — «❓ Помощь» в меню."
+)
+NUMBERS_HEAD = "Твои цифры:"
+# О чём человек спрашивает, сначала судим по словам его вопроса; не узналось — род уточняет модель.
+_ADVICE_QUESTION = re.compile(
+    r"что (?:мне |нам )?(?:делать|сделать|предпринять)|что с |"
+    r"как\b(?!\s*(?:часто|долго|много))|куда|почему|лучше|"
+    r"нужен|нужна|нужно|с чего (?:начать|взяться)|посоветуй|что дальше|как быть|надо ли|стоит ли|"
+    r"что (?:не так|поправить|улучшить)",
+    re.I,
+)
+_NUMBERS_QUESTION = re.compile(
+    r"сколько|как часто|какой (?:у меня |сейчас |стоит )?режим|какой у меня|"
+    r"какие (?:у меня )?(?:цифры|результаты)|моя статистика|(?:включ|выключ|встал|висит|есть) ли|"
+    r"у меня есть",
+    re.I,
+)
+# (о чём спросили, с каких строк цифр начинается ответ)
+_TOPICS = (
+    (r"отклик|ответ|просмотр|посмотр", ("Откликов отправлено", "Из них просмотрено", "Из них оформлено")),
+    (r"кворк", ("Кворков",)),
+    (r"пример|портфоли", ("Примеров",)),
+    (r"заказ", ("Из них оформлено заказов", "Заказов прошло в ленте")),
+    (r"режим|авто|молни", ("Режим:", "Автоматика")),
+    (r"вход|логин|вош", ("Вход на",)),
+    (r"анкет|о себе", ("Анкета",)),
+)
 
-ASK_USER = """ЦИФРЫ
-{facts}
 
-ГЛАВНЫЙ СОВЕТ
-{advice}
-
-ВОПРОС
-{question}"""
-# «нажми кнопку „Запустить бота“» — модель звала к кнопкам, которых в боте нет (видно на живой пробе).
-_NAMED_BUTTON = re.compile(r"кнопк\w*[^.!?«»]{0,30}«[^»]+»|«[^»]{1,40}»[^.!?]{0,20}кнопк", re.I)
+def kind_of(question: str) -> str:
+    """Род вопроса по одним его словам; не узнался — «other», и его уточнит модель."""
+    if _ADVICE_QUESTION.search(question):
+        return "advice"
+    return "numbers" if _NUMBERS_QUESTION.search(question) else "other"
 
 
-def plain_answer(raw: str) -> str:
-    """Ответ модели — обычным текстом: без разметки, списков и фраз про кнопки, которых модель могла
-    выдумать. Опустел — вернуть совет, что уже посчитан."""
-    text = raw.replace("**", "").replace("__", "")
-    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", text)
-    text = re.sub(r"(?m)^\s*[-*+]\s+", "", text)
-    text = re.sub(r"[ \t]{2,}", " ", text).strip()
-    kept = [part for part in re.split(r"(?<=[.!?])\s+", text) if not _NAMED_BUTTON.search(part)]
-    return re.sub(r"\s{2,}", " ", " ".join(kept)).strip()
+def parse_kind(raw: str) -> str | None:
+    """Род вопроса из ответа модели; не по форме — None."""
+    try:
+        data = extract_json(raw)
+    except ValueError:
+        return None
+    kind = data.get("kind") if isinstance(data, dict) else None
+    return kind if kind in KINDS else None
 
 
-async def answer_question(chain: Chain, facts: str, question: str, advice: str = "") -> str:
-    """Ответ ассистента на вопрос человека: по его цифрам, коротко, вокруг совета, что уже посчитан
-    кодом (advice — «заголовок. пояснение»). Перегрузка — EngineBusy, остальные сбои — EngineError."""
-    raw = await chain.complete(
-        ASK_SYSTEM, ASK_USER.format(facts=facts, advice=advice or "не посчитан", question=question)
-    )
-    return (plain_answer(raw) or advice)[:1200]
+async def kind_from_model(chain: Chain, question: str) -> str:
+    """Род вопроса по смыслу — моделью: слова вопроса его не выдали, а по смыслу модель род угадывает
+    (живьём — верно). Модель молчит или отвечает не по форме — «other»: честное «не знаю» лучше выдумки."""
+    try:
+        raw = await chain.complete(KIND_SYSTEM, KIND_USER.format(question=question[:1500]))
+    except EngineError:  # перегрузка и прочие сбои: ответ у человека всё равно будет
+        return "other"
+    return parse_kind(raw) or "other"
+
+
+def numbers_text(facts: Facts, question: str) -> str:
+    """Цифры к вопросу: о чём спросили — те строки; не поняли о чём — все."""
+    lines = facts_text(facts).split("\n")
+    starts = [
+        start
+        for pattern, beginnings in _TOPICS
+        if re.search(pattern, question, re.I)
+        for start in beginnings
+    ]
+    wanted = [line for line in lines if any(line.startswith(start) for start in starts)]
+    return "\n".join([NUMBERS_HEAD, *(wanted or lines)])
+
+
+def spoken_answer(kind: str, advice: str, facts: Facts, question: str) -> str:
+    """Что человек прочтёт. Спрашивал, что делать, — совет, посчитанный по его цифрам. Спрашивал
+    о числах — его же цифры. Остальное — честное «не знаю»."""
+    if kind == "advice":
+        return advice or NOT_IN_NUMBERS
+    if kind == "numbers":
+        return numbers_text(facts, question)
+    return NOT_IN_NUMBERS
+
+
+async def answer_question(chain: Chain, facts: Facts, question: str, advice: str = "") -> str:
+    """Ответ ассистента на вопрос человека — посчитанный, а не сочинённый. Живая проба настоящей
+    моделью: в свободном ответе она звала к кнопкам, которых в боте нет, советовала другой шаг и
+    выдумывала («встроенной ИИ нет»). Поэтому словами модели здесь ничего не говорится: спрашивал,
+    что делать, — совет, что уже посчитан кодом (advice — «заголовок. пояснение»); о числах — его
+    цифры; остальное — «не знаю». Модель лишь узнаёт род вопроса, когда его слов для этого мало."""
+    kind = kind_of(question)
+    if kind == "other":
+        kind = await kind_from_model(chain, question)
+    return spoken_answer(kind, advice, facts, question)

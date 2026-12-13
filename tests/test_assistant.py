@@ -23,12 +23,13 @@ from flbot.core.assistant import (
     parse_verdicts,
     ranked,
 )
+from flbot.engine.base import EngineBusy
 from flbot.engine.chain import Chain
 from flbot.market import drafts, publisher
 from flbot.market.drafts import CATEGORY_NAME, KworkDraft, kwork_problems, system_prompt
 from flbot.models import Order
 from flbot.telegram import bot as bot_module
-from flbot.telegram.keyboards import BTN_ASSISTANT, main_menu
+from flbot.telegram.keyboards import BTN_ASSISTANT, BTN_HELP, main_menu
 from tests.test_market import ANSWER, Scripted
 from tests.test_market_bot import PERSONA, market_app
 from tests.test_tz_files import Click, Note, callbacks
@@ -434,7 +435,7 @@ async def test_assistant_never_sells_automation_to_the_owner_of_the_paid_bot(tmp
     await app.cmd_assistant(note)
     assert "👉 <b>Включи авто-режим</b>" in note.answers[0]  # в основном боте совет на месте
     app.env.payment_text = "Подписка: 500 ₽"  # та же программа — платная копия
-    engine = Scripted(["Шаг — открой заказы и отправь письмо самому."])
+    engine = Scripted([{"kind": "other"}])
     app.pipeline.chain.engines = [engine]
     note = Note(1, "🧭 Ассистент")
     await app.cmd_assistant(note)
@@ -443,42 +444,95 @@ async def test_assistant_never_sells_automation_to_the_owner_of_the_paid_bot(tmp
     await app.cmd_home(home)
     assert "Включи авто-режим" not in home.answers[0]
     await app.cb_assistant(Click(1, "ast:chat"))
-    await app.on_text(Note(1, "как отправлять быстрее?"))
+    step = next_step(await app.assistant_facts(1))
+    asked = Note(1, "как отправлять быстрее?")
+    await app.on_text(asked)
+    mode = Note(1, "какой у меня режим?")
+    await app.on_text(mode)
+    assert asked.answers == [f"{step.title}. {step.text}"]  # совет — посчитанный, не сочинённый
+    assert mode.answers == [
+        f"{assistant.NUMBERS_HEAD}\nРежим: ручной\nАвтоматика бота: недоступна в этой копии бота"
+    ]
     words = ("Молния", "Авто-отклики", "Авто-выполнение", "Авто-сдача", "🤖 Авто", "Включи авто")
-    for text in (note.answers[0], home.answers[0]):
+    for text in (*asked.answers, *mode.answers):
         assert not any(word in text for word in words), text[-300:]
-    asked = next(prompt for prompt in engine.prompts if "как отправлять быстрее?" in prompt)
-    assert "недоступна в этой копии бота" in asked and "не предлагай её включить" in asked
 
 
-async def test_answers_never_name_buttons_the_bot_does_not_have():
-    """Живая проба настоящей моделью: звала к кнопке «Запустить бота», которой в боте нет. Настоящую
-    кнопку бот ставит под ответом сам, а фразы модели про кнопки убираются."""
-    raw = (
-        "**Шаг 1.** Нажми кнопку «Запустить бота» и оставь его там.\n"
-        "- Отправь первый отклик сегодня.\n"
-        "«📚 Заказы» — кнопка, которая нужна."
+async def test_answers_are_computed_and_the_model_only_names_the_kind_of_question():
+    """Живая проба настоящей моделью: в свободном ответе она звала к кнопкам, которых в боте нет,
+    советовала другой шаг и выдумывала («встроенной ИИ нет»). Поэтому ответ считает код: спрашивал,
+    что делать, — посчитанный совет; о числах — его же цифры; остальное — честное «не знаю». Модель
+    лишь называет род вопроса, и только когда его слов для этого мало."""
+    facts = Facts(sent_total=29, viewed=10, orders=2)
+    advice = "Поставь кворки на биржу. Придумано: 5 кворков."
+    model = _chain(Scripted(["любой ответ"]))
+    for question in (
+        "почему меня не берут?",
+        "что мне делать дальше?",
+        "стоит ли включить авто-режим?",
+        "кворки мои куда девать?",
+        "как отправлять быстрее?",
+        "авто-режим нужен?",
+    ):
+        assert await answer_question(model, facts, question, advice=advice) == advice
+    numbers = await answer_question(model, facts, "сколько откликов отправлено и сколько просмотрели?")
+    assert numbers == (
+        "Твои цифры:\nОткликов отправлено всего: 29\nИз них просмотрено заказчиками: 10"
+        "\nИз них оформлено заказов: 2"
     )
-    assert assistant.plain_answer(raw) == "Шаг 1. Отправь первый отклик сегодня."
-    chain = _chain(Scripted(["Нажми кнопку «Запустить бота»."]))  # после чистки пусто — остаётся совет
-    reply = await answer_question(chain, "цифры", "вопрос?", advice="Совет. Пояснение.")
-    assert reply == "Совет. Пояснение."
+    assert model.engines[0].calls == 0  # ясные по словам вопросы — сразу, без модели
+
+    # Слов мало — род называет модель, по одним словам вопроса: цифры человека ей не уходят
+    model = _chain(
+        Scripted(
+            [
+                {"kind": "advice"},
+                {"kind": "numbers"},
+                {"kind": "other"},
+                "не по форме",
+                EngineBusy("перегружена"),
+            ]
+        )
+    )
+    engine = model.engines[0]
+    assert await answer_question(model, facts, "авто-режим мне надо?", advice=advice) == advice
+    assert await answer_question(model, facts, "5 кворков уже на бирже?") == (
+        "Твои цифры:\nКворков на бирже: 0\nКворков придумано и ждут решения: 0"
+    )
+    unknown = await answer_question(model, facts, "а какая у тебя модель?", advice=advice)
+    assert unknown == assistant.NOT_IN_NUMBERS and BTN_HELP in unknown
+    # Модель ответила не по форме или перегружена — честное «не знаю», а не её слова
+    for _ in range(2):
+        unknown = await answer_question(model, facts, "толку от тебя?", advice=advice)
+        assert unknown == assistant.NOT_IN_NUMBERS
+    assert engine.prompts == [
+        "ВОПРОС\nавто-режим мне надо?",
+        "ВОПРОС\n5 кворков уже на бирже?",
+        "ВОПРОС\nа какая у тебя модель?",
+        "ВОПРОС\nтолку от тебя?",
+        "ВОПРОС\nтолку от тебя?",
+    ]
+    assert await answer_question(model, Facts(), "что делать?") == assistant.NOT_IN_NUMBERS  # без совета
 
 
 async def test_assistant_answers_a_question_with_the_persons_own_numbers(tmp_path, monkeypatch):
     app, db, _engine = await market_app(tmp_path, monkeypatch)
-    engine = Scripted(["Первый шаг — добавь примеры работ сегодня."])
+    engine = Scripted([{"kind": "numbers"}])
     app.pipeline.chain.engines = [engine]
     await app.cb_assistant(Click(1, "ast:chat"))
     assert "Задай вопрос" in app.bot.sent[-1]
+    step = next_step(await app.assistant_facts(1))
     question = Note(1, "почему меня не берут?")
     await app.on_text(question)
-    prompt = next(text for text in engine.prompts if "почему меня не берут?" in text)
-    assert "Откликов отправлено всего: 0" in prompt
-    assert "ГЛАВНЫЙ СОВЕТ" in prompt and "Добавь примеры работ" in prompt  # объясняет посчитанный совет
-    assert question.answers == ["Первый шаг — добавь примеры работ сегодня."]
+    assert question.answers == [f"{step.title}. {step.text}"]  # совет — тот же, что на экране ассистента
     assert callbacks(question.sheets[0]) == ["pf:batch", "ast:stop"]  # кнопка совета — от бота
     assert 1 in app._assistant_chat
+    counted = Note(1, "заказов оформлено много?")  # слова род не выдают — спрашивают модель
+    await app.on_text(counted)
+    assert counted.answers == [
+        f"{assistant.NUMBERS_HEAD}\nИз них оформлено заказов: 0\nЗаказов прошло в ленте за неделю: 0"
+    ]
+    assert engine.prompts[-1] == "ВОПРОС\nзаказов оформлено много?"  # цифры человека модели не уходят
     stop = Note(1, "стоп")
     await app.on_text(stop)
     assert 1 not in app._assistant_chat and stop.answers[0].startswith("Разговор закончен")
