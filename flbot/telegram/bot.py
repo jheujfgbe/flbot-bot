@@ -60,6 +60,8 @@ from flbot.core.persona import (
     adopt_legacy_persona,
     load_persona,
     save_persona,
+    working,
+    working_persona,
 )
 from flbot.core.persona_story import STORY_MIN, persona_from_story, story_missing
 from flbot.core.pipeline import (
@@ -284,10 +286,6 @@ KWORKS_ANNOUNCE = (
     "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю пять услуг по твоей анкете, "
     "у каждой своя идея и своя обложка. Первые — небольшие и недорогие: пока нет отзывов, "
     "заказчики берут именно такие. Это несколько минут."
-)
-KWORKS_GOING = (
-    "Анкета есть — делаю кворки: пять услуг по ней, у каждой своя идея и своя обложка. "
-    "Это несколько минут."
 )
 KWORKS_BY_BUTTON = (
     "Придумываю пять кворков по твоей анкете — у каждого своя идея и своя обложка. Это несколько минут."
@@ -622,7 +620,6 @@ class BotApp(CabinetMixin):
         self._market_unconfirmed: dict[int, tuple[str, str, str]] = {}
         self._reading_seller: set[int] = set()  # чаты, у которых сейчас читается кабинет продавца
         self._naming: dict[int, tuple[Persona, float]] = {}  # чат → (черновик анкеты, когда спросили имя)
-        self._kworks_wanted: set[int] = set()  # кому бот обещал кворки, как только появится анкета
         self._kworks_making: set[int] = set()  # чаты, у которых сейчас делается партия кворков
         self._samples_making: set[int] = set()  # …и партия примеров работ
         self._niche_ids: dict[str, str] = {}  # короткий номер → рубрика: название в кнопку не влезает
@@ -686,6 +683,14 @@ class BotApp(CabinetMixin):
         )
 
     async def persona(self, chat_id: int) -> Persona:
+        """Рабочая анкета — по ней бот пишет отклики, придумывает кворки и делает работы: ответы
+        человека плюс то, что бот умеет сам. Заполнена у каждого, даже кто о себе не рассказывал.
+        Менять и сохранять её нельзя — для этого own_persona."""
+        return await working_persona(self.db, chat_id)
+
+    async def own_persona(self, chat_id: int) -> Persona:
+        """Только то, что человек сам сказал о себе: анкета по вопросам показывается и правится
+        по ней, в базе лежит она же."""
         persona = await load_persona(self.db, chat_id)
         self._personas[chat_id] = persona.filled
         return persona
@@ -815,7 +820,7 @@ class BotApp(CabinetMixin):
 
     async def cmd_start(self, message: Message) -> None:
         chat_id = message.chat.id
-        persona = await self.persona(chat_id)
+        own = await self.own_persona(chat_id)
         mode = "🎛 — режим и автоматика" if await self.automation_for(chat_id) else "🎛 — режим"
         if self.is_owner(chat_id):
             text = (
@@ -834,8 +839,11 @@ class BotApp(CabinetMixin):
             )
         if self.paused:
             text += "⏸ Бот на паузе по решению владельца — заказы не собираются."
-        elif not persona.filled:
-            text += "📝 Анкета пуста: без неё отклики не пишутся — нажми «📝 Анкета»."
+        elif not own.filled:
+            text += (
+                "📝 Отклики и кворки уже пишутся на умениях бота. Своё имя и работы расскажешь в "
+                "«📝 Анкета» — отклики станут убедительнее."
+            )
         text += await self.subscription_line(chat_id)
         await message.answer(text, reply_markup=self.menu(chat_id))
         if not self.paused:
@@ -850,7 +858,8 @@ class BotApp(CabinetMixin):
 
     async def cmd_status(self, message: Message) -> None:
         chat_id = message.chat.id
-        persona = await self.persona(chat_id)
+        own = await self.own_persona(chat_id)
+        told = own.short if own.name or own.skills else "умения бота (о себе ещё не рассказывал)"
         chain = self.pipeline.chain
         engine = chain.engines[0] if chain.engines else None
         models = engine.status() if hasattr(engine, "status") else chain.status()
@@ -872,7 +881,7 @@ class BotApp(CabinetMixin):
             f"{MODE_ICONS[mode]} Режим: <b>{MODE_TITLES[mode]}</b>{switches}\n"
             + (f"{sending}\n" if sending else "")
             + ("⏸ Бот на паузе по решению владельца.\n" if paused_by_owner else "")
-            + f"👤 Анкета: {esc(persona.short)}\n"
+            + f"👤 Анкета: {esc(told)}\n"
             f"🔔 Уведомления: {NOTIFY_TITLES[await self.user_notify_mode(chat_id)]}\n"
             f"{await self.subscription_line(chat_id)}"
             f"🧠 Модель: {esc(models)} · вызовов {chain.used} · лимит задаёт тариф Z.ai\n\n"
@@ -1521,19 +1530,21 @@ class BotApp(CabinetMixin):
 
     async def cmd_persona(self, message: Message) -> None:
         chat_id = message.chat.id
-        persona = await self.persona(chat_id)
+        persona = await self.own_persona(chat_id)
         self.wizard.pop(chat_id, None)
         self._tz_mode.pop(chat_id, None)  # дальше текст — рассказ о себе, а не правка ТЗ
         self._story[chat_id] = time.time()
         state = (
             f"Сейчас в анкете: {esc(persona.short)}"
-            if persona.filled
-            else "Анкета пока пуста — отклики без неё не пишутся."
+            if persona.name or persona.skills
+            else "О себе ты ещё ничего не рассказал."
         )
         missing = story_missing(persona)
         await message.answer(
             "📝 <b>Анкета исполнителя</b> — по ней пишутся отклики.\n"
-            f"{state}\n\n"
+            f"{state}\n"
+            "У бота уже есть своя база — скрипты и парсеры, сайты, данные, тексты, документы: на ней "
+            "отклики, кворки и работы пишутся и без рассказа о тебе.\n\n"
             "Расскажи о себе одним сообщением, своими словами: как тебя звать, что умеешь и чем "
             "пользуешься, что уже делал, сколько хочешь получать и сколько часов в день есть на "
             "заказы. Бот сам разложит рассказ по анкете и покажет результат — сохранит только после "
@@ -1580,7 +1591,6 @@ class BotApp(CabinetMixin):
         text = (message.text or "").strip()
         self._story.pop(chat_id, None)
         if text == "/cancel" or text.lower() == BTN_CANCEL:
-            self._kworks_wanted.discard(chat_id)
             await message.answer("Анкета не изменена.", reply_markup=self.menu(chat_id))
             return
         if len(text) < STORY_MIN:
@@ -1593,7 +1603,7 @@ class BotApp(CabinetMixin):
         try:
             async with self.waiting_for_model(chat_id):
                 drafted = await persona_from_story(
-                    self.pipeline.chain, text, await self.persona(chat_id)
+                    self.pipeline.chain, text, await self.own_persona(chat_id)
                 )
         except EngineBusy:
             self._story[chat_id] = time.time()
@@ -1654,7 +1664,7 @@ class BotApp(CabinetMixin):
         try:
             async with self.waiting_for_model(chat_id):
                 drafted = await persona_from_story(
-                    self.pipeline.chain, as_story(kworks), await self.persona(chat_id)
+                    self.pipeline.chain, as_story(kworks), await self.own_persona(chat_id)
                 )
         except EngineBusy:
             await self.say(
@@ -1710,7 +1720,7 @@ class BotApp(CabinetMixin):
         if job is None or order is None:
             await callback.answer("Работа не найдена", show_alert=True)
             return
-        persona = await self.persona(chat_id)
+        persona = await self.own_persona(chat_id)
         summary = re.sub(r"\s+", " ", (job.get("review") or {}).get("summary") or "").strip()
         item = (f"«{order.title}»: {summary}" if summary else f"«{order.title}»")[:200]
         if item.casefold() in [old.casefold() for old in persona.cases]:
@@ -1724,8 +1734,8 @@ class BotApp(CabinetMixin):
         if not persona.filled:
             await self.say(
                 chat_id,
-                "Работа записана. Но анкета всё ещё без имени и умений — отклики не пишутся. "
-                "Расскажи о себе: «📝 Анкета».",
+                "Работа записана в анкету. Имени в ней пока нет — скажи его в «📝 Анкета», и отклики "
+                "уйдут с подписью.",
             )
 
     async def cb_persona(self, callback: CallbackQuery) -> None:
@@ -1754,15 +1764,14 @@ class BotApp(CabinetMixin):
             await callback.answer("Анкета сохранена")
             await self.bot.send_message(
                 chat_id,
-                "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(draft.as_text()),
+                "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(working(draft).as_text()),
                 reply_markup=self.menu(chat_id),
             )
-            await self.kworks_promised(chat_id)  # ждал кворков — теперь они делаются сами
             return
         # «по вопросам»: ответы из рассказа стоят как «Сейчас», точка оставляет их
         self._story.pop(chat_id, None)
         self._tz_mode.pop(chat_id, None)
-        self.wizard[chat_id] = [0, draft or await self.persona(chat_id)]
+        self.wizard[chat_id] = [0, draft or await self.own_persona(chat_id)]
         await callback.answer()
         await self.ask_question(chat_id)
 
@@ -1827,10 +1836,9 @@ class BotApp(CabinetMixin):
         await save_persona(self.db, chat_id, persona)
         self._personas[chat_id] = persona.filled
         await message.answer(
-            "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(persona.as_text()),
+            "✅ <b>Анкета сохранена</b> — так тебя видит бот:\n\n" + esc(working(persona).as_text()),
             reply_markup=self.menu(chat_id),
         )
-        await self.kworks_promised(chat_id)
 
     # --- сканирование ---
 
@@ -2107,11 +2115,12 @@ class BotApp(CabinetMixin):
         ):
             return False
         offers = order.raw.get("offers")
+        budget = order.in_rub(order.budget_min)
         return (
             assessment.fit >= auto.lightning_min_fit
             and (offers is None or offers <= auto.lightning_max_offers)
-            and order.budget_min is not None
-            and order.budget_min >= auto.lightning_min_budget
+            and budget is not None
+            and budget >= auto.lightning_min_budget  # в рублях: порог один на все валюты
         )
 
     async def sender_loop(self) -> None:
@@ -2367,7 +2376,7 @@ class BotApp(CabinetMixin):
                     item for item in items
                     if item.has_draft and item.assessment is not None and item.assessment.fit >= 6
                 ]
-            if chat_id != self.owner_id and (await self.persona(chat_id)).filled:
+            if chat_id != self.owner_id:
                 # Скан пишет черновики под анкету владельца. Пользователю — под его собственную:
                 # список уходит сразу, готовые отклики приезжают за ним карточками.
                 await self.db.mark_delivered(chat_id, keys)
@@ -2440,9 +2449,9 @@ class BotApp(CabinetMixin):
         не шлётся — карточка приходит лишь при оценке не ниже 6. У кого включена авто-отправка,
         подходящий заказ уходит сам — с его входа, под его анкету.
         """
-        persona = await self.persona(chat_id)
-        if not persona.filled or not self.pipeline.chain.ready:
+        if not self.pipeline.chain.ready:
             return 0
+        persona = await self.persona(chat_id)
         budget = min(self.config.engine.user_drafts_per_scan, await self.user_drafts_left(chat_id))
         sending = await self.auto_sender_on(chat_id)  # включена ли для него авто-отправка
         shown = queued = 0
@@ -2816,13 +2825,11 @@ class BotApp(CabinetMixin):
         if self.pipeline.gone(order):
             await callback.answer(CLOSED_ANSWER, show_alert=True)
             return
-        persona = await self.persona(chat_id)
-        if not persona.filled:
-            await callback.answer("Сначала заполни анкету — кнопка «📝 Анкета»", show_alert=True)
-            return
         await callback.answer("Готовлю отклик…")
         async with self.waiting_for_model(chat_id):
-            result = await self.draft_for(order, chat_id, persona, redo=action == "redo")
+            result = await self.draft_for(
+                order, chat_id, await self.persona(chat_id), redo=action == "redo"
+            )
         if isinstance(result, str):
             await self.say(chat_id, result)
             return
@@ -3204,10 +3211,6 @@ class BotApp(CabinetMixin):
                 show_alert=True,
             )
             return
-        persona = await self.persona(chat_id)
-        if not persona.filled:
-            await callback.answer("Сначала заполни анкету — кнопка «📝 Анкета»", show_alert=True)
-            return
         await callback.answer("Беру заказ в работу…")
         await self.start_job(order, requester=chat_id)
 
@@ -3497,10 +3500,7 @@ class BotApp(CabinetMixin):
                 )
                 stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
             return stored, None
-        persona = await self.persona(chat_id)
-        if not persona.filled:
-            return None, "Сначала заполни анкету — кнопка «📝 Анкета»."
-        done = await self.draft_for(order, chat_id, persona, redo=False)
+        done = await self.draft_for(order, chat_id, await self.persona(chat_id), redo=False)
         if isinstance(done, str):
             return None, done
         stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
@@ -3928,7 +3928,7 @@ class BotApp(CabinetMixin):
     async def assistant_facts(self, chat_id: int) -> Facts:
         """Цифры человека для ассистента — всё, что бот и так хранит: анкета, входы, кворки, примеры,
         отклики и что с ними стало по кабинету Kwork."""
-        persona = await self.persona(chat_id)
+        persona = await self.own_persona(chat_id)
         sessions = await self.db.kv_get(f"{SESSIONS_KV}:{chat_id}", {})
         kworks, samples = await self.market_items(KW, chat_id), await self.market_items(PF, chat_id)
         published = {
@@ -3948,6 +3948,9 @@ class BotApp(CabinetMixin):
         }
         return Facts(
             persona=persona.filled,
+            logins=tuple(sorted(name for name, saved in sessions.items() if saved))
+            if isinstance(sessions, dict)
+            else (),
             kwork_login=bool(sessions.get("kwork")) if isinstance(sessions, dict) else False,
             kworks_on_exchange=len(published),
             kworks_listed=bool(listed),
@@ -4109,6 +4112,10 @@ class BotApp(CabinetMixin):
             text, markup = await self.market_panel(chat_id)
             await answer(text, reply_markup=markup)
             return
+        if action == "login":  # вход на любую биржу: панель бирж, без приоритета Kwork
+            if isinstance(callback.message, Message):
+                await self.cmd_sessions(callback.message)
+            return
         if action == "niches":
             _when, rows, current, _ttl = await self.niche_picture(chat_id, fresh=rest == "fresh")
             lines = [f"🔍 <b>Ниша под нас</b> — по заказам, что бот читал на Kwork за {NICHE_DAYS} дней", ""]
@@ -4158,9 +4165,9 @@ class BotApp(CabinetMixin):
         return ROOT / "workspace" / "market"
 
     def known_tools(self, chat_id: int) -> frozenset:
-        """Чем исполнитель умеет пользоваться и без анкеты: владелец — это сам бот, он делает
-        заказы на этом стеке. У остальных кворк обещает только то, что сказано в анкете."""
-        return TOOLS if self.is_owner(chat_id) else frozenset()
+        """Чем исполнитель умеет пользоваться и без анкеты. Исполнитель здесь — сам бот: заказы он
+        делает на этом стеке у каждого человека, а не только у владельца."""
+        return TOOLS
 
     async def market_items(self, kind: MarketKind, chat_id: int) -> dict[str, dict]:
         """Придуманные кворки или примеры этого человека: id → что придумано и поставлено ли уже."""
@@ -4228,13 +4235,6 @@ class BotApp(CabinetMixin):
         """Придумать кворк или пример по анкете и показать карточку; ошибка — сообщением в чат.
         Возвращает, показана ли карточка."""
         persona = await self.persona(chat_id)
-        if not persona.filled:
-            await self.say(
-                chat_id,
-                f"Сначала заполни анкету — кнопка «📝 Анкета»: {kind.name} придумывается только по "
-                "тому, что ты умеешь.",
-            )
-            return False
         items = await self.market_items(kind, chat_id)
         # новый должен заметно отличаться от уже придуманных — в том числе от того, кого он заменяет
         titles = [self.market_object(kind, item).title for item in items.values()]
@@ -4333,31 +4333,9 @@ class BotApp(CabinetMixin):
         return await self.make_batch(KW, chat_id, announce=announce)
 
     async def kworks_from_nothing(self, chat_id: int) -> None:
-        """Кворков на бирже нет — бот сделает их сам. Нет и анкеты — сначала человек расскажет о себе,
-        и тогда кворки сделаются сами, без новой кнопки."""
-        persona = await self.persona(chat_id)
-        if persona.filled:
-            await self.make_kworks(chat_id, announce=KWORKS_ANNOUNCE)
-            return
-        self.wizard.pop(chat_id, None)
-        self._tz_mode.pop(chat_id, None)
-        self._story[chat_id] = time.time()
-        self._kworks_wanted.add(chat_id)
-        await self.bot.send_message(
-            chat_id,
-            "На Kwork у тебя пока нет кворков — сделаю их сам: придумаю пять услуг по тому, что ты "
-            "умеешь, небольшие и недорогие, и нарисую каждому обложку. Но анкеты пока нет — расскажи "
-            "о себе одним сообщением, своими словами: как тебя зовут, что умеешь и чем пользуешься.\n\n"
-            "«стоп» — передумал.",
-            reply_markup=persona_keyboard(),
-        )
-
-    async def kworks_promised(self, chat_id: int) -> None:
-        """Анкета появилась — кворки, которые бот обещал, делаются сразу."""
-        if chat_id not in self._kworks_wanted or not (await self.persona(chat_id)).filled:
-            return
-        self._kworks_wanted.discard(chat_id)
-        await self.make_kworks(chat_id, announce=KWORKS_GOING)
+        """Кворков на бирже нет — бот сделает их сам: по рабочей анкете, где кроме рассказа человека
+        стоят и умения самого бота, поэтому партия получается и у того, кто о себе не говорил."""
+        await self.make_kworks(chat_id, announce=KWORKS_ANNOUNCE)
 
     async def kwork_known_titles(self, chat_id: int) -> list[str]:
         """Названия услуг, которые новый кворк не должен повторять: уже на бирже и придуманные раньше."""
@@ -4553,12 +4531,9 @@ class BotApp(CabinetMixin):
                 )
                 return
             if action == "batch":
-                if not (await self.persona(chat_id)).filled:
-                    await self.make_market(kind, chat_id)  # объяснит, что без анкеты не выйдет
-                else:
-                    await self.make_batch(
-                        kind, chat_id, announce=KWORKS_BY_BUTTON if kind is KW else SAMPLES_GOING
-                    )
+                await self.make_batch(
+                    kind, chat_id, announce=KWORKS_BY_BUTTON if kind is KW else SAMPLES_GOING
+                )
                 return
             await self.make_market(kind, chat_id)
             return
@@ -5204,7 +5179,7 @@ class BotApp(CabinetMixin):
         self.username = me.username or ""
         self.register()
         if self.owner_id is not None:
-            await self.persona(self.owner_id)
+            await self.own_persona(self.owner_id)
             await self.say(
                 self.owner_id,
                 "🚀 <b>Бот запущен</b> — панель всегда под полем ввода."

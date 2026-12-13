@@ -9,6 +9,13 @@ from pydantic import BaseModel, Field
 
 CURRENCY_SYMBOLS = {"RUB": "₽", "USD": "$", "EUR": "€", "BYN": "Br", "KZT": "₸"}
 
+# Сколько рублей в единице валюты заказа — приблизительно. Порог бюджета в настройках один на все
+# биржи и стоит в рублях, а Freelancer.com и MQL5 считают в долларах: пока бюджет сравнивали в
+# валюте заказа, заказ за $50 не проходил порог «от 1 000 ₽», который рублёвый проходит легко
+# (за три дня так срезало 1 293 заказа из 1 353 с Freelancer.com). Точность до процента не нужна —
+# порог грубый; курсы — в декабре 2026, поправить здесь, если уйдут далеко.
+RUB_RATES: dict[str, float] = {"RUB": 1.0, "USD": 80.0, "EUR": 90.0}
+
 # Сколько времени заказ считается живым после того, как биржа показывала его в последний раз.
 # Биржи убирают из выдачи закрытые заказы и те, где нашли исполнителя; круг скана идёт 4–5 минут,
 # часа хватает с запасом на перезапуск бота и одну-две неудачные загрузки каталога.
@@ -80,6 +87,29 @@ class Order(BaseModel):
         else:
             return "бюджет не указан"
         return f"{value} {symbol}".strip()
+
+    def in_rub(self, amount: float | None) -> float | None:
+        """Сумма в валюте заказа — в рублях по приблизительному курсу. None — суммы нет. Валюта
+        неизвестна — считаем рублём: так её сравнивали и прежде, вслепую."""
+        if amount is None:
+            return None
+        return amount * RUB_RATES.get((self.currency or "").upper(), 1.0)
+
+    @property
+    def budget_with_rub(self) -> str:
+        """Бюджет, а для валютных заказов — ещё и примерно в рублях: так видно, о каких деньгах речь
+        и стоит ли откликаться."""
+        text = self.budget_text
+        rate = RUB_RATES.get((self.currency or "").upper())
+        # Сумма в десятки миллионов — не бюджет, а ошибка витрины: пересчитывать её бессмысленно.
+        if not rate or rate == 1.0 or self.budget is None or self.budget > 10_000_000:
+            return text
+        low, high = self.in_rub(self.budget_min), self.in_rub(self.budget_max)
+        if low is not None and high is not None and low != high:
+            rubles = f"от {_amount(low)} до {_amount(high)}"
+        else:
+            rubles = _amount(self.in_rub(self.budget) or 0.0)
+        return f"{text} · ≈ {rubles} ₽"
 
     @property
     def offer_price(self) -> float | None:

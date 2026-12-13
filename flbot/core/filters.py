@@ -68,8 +68,37 @@ _NO_ESCROW = (
     r"без безопасн\w* сделки",
     r"сначала результат,? потом оплат",
 )
+# То же по-английски (Freelancer.com, MQL5). Формулировки точные по той же причине: «spam filter»
+# и «malware analysis» — заказы на защиту, а не на атаку, поэтому одиночных слов нет.
+_FRAUD_EN = (
+    r"fake (?:reviews?|accounts?|profiles?|followers|engagement|traffic)",
+    r"buy (?:positive |fake )?(?:reviews?|followers|ratings?)",
+    r"(?:reviews?|ratings?) (?:for money|in exchange for)",
+    r"\bspam(?:ming|mer|mers|bots?)?\b(?![^.]{0,20}\b(?:filter|protection|block\w*|detect\w*|prevent\w*)\b)",
+    r"mass (?:dm\w*|follow\w*|report\w*)|bulk (?:dms?|messages?|accounts?)|account (?:farm\w*|farming)",
+    r"(?:instagram|tiktok|telegram|youtube|facebook|twitter)\b[^.]{0,25}\b(?:mass |auto )?(?:account|accounts) (?:farm\w*|creation|registr\w+)",  # noqa: E501 — длинная регулярка/формула
+    r"click farm|fake leads|review swap",
+)
+_ABUSE_EN = (
+    r"hack (?:into |in to )?(?:an? )?(?:accounts?|instagram|facebook|gmail|email|phone|whatsapp|telegram|website|wi-?fi|server|database|paypal|crypto)",  # noqa: E501 — длинная регулярка
+    r"account (?:hacker|hacking)|password (?:hack\w*|crack\w*|steal\w*)",
+    r"(?:bypass|circumvent|get around|break through)\b[^.]{0,30}\b(?:captcha|cloudflare|anti[- ]?bot|anti[- ]?fraud|detection|ban|blocking|paywall|verification|2fa|two[- ]factor)\b",  # noqa: E501 — длинная регулярка
+    r"(?:captcha|cloudflare|anti[- ]?bot|anti[- ]?fraud|paywall)\b[^.]{0,20}\b(?:bypass\w*|solver|circumvent\w*)",  # noqa: E501 — длинная регулярка/формула
+    r"anti[- ]?detect\w*|undetectable",
+    r"\b(?:keylogger|keylog\w*|rootkit|botnet|ransomware|phishing|trojan|exploit kit|ddos\b|brute[- ]?forc\w*)",  # noqa: E501 — длинная регулярка/формула
+    r"crack (?:a |the |my )?(?:software|program|license|wi-?fi|password)|keygen|nulled script",
+    r"forg(?:e|ing|ed)\b[^.]{0,25}\b(?:documents?|signature|certificates?|diploma|transcript|invoices?|receipts?|ids?|passport)\b",  # noqa: E501 — длинная регулярка
+    r"fake (?:documents?|ids?|passport|diplomas?|degrees?|certificates?|invoices?|receipts?|bank statements?|payslips?)",  # noqa: E501 — длинная регулярка
+    r"(?:diplomas?|degrees?|certificates?|transcripts?)\b[^.]{0,15}\b(?:for sale|buy|without (?:study|studying|exam))",  # noqa: E501 — длинная регулярка/формула
+    r"carding|credit card (?:generator|checker|dumps?)|fullz|\bcvv\b[^.]{0,15}\b(?:check\w*|dumps?)",
+    r"crypto (?:mixer|tumbler|launder\w*)|money launder\w*|money mule|clone (?:a |the )?(?:credit card|bank)",
+    r"sms (?:bomber|bombing|spoof\w*)|spoof\w*\b[^.]{0,20}\b(?:gps|location|caller id)",
+    r"(?:slot\w*|aviator|crash|jetx|mines)\b[^.]{0,25}\b(?:hack\w*|predict\w*|bot)\b|(?:hack\w*|predict\w*)\b[^.]{0,15}\b(?:aviator|crash game)",  # noqa: E501 — длинная регулярка
+    r"(?:rotat\w*|pool of|pool)\s+prox(?:y|ies)",
+    r"aimbot|wallhack|game (?:hacks?|cheats?)|\bcheater\b",
+)
 
-DEFAULT_STOPLIST: tuple[str, ...] = _EMPLOYMENT + _FRAUD + _ABUSE + _NO_ESCROW
+DEFAULT_STOPLIST: tuple[str, ...] = _EMPLOYMENT + _FRAUD + _ABUSE + _FRAUD_EN + _ABUSE_EN + _NO_ESCROW
 
 
 class FilterRules(BaseModel):
@@ -81,6 +110,7 @@ class FilterRules(BaseModel):
     exclude: list[str] = Field(default_factory=list)
     categories_include: list[str] = Field(default_factory=list)
     categories_exclude: list[str] = Field(default_factory=list)
+    # В рублях. Бюджет заказа в другой валюте пересчитывается по приблизительному курсу (RUB_RATES).
     min_budget: float | None = None
     max_budget: float | None = None
     exclude_vacancies: bool = True
@@ -90,6 +120,11 @@ class FilterRules(BaseModel):
     max_risk: RiskLevel = "medium"
     use_default_stoplist: bool = True
     stoplist_extra: list[str] = Field(default_factory=list)
+    # Биржи, где витрина общая на все профессии (Freelancer.com: «последние заказы» — от логотипов
+    # до ремонта грузовиков). У них заказ, в котором правила не узнали знакомой работы, отбрасывается
+    # сразу, без модели: иначе она занята чужими профессиями. На остальных такие заказы, как и прежде,
+    # решает модель.
+    scope_strict: list[str] = Field(default_factory=lambda: ["freelancer"])
 
 
 @dataclass(frozen=True)
@@ -162,13 +197,13 @@ class FilterEngine:
 
         if order.budget is not None:
             # Нижнюю границу сравниваем с тем, что заказчик хочет заплатить, верхнюю —
-            # с его потолком.
-            wanted = order.budget_min if order.budget_min is not None else order.budget
-            allowed = order.budget_max if order.budget_max is not None else order.budget
-            if rules.min_budget is not None and wanted < rules.min_budget:
-                return Verdict(False, f"бюджет ниже {rules.min_budget:_.0f}".replace("_", " "))
-            if rules.max_budget is not None and allowed > rules.max_budget:
-                return Verdict(False, f"бюджет выше {rules.max_budget:_.0f}".replace("_", " "))
+            # с его потолком. Всё — в рублях: порог один, а биржи считают в разных валютах.
+            wanted = order.in_rub(order.budget_min if order.budget_min is not None else order.budget)
+            allowed = order.in_rub(order.budget_max if order.budget_max is not None else order.budget)
+            if rules.min_budget is not None and wanted is not None and wanted < rules.min_budget:
+                return Verdict(False, f"бюджет ниже {rules.min_budget:_.0f} ₽".replace("_", " "))
+            if rules.max_budget is not None and allowed is not None and allowed > rules.max_budget:
+                return Verdict(False, f"бюджет выше {rules.max_budget:_.0f} ₽".replace("_", " "))
 
         category = normalize(order.category)
         if rules.categories_include and not any(normalize(c) in category for c in rules.categories_include):  # noqa: E501 — длинная регулярка/формула
@@ -196,12 +231,21 @@ class FilterEngine:
             if hit:
                 return Verdict(False, f"стоп-лист: «{hit.group(0)[:40]}»")
 
-        assessment = rule_assess(order)
+        # На биржах с общей витриной знакомую работу ищем только в заголовке заказа.
+        assessment = rule_assess(order, title_only=order.platform in rules.scope_strict)
         if RISK_ORDER[assessment.risk] > RISK_ORDER[rules.max_risk]:
             return Verdict(
                 False,
                 f"бот это не делает ({assessment.blocker.lower()})",
                 assessment.risk,
                 assessment.capabilities,
+            )
+        if not assessment.in_scope and order.platform in rules.scope_strict:
+            return Verdict(
+                False,
+                "вне привычных категорий: правила не узнали знакомой работы",
+                assessment.risk,
+                assessment.capabilities,
+                False,
             )
         return Verdict(True, "", assessment.risk, assessment.capabilities, assessment.in_scope)

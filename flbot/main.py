@@ -16,7 +16,7 @@ from aiogram.exceptions import TelegramConflictError
 
 from flbot.config import ROOT, BotConfig, Env, load_config
 from flbot.core.filters import FilterEngine
-from flbot.core.persona import Persona, adopt_legacy_persona, load_persona
+from flbot.core.persona import Persona, adopt_legacy_persona, working_persona
 from flbot.core.pipeline import Pipeline, order_card
 from flbot.db import Database
 from flbot.engine.chain import Chain
@@ -68,7 +68,7 @@ async def dry_run(limit: int) -> None:
     try:
         production = await Database.open(DB_PATH)
         owner = await production.kv_get(OWNER_KEY)
-        persona = await load_persona(production, owner) if owner else Persona()
+        persona = await working_persona(production, owner) if owner else Persona()
         await production.close()
         print(f"Модели: {pipeline.chain.models}")
         print("Анкета: " + persona.as_text()[:300])
@@ -101,7 +101,7 @@ async def run_job(ref: str) -> None:
         if owner is None:
             sys.exit("Владелец ещё не писал боту — анкеты нет.")
         await adopt_legacy_persona(db, owner)
-        persona = await load_persona(db, owner)
+        persona = await working_persona(db, owner)
         from flbot.executor.runner import JobRunner
 
         folder = ROOT / "workspace" / "jobs" / f"{platform}-{external_id}"

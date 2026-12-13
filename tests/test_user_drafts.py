@@ -105,10 +105,13 @@ async def test_every_person_has_their_own_draft_and_nobody_sees_a_foreign_one(tm
         stored, problem = await app.draft_for_send(order, USER)
         assert problem is None and stored["text"] == GOOD_REPLY and stored["persona_key"] == "5"
         assert engine.calls == calls  # свой черновик уже есть — модель не зовём
+        # Человек, который о себе ничего не рассказывал: раньше — «сначала заполни анкету», теперь
+        # письмо пишется на умениях бота — под его же рабочую анкету.
         stored, problem = await app.draft_for_send(order, STRANGER)
-        assert stored is None and "Сначала заполни анкету" in problem and len(app.bot.sent) == 1
+        assert problem is None and stored is not None and stored["persona_key"] == "6"
+        assert engine.calls == calls + 1 and len(app.bot.sent) == 1
         assert await app.offer_days(order, USER) == 2 and await app.offer_days(order, OWNER) == 2
-        assert await app.offer_days(order, STRANGER) is None
+        assert await app.offer_days(order, STRANGER) == 2
     finally:
         await db.close()
 

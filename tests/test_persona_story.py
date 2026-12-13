@@ -91,7 +91,9 @@ async def test_story_becomes_a_questionnaire_only_after_the_person_approves(tmp_
         intro = Note(1, "")
         await app.cmd_persona(intro)
         shown = intro.answers[0]
-        assert "Анкета пока пуста" in shown and "своими словами" in shown and "Не хватает" in shown
+        # Своя анкета пуста, но работать бот может и на своей базе — об этом сказано прямо
+        assert "О себе ты ещё ничего не рассказал" in shown and "своя база" in shown
+        assert "своими словами" in shown and "Не хватает" in shown
         assert callbacks(intro.sheets[0]) == ["pers:ask", "pers:kwork"] and app.story_active(1)
         assert not (await load_persona(db, 1)).filled  # ничего не сохранено, пока человек не сказал «верно»
 

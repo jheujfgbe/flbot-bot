@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -188,13 +189,23 @@ class Database:
         return orders
 
     async def pending_orders(self, limit: int = 60) -> list[Order]:
-        """Заказы, по которым ещё не принято решение: свежие вперёд."""
+        """Заказы, по которым ещё не принято решение: свежие вперёд, не больше limit у каждой биржи.
+
+        Предел — на биржу, а не на всех сразу: иначе плодовитая биржа (Freelancer.com приносит
+        полтораста заказов за обход) занимает весь список, и остальные не доходят до модели.
+        Порядок между биржами выстраивает конвейер (fair_order).
+        """
         cursor = await self.conn.execute(
             "SELECT * FROM orders WHERE status = 'new' "
-            "ORDER BY COALESCE(published_at, fetched_at) DESC LIMIT ?",
-            (limit,),
+            "ORDER BY COALESCE(published_at, fetched_at) DESC"
         )
-        return [order_from_row(row) for row in await cursor.fetchall()]
+        taken: Counter[str] = Counter()
+        rows = []
+        for row in await cursor.fetchall():
+            if taken[row["platform"]] < limit:
+                taken[row["platform"]] += 1
+                rows.append(row)
+        return [order_from_row(row) for row in rows]
 
     async def get_order(self, platform: str, external_id: str) -> Order | None:
         cursor = await self.conn.execute(

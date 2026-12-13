@@ -9,7 +9,7 @@ from pathlib import Path
 
 from flbot.config import ROOT, Env, load_config
 from flbot.core.filters import FilterEngine
-from flbot.core.persona import Persona, save_persona
+from flbot.core.persona import Persona, load_persona, save_persona
 from flbot.core.pipeline import Pipeline
 from flbot.db import Database
 from flbot.engine.base import EngineBusy
@@ -114,14 +114,17 @@ async def test_kwork_is_invented_from_the_questionnaire_and_shown_with_buttons(t
     assert not list((tmp_path / "workspace" / "market").iterdir())  # картинка отправлена — файл убран
 
 
-async def test_without_a_questionnaire_nothing_is_invented(tmp_path, monkeypatch):
+async def test_without_a_questionnaire_a_kwork_is_invented_on_the_bots_own_skills(tmp_path, monkeypatch):
     app, db, engine = await market_app(tmp_path, monkeypatch)
     await save_persona(db, 1, Persona())
     await app.cb_market(Click(1, "kw:new"))
-    await app.cb_market(Click(1, "pf:new"))
-    assert engine.calls == 0
-    assert "Сначала заполни анкету" in app.bot.sent[-1] and "кворк" in app.bot.sent[-2]
-    assert "пример" in app.bot.sent[-1]
+    # Раньше здесь было «Сначала заполни анкету» — и кворков не было вообще. Теперь анкета у каждого:
+    # умения бота плюс то, что рассказал человек (здесь — ничего).
+    assert engine.calls == 2 and "Сначала заполни анкету" not in "".join(app.bot.sent)
+    saved = (await db.kv_get("kwork_drafts:1", {}))[await stored_id(db)]
+    assert saved["draft"]["title"] == ANSWER["title"]
+    assert (await load_persona(db, 1)).skills == []  # в базе — только слова человека, без базы бота
+    assert "парсеры на Python" in engine.prompts[1]  # а модели ушла рабочая анкета — с базой
 
 
 async def test_price_and_days_buttons_turn_and_are_saved(tmp_path, monkeypatch):
@@ -427,12 +430,12 @@ async def test_first_kworks_are_small_and_cheap_while_the_exchange_has_none(tmp_
     assert bot_module.KWORK_STARTER_LINE not in app.bot.photos[-1]
 
 
-async def test_batch_button_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
-    app, db, engine = await market_app(tmp_path, monkeypatch)
+async def test_batch_button_works_without_a_questionnaire(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    app.pipeline.chain.engines = [ByPrompt()]
     await save_persona(db, 1, Persona())
     await app.cb_market(Click(1, "kw:batch"))
-    assert engine.calls == 0 and "Сначала заполни анкету" in app.bot.sent[-1]
-    assert not await db.kv_get("kwork_drafts:1", {})
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # по базе бота, без рассказа человека
 
 
 async def test_batch_stops_at_the_first_model_failure(tmp_path, monkeypatch):
@@ -548,12 +551,11 @@ async def test_samples_batch_stops_at_the_first_model_failure(tmp_path, monkeypa
     assert "Модель сейчас перегружена" in app.bot.sent[-2] and "1 пример ждёт решения" in app.bot.sent[-1]
 
 
-async def test_samples_batch_without_a_questionnaire_only_explains(tmp_path, monkeypatch):
-    app, db, engine = await market_app(tmp_path, monkeypatch)
+async def test_samples_batch_works_without_a_questionnaire(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch, [SAMPLE] * 5)
     await save_persona(db, 1, Persona())
     await app.cb_market(Click(1, "pf:batch"))
-    assert engine.calls == 0 and "Сначала заполни анкету" in app.bot.sent[-1]
-    assert not await db.kv_get("pf_drafts:1", {})
+    assert len(await db.kv_get("pf_drafts:1", {})) == 5 and engine.calls == 5
 
 
 async def test_second_press_while_samples_are_being_drawn_starts_no_second_batch(tmp_path, monkeypatch):

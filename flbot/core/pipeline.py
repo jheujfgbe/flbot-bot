@@ -109,7 +109,7 @@ def order_card(
     if markup:
         title = f"<b>{title}</b>"
 
-    head = [f"🌐 {platform_title(order)}", f"💰 {order.budget_text}"]
+    head = [f"🌐 {platform_title(order)}", f"💰 {order.budget_with_rub}"]
     offers = order.raw.get("offers")
     if offers is not None:
         head.append(f"👥 откл. {offers}")
@@ -180,7 +180,7 @@ def digest_line(processed: Processed, number: int, markup: bool = False) -> str:
     """Одна строка дайджеста: заказ целиком не влезет в общее сообщение."""
     order, assessment = processed.order, processed.assessment
     esc = html.escape if markup else (lambda text: text)
-    head = [f"💰 {order.budget_text}", f"🌐 {platform_title(order)}"]
+    head = [f"💰 {order.budget_with_rub}", f"🌐 {platform_title(order)}"]
     offers = order.raw.get("offers")
     if offers is not None:
         head.append(f"👥 {offers}")
@@ -228,17 +228,38 @@ def digest_page(
     return header + body
 
 
-def priority(order: Order) -> tuple[int, int] | tuple[int]:
-    """Порядок выдачи: Kwork по числу откликов, остальное — как пришло (свежие раньше)."""
-    if order.platform == "kwork":
-        offers = order.raw.get("offers")
-        return (0, offers if offers is not None else 999)
-    return (1,)
+def priority(order: Order) -> tuple[int, int, float]:
+    """Порядок внутри одной биржи: где меньше конкурентов, тем раньше — Kwork, MQL5 и Freelancer.com
+    пишут число откликов прямо в карточке; у кого счётчика нет, те идут свежими вперёд.
+
+    Биржи между собой равны: раньше Kwork стоял первым всегда, и при лимите черновиков за круг
+    остальные ждали. Теперь их чередует fair_order.
+    """
+    offers = order.raw.get("offers")
+    moment = order.published_at or order.fetched_at
+    stamp = moment.timestamp() if moment else 0.0
+    return (0, offers, -stamp) if offers is not None else (1, 0, -stamp)
+
+
+def fair_order(orders: list[Order], limit: int) -> list[Order]:
+    """Очередь на круг: по одному заказу от каждой биржи по очереди. Какая бы ни была плодовитая,
+    ни одна не занимает лимит черновиков целиком. Внутри биржи — priority; чья очередь в раунде
+    первой — у кого заказ свежее. limit — сколько заказов взять всего."""
+    lanes: dict[str, list[Order]] = {}
+    for order in sorted(orders, key=priority):
+        lanes.setdefault(order.platform, []).append(order)
+    queues = sorted(lanes.values(), key=lambda lane: priority(lane[0])[2])  # у priority третье — минус время
+    result: list[Order] = []
+    while len(result) < limit and any(queues):
+        for queue in queues:
+            if queue and len(result) < limit:
+                result.append(queue.pop(0))
+    return result
 
 
 def rank(item: Processed) -> tuple:
     """Порядок в списке уже оценённых заказов: первыми — быстрые, работы на пару часов; за ними
-    как обычно (у Kwork — где меньше откликов). Новичку без отзывов заказчики достаются на том,
+    где меньше конкурентов и что свежее. Новичку без отзывов заказчики достаются на том,
     что нужно сегодня, поэтому такие заказы не должны прятаться в конце списка."""
     quick = item.assessment is not None and item.assessment.quick
     return (not quick, *priority(item.order))
@@ -271,17 +292,14 @@ class Pipeline:
     async def pending(self, registry, limit: int = 60, quick: bool = False) -> list[Order]:
         """Свежие заказы с бирж плюс те, что не успели обработать в прошлый круг.
 
-        Первыми идут заказы Kwork с меньшим числом откликов: там отклик бесплатный,
-        а шансы выше там, где конкуренция меньше. quick=True — быстрый обход: только самое
-        новое с бирж, которые это умеют.
+        Биржи идут наравне: по одному заказу от каждой по очереди, внутри биржи — где меньше
+        конкурентов. quick=True — быстрый обход: только самое новое с бирж, которые это умеют.
         """
         await self.db.add_orders(await registry.fetch_orders(quick=quick))
         # Прочитана только та биржа, что обновила время: у прочих «давно не видели» ничего не значит.
         now = datetime.now(UTC)
         self.seen_ok = {platform: now for platform in getattr(registry, "fetched", ())}
-        pending = await self.db.pending_orders(limit)
-        pending.sort(key=priority)
-        return pending
+        return fair_order(await self.db.pending_orders(limit), limit)
 
     async def process_one(
         self,

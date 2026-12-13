@@ -21,6 +21,7 @@ from flbot.core.assistant import (
     facts_text,
     next_step,
     niche_table,
+    numbers_text,
     parse_verdicts,
     ranked,
 )
@@ -130,14 +131,27 @@ def test_verdicts_keep_only_the_rubrics_that_were_asked_about():
 # --- что делать сейчас ---
 
 
-def test_next_step_walks_the_path_from_the_questionnaire_to_the_orders():
-    """Порядок советов и есть логика: сначала то, без чего следующего шага нет."""
+def test_next_step_walks_the_path_from_the_login_to_the_orders():
+    """Порядок советов и есть логика: сначала то, без чего следующего шага нет. Анкета — не условие:
+    в её основе умения самого бота, поэтому рассказ о себе — совет в конце, а не первый шаг."""
     ready = Facts(
-        persona=True, kwork_login=True, kworks_on_exchange=5, samples_saved=5,
-        sent_total=8, viewed=4, orders=1, shown_week=120,
+        persona=True,
+        kwork_login=True,
+        logins=("kwork", "flru"),
+        kworks_on_exchange=5,
+        samples_saved=5,
+        sent_total=8,
+        viewed=4,
+        orders=1,
+        shown_week=120,
     )
-    assert next_step(Facts()).callback == "pers:ask"
-    assert next_step(Facts(persona=True)).callback == "ses:login:kwork"
+    # входов нет ни на одну биржу — первый шаг вход на любую из них, не на Kwork
+    empty = next_step(Facts())
+    assert empty.title == "Войди на биржу" and empty.callback == "ast:login" and "Kwork" not in empty.text
+    assert next_step(Facts(persona=True)).callback == "ast:login"  # пустая анкета больше не задерживает
+    # вход есть, но не на Kwork: шагов про кворки и примеры нет — сразу про отклики
+    elsewhere = next_step(Facts(logins=("flru", "mql5"), sent_total=0, shown_week=120))
+    assert elsewhere.title == "Отправь первый отклик" and "Кворки и примеры" not in elsewhere.text
     first = next_step(Facts(persona=True, kwork_login=True))
     assert first.title == "Сделай первые кворки" and first.callback == "kw:batch"
     waiting = next_step(Facts(persona=True, kwork_login=True, kworks_waiting=3))
@@ -172,6 +186,25 @@ def test_next_step_walks_the_path_from_the_questionnaire_to_the_orders():
     )
     done = next_step(ready)
     assert done.title == "Всё расставлено — дело за откликами" and "заказов 1" in done.text
+    # о себе не рассказал — совет в конце: со своим именем и работами письмо убедительнее
+    untold = next_step(replace(ready, persona=False))
+    assert untold.title == "Расскажи о себе" and untold.callback == "pers:ask"
+    assert "умениях бота" in untold.text
+    # советы по профилю продавца — только про Kwork: без входа туда их цифр нет
+    not_kwork = replace(ready, kwork_login=False, logins=("flru",), viewed=1, orders=0)
+    assert next_step(not_kwork).title == "Всё расставлено — дело за откликами"
+    assert "цена первых кворков" not in next_step(not_kwork).text
+
+
+def test_facts_name_the_exchanges_the_person_logged_in_to():
+    lines = facts_text(Facts(logins=("mql5", "flru", "kwork"))).split("\n")
+    assert lines[1] == "Входы на биржи: FL.ru, Kwork, MQL5"
+    assert facts_text(Facts()).split("\n")[1] == "Входы на биржи: нет ни на одну"
+    own, silent = facts_text(Facts(persona=True)).split("\n")[0], facts_text(Facts()).split("\n")[0]
+    assert own == "Анкета своя: имя и умения названы"
+    assert silent == "Анкета своя: пустая — отклики идут на умениях бота"
+    asked = numbers_text(Facts(logins=("kwork", "flru")), "на какие биржи я вошёл?")
+    assert "Входы на биржи: FL.ru, Kwork" in asked and "Кворков" not in asked
 
 
 def test_the_assistant_says_when_it_knows_only_the_kworks_it_published_itself():

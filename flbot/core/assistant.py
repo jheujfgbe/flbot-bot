@@ -18,11 +18,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from flbot.core.pipeline import PLATFORM_TITLES
 from flbot.engine.base import EngineError
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json
 from flbot.market.drafts import CATEGORY_NAME
-from flbot.platforms.kwork import CATEGORY_TITLES, KworkAdapter
+from flbot.platforms.kwork import CATEGORY_TITLES
 
 DAYS = 7  # за сколько дней считать спрос: меньше — шумно, больше — биржа успевает поменяться
 LOW_RIVALS = 5  # столько предложений на заказ и меньше — конкурентов мало
@@ -213,7 +214,8 @@ def _round(value: float | None) -> str:
 class Facts:
     """Что у человека уже стоит на пути к заказу — по ним ассистент находит узкое место."""
 
-    persona: bool = False
+    persona: bool = False  # рассказал о себе имя и умения (умения бота в основе анкеты и так)
+    logins: tuple[str, ...] = ()  # биржи, на которые у него есть вход
     kwork_login: bool = False
     kworks_on_exchange: int = 0
     kworks_listed: bool = False  # список услуг прочитан из кабинета кнопкой «📥 Взять с Kwork»
@@ -253,10 +255,15 @@ def facts_text(facts: Facts) -> str:
     if facts.kworks_on_exchange and not facts.kworks_listed:
         # Кабинет продавца бот читает только кнопкой: без неё он знает лишь те услуги, что выложил сам.
         kworks += " — столько бот знает сам; об остальных расскажет «📥 Взять с Kwork» в «📝 Анкета»"
+    # Входы — в порядке бирж у бота, а не как легли в хранилище
+    order = list(PLATFORM_TITLES)
+    named = sorted(facts.logins, key=lambda name: order.index(name) if name in order else len(order))
+    logins = ", ".join(PLATFORM_TITLES.get(name, name) for name in named) or "нет ни на одну"
+    own = "имя и умения названы" if facts.persona else "пустая — отклики идут на умениях бота"
     return "\n".join(
         (
-            f"Анкета заполнена: {'да' if facts.persona else 'нет'}",
-            f"Вход на Kwork: {'есть' if facts.kwork_login else 'нет'}",
+            f"Анкета своя: {own}",
+            f"Входы на биржи: {logins}",
             kworks,
             f"Кворков придумано и ждут решения: {facts.kworks_waiting}",
             f"Примеров работ сохранено: {facts.samples_saved}, ждут решения: {facts.samples_waiting}",
@@ -271,23 +278,23 @@ def facts_text(facts: Facts) -> str:
 
 
 def next_step(facts: Facts) -> Step:
-    """Что делать сейчас: первое незакрытое место пути «анкета → вход → кворки → примеры →
-    отклики → заказы». Порядок и есть логика: бессмысленно звать в новую рубрику человека,
-    у которого кворки ещё не поставлены."""
-    if not facts.persona:
+    """Что делать сейчас: первое незакрытое место пути «вход → кворки → примеры → отклики →
+    заказы». Биржи равны: первый шаг — вход на любую из них, а шаги про кворки и примеры —
+    только про Kwork, поэтому появляются лишь у того, у кого есть вход туда. Порядок и есть
+    логика: бессмысленно звать в новую рубрику человека, у которого кворки ещё не поставлены.
+
+    Анкета не задерживает: в её основе у каждого стоят умения самого бота, поэтому рассказ о себе —
+    совет в конце, а не условие."""
+    if not facts.logins and not facts.kwork_login:
         return Step(
-            "Заполни анкету",
-            "По анкете пишутся отклики и придумываются кворки — без неё работать не с чего.",
-            "📝 Анкета",
-            "pers:ask",
+            "Войди на биржу",
+            "Заказы бот читает и без входа, но писать от твоего имени — откликаться, ставить кворки — "
+            "может только со своим входом. Выбери биржу, где у тебя аккаунт.",
+            "🌐 Биржи",
+            "ast:login",
         )
     if not facts.kwork_login:
-        return Step(
-            "Войди на Kwork",
-            "Без входа бот не откликается от твоего имени и не ставит кворки.",
-            "🌐 Войти на Kwork",
-            f"ses:login:{KworkAdapter.id}",
-        )
+        return _after_kwork(facts)
     if facts.kworks_waiting:
         return Step(
             "Поставь кворки на биржу",
@@ -320,12 +327,18 @@ def next_step(facts: Facts) -> Step:
             "🖼 Сразу 5 примеров",
             "pf:batch",
         )
+    return _after_kwork(facts)
+
+
+def _after_kwork(facts: Facts) -> Step:
+    """Шаги, одинаковые для всех бирж: отклики, авто-режим, ниша, рассказ о себе."""
     if not facts.sent_total:
         by_hand = " или доверь это авто-режиму" if facts.automation else ""
+        ready = "Кворки и примеры стоят, " if facts.kwork_login else ""
         return Step(
             "Отправь первый отклик",
-            "Кворки и примеры стоят, откликов ещё не было. Заказы приходят на отклики: открой заказы и "
-            f"отправь готовое письмо{by_hand}.",
+            f"{ready}откликов ещё не было. Заказы приходят на отклики: открой заказы и отправь готовое "
+            f"письмо{by_hand}.",
             "📚 Заказы",
             "home:orders",
         )
@@ -358,7 +371,8 @@ def next_step(facts: Facts) -> Step:
             "✨ 5 кворков в этой рубрике",
             "ast:niche",  # номер рубрики бот припишет сам: название в кнопку не влезает
         )
-    if facts.sent_total >= 5 and facts.viewed < facts.sent_total * 0.35:
+    # Дальше советы по профилю продавца на Kwork: и цифры откликов с просмотрами оттуда же.
+    if facts.kwork_login and facts.sent_total >= 5 and facts.viewed < facts.sent_total * 0.35:
         return Step(
             "Отклики открывают редко",
             f"Отправлено {facts.sent_total}, просмотрено {facts.viewed}. Заказчик решает по профилю, "
@@ -367,7 +381,7 @@ def next_step(facts: Facts) -> Step:
             "🛒 Кворки",
             "ast:market",
         )
-    if facts.sent_total >= 5 and not facts.orders:
+    if facts.kwork_login and facts.sent_total >= 5 and not facts.orders:
         return Step(
             "Тебя читают, но не берут",
             f"Отправлено {facts.sent_total}, просмотрено {facts.viewed}, заказов пока нет. Без "
@@ -376,10 +390,22 @@ def next_step(facts: Facts) -> Step:
             "🛒 Кворки",
             "ast:market",
         )
+    if not facts.persona:
+        return Step(
+            "Расскажи о себе",
+            "Отклики и кворки пишутся на умениях бота — они в основе анкеты у каждого. Своего имени и "
+            "своих работ в анкете нет: с ними письмо убедительнее, а подпись стоит под каждым откликом.",
+            "📝 Анкета",
+            "pers:ask",
+        )
+    ending = (
+        "Если письма открывают, а не отвечают — первым делом смотри на цену первых кворков."
+        if facts.kwork_login
+        else "Больше откликов — больше заказов."
+    )
     return Step(
         "Всё расставлено — дело за откликами",
-        f"Откликов всего {facts.sent_total}, просмотрено {facts.viewed}, заказов {facts.orders}. Если "
-        "письма открывают, а не отвечают — первым делом смотри на цену первых кворков.",
+        f"Откликов всего {facts.sent_total}, просмотрено {facts.viewed}, заказов {facts.orders}. {ending}",
         "📚 Заказы",
         "home:orders",
     )
@@ -434,7 +460,8 @@ _TOPICS = (
     (r"пример|портфоли", ("Примеров",)),
     (r"заказ", ("Из них оформлено заказов", "Заказов прошло в ленте")),
     (r"режим|авто|молни", ("Режим:", "Автоматика")),
-    (r"вход|логин|вош", ("Вход на",)),
+    # «кворков на бирже» — не про входы: биржа упоминается, только когда о ней спрашивают
+    (r"вход|логин|вош|(?:каких|какие|какую) бирж", ("Входы на биржи",)),
     (r"анкет|о себе", ("Анкета",)),
 )
 

@@ -307,9 +307,9 @@ STORY_ANSWER = {
 }
 
 
-async def test_without_a_questionnaire_the_bot_asks_for_a_story_and_then_makes_kworks_itself(
-    tmp_path, monkeypatch
-):
+async def test_without_a_questionnaire_an_empty_exchange_gets_kworks_right_away(tmp_path, monkeypatch):
+    """Раньше бот просил сначала рассказать о себе и делал кворки лишь после «✅ Всё верно» — владелец:
+    «он не заполняет кворки вообще». Теперь анкета у каждого: умения бота плюс рассказ человека."""
     from flbot.core.persona import Persona, save_persona
 
     app, db, _engine = await market_app(tmp_path, monkeypatch)
@@ -319,36 +319,11 @@ async def test_without_a_questionnaire_the_bot_asks_for_a_story_and_then_makes_k
     monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
 
     await app.cb_persona(Click(1, "pers:kwork"))
-    shown = app.bot.sent[-1]
-    assert "нет кворков — сделаю их сам" in shown and "расскажи о себе" in shown
-    assert engine.calls == 0 and 1 in app._kworks_wanted  # без анкеты кворки не придумываются
-
-    story = "Меня зовут Саня. Умею боты на python и парсеры сайтов. Хочу от 3000 за заказ, 4 часа в день."
-    note = Note(1, story)
-    await app.on_text(note)
-    assert "Вот что получилось из рассказа" in note.answers[0]
-    assert not (await db.kv_get("kwork_drafts:1", {}))  # анкета ещё не сохранена — кворков нет
-
-    await app.cb_persona(Click(1, "pers:save"))  # «✅ Всё верно»
-    assert len(await db.kv_get("kwork_drafts:1", {})) == 5  # обещанные кворки сделались сами
-    assert any(bot_module.KWORKS_GOING in text for text in app.bot.sent)
+    assert len(await db.kv_get("kwork_drafts:1", {})) == 5
+    assert any(bot_module.KWORKS_ANNOUNCE in text for text in app.bot.sent)
     assert "5 кворков ждут решения" in app.bot.sent[-1]
-    assert not app._kworks_wanted
-
-
-async def test_saying_stop_cancels_the_kworks_the_bot_promised(tmp_path, monkeypatch):
-    from flbot.core.persona import Persona, save_persona
-
-    app, db, engine = await market_app(tmp_path, monkeypatch)
-    await save_persona(db, 1, Persona())
-    monkeypatch.setattr(bot_module, "read_seller_kworks", fake_reader([]))
-    await app.cb_persona(Click(1, "pers:kwork"))
-    assert 1 in app._kworks_wanted
-
-    note = Note(1, "стоп")
-    await app.on_text(note)
-    assert "Анкета не изменена" in note.answers[0] and 1 not in app._kworks_wanted
-    assert engine.calls == 0
+    assert not any("расскажи о себе" in text for text in app.bot.sent)
+    assert (await load_persona(db, 1)).skills == []  # рассказ человека не выдумывался и не сохранялся
 
 
 async def test_new_kworks_do_not_repeat_what_is_already_on_the_exchange(tmp_path, monkeypatch):

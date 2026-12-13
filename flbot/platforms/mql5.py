@@ -3,6 +3,11 @@
 Разметка стабильная, читается обычным HTTP без входа. Карточка:
 .job-item с заголовком, бюджетом в USD, описанием, числом заявок и датой.
 Заказы в основном про MQL4/5, Python-автоматизацию — подходит исполнителю-разработчику.
+
+Читается английская витрина (/en/job). Русская (/ru/job) отдаёт всем — гостю, вошедшему и просто
+продавцу — только пять старых заказов и без страниц: с ней бот за три дня получил один заказ
+(2026-12-13). Английская открыта полностью: 20 заказов на страницу, восемь страниц; названия и
+описания в ней по-английски, отклик пишется на языке заказа.
 """
 
 from __future__ import annotations
@@ -15,29 +20,39 @@ from flbot.models import Order
 from flbot.platforms.base import PlatformAdapter
 from flbot.platforms.http_utils import HttpClient
 
-JOB_URL = "https://www.mql5.com/ru/job"
+JOB_URL = "https://www.mql5.com/en/job"
+SITE = "https://www.mql5.com"
 
 _BLOCK = re.compile(
     r'<div class="job-item">.*?'
-    r'(?=<div class="job-item">|<div class="block-jobs-list__pagination")',
+    r'(?=<div class="job-item">|<div class="block-jobs-list__pagination)',
     re.S,
 )
-_LINK = re.compile(r'href="(?:https://www\.mql5\.com)?(/ru/job/(\d+))"[^>]*>([^<]+)')
+_LINK = re.compile(r'href="(?:https://www\.mql5\.com)?(/(?:ru|en)/job/(\d+))"[^>]*>([^<]+)')
 _BUDGET = re.compile(
     r'<span class="budget">\s*(?P<lo>[\d\s]+)(?:\s*-\s*(?P<hi>[\d\s]+))?'
     r"(?:\s*<span>\s*(?P<cur>[A-Z]+)\s*</span>)?"
 )
 _DESC = re.compile(r'<div class="job-item__text">\s*(.*?)\s*</div>', re.S)
-_OFFERS = re.compile(r"<strong>(\d+)</strong>\s*Заявок")
+_OFFERS = re.compile(r"<strong>(\d+)</strong>\s*(?:Заявок|Applications)", re.I)
 _DATE = re.compile(r'<time class="job-item__date" datetime="([^"]+)"')
-_CATEGORY = re.compile(r'href="/ru/job/[a-z-]+"[^>]*>([^<]+)</a>\s*</span>')
+_CATEGORY = re.compile(
+    r'href="(?:https://www\.mql5\.com)?/(?:ru|en)/job/[a-z-]+"[^>]*>([^<]+)</a>\s*</span>'
+)
 
 
 def _strip(markup: str) -> str:
     return html_mod.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", markup))).strip()
 
 
+def page_url(base: str, number: int) -> str:
+    """Адрес N-й страницы витрины: первая — без номера, дальше /page2, /page3…"""
+    return base.rstrip("/") if number <= 1 else f"{base.rstrip('/')}/page{number}"
+
+
 def parse_page(page: str) -> list[Order]:
+    """Карточки витрины. «Personal job» — заказ для приглашённого исполнителя, ссылки на него нет:
+    такие карточки пропускаются."""
     orders: list[Order] = []
     for block in _BLOCK.findall(page):
         link = _LINK.search(block)
@@ -66,7 +81,7 @@ def parse_page(page: str) -> list[Order]:
                 external_id=link.group(2),
                 title=_strip(link.group(3)),
                 description=_strip(description.group(1)) if description else "",
-                url=f"https://www.mql5.com{link.group(1)}",
+                url=f"{SITE}{link.group(1)}",
                 budget_min=low,
                 budget_max=high,
                 currency=currency,
@@ -93,11 +108,10 @@ class Mql5Adapter(PlatformAdapter):
         orders: list[Order] = []
         seen: set[str] = set()
         for number in range(1, self.pages + 1):
-            url = self.job_url if number == 1 else f"{self.job_url}?page={number}"
             try:
-                page_orders = parse_page(await self.http.get_text(url))
+                page_orders = parse_page(await self.http.get_text(page_url(self.job_url, number)))
             except Exception:  # noqa: BLE001 — одна страница не глушит остальные
-                break
+                break  # следующие страницы без этой бесполезны
             for order in page_orders:
                 if order.key not in seen:
                     seen.add(order.key)
