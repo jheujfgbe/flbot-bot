@@ -18,6 +18,7 @@ from flbot.core.assistant import (
     Verdict,
     answer_question,
     better_niche,
+    facts_text,
     next_step,
     niche_table,
     parse_verdicts,
@@ -171,6 +172,19 @@ def test_next_step_walks_the_path_from_the_questionnaire_to_the_orders():
     )
     done = next_step(ready)
     assert done.title == "Всё расставлено — дело за откликами" and "заказов 1" in done.text
+
+
+def test_the_assistant_says_when_it_knows_only_the_kworks_it_published_itself():
+    """Кабинет продавца бот читает кнопкой «📥 Взять с Kwork». Без неё он знает лишь те услуги, что
+    выложил сам, — и говорит об этом, а не выдаёт своё число за полное: у владельца на бирже три
+    активных, а ассистент писал «1»."""
+    lines = facts_text(Facts(kworks_on_exchange=1)).split("\n")
+    assert lines[2].startswith("Кворков на бирже: 1 — столько бот знает сам")
+    assert "📥 Взять с Kwork" in lines[2]
+    assert facts_text(Facts(kworks_on_exchange=4, kworks_listed=True)).split("\n")[2] == (
+        "Кворков на бирже: 4"
+    )
+    assert facts_text(Facts()).split("\n")[2] == "Кворков на бирже: 0"
 
 
 # --- кворк в другой рубрике ---

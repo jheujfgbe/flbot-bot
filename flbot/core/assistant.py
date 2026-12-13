@@ -216,6 +216,7 @@ class Facts:
     persona: bool = False
     kwork_login: bool = False
     kworks_on_exchange: int = 0
+    kworks_listed: bool = False  # список услуг прочитан из кабинета кнопкой «📥 Взять с Kwork»
     kworks_waiting: int = 0
     samples_waiting: int = 0
     samples_saved: int = 0
@@ -248,11 +249,15 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
 def facts_text(facts: Facts) -> str:
     """Цифры человека словами — для экрана ассистента и для ответа на вопрос о числах."""
     automation = "доступна" if facts.automation else "недоступна в этой копии бота"
+    kworks = f"Кворков на бирже: {facts.kworks_on_exchange}"
+    if facts.kworks_on_exchange and not facts.kworks_listed:
+        # Кабинет продавца бот читает только кнопкой: без неё он знает лишь те услуги, что выложил сам.
+        kworks += " — столько бот знает сам; об остальных расскажет «📥 Взять с Kwork» в «📝 Анкета»"
     return "\n".join(
         (
             f"Анкета заполнена: {'да' if facts.persona else 'нет'}",
             f"Вход на Kwork: {'есть' if facts.kwork_login else 'нет'}",
-            f"Кворков на бирже: {facts.kworks_on_exchange}",
+            kworks,
             f"Кворков придумано и ждут решения: {facts.kworks_waiting}",
             f"Примеров работ сохранено: {facts.samples_saved}, ждут решения: {facts.samples_waiting}",
             f"Откликов отправлено всего: {facts.sent_total}",

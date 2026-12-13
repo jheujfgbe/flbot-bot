@@ -3934,7 +3934,8 @@ class BotApp(CabinetMixin):
         published = {
             self.market_object(KW, item).title for item in kworks.values() if item.get("sent")
         }
-        published |= set(_strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", [])))
+        listed = _strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", []))
+        published |= set(listed)
         offers = await self.offer_records(chat_id)
         states = [
             record.get("state") for record in offers.values() if isinstance(record, dict)
@@ -3949,6 +3950,7 @@ class BotApp(CabinetMixin):
             persona=persona.filled,
             kwork_login=bool(sessions.get("kwork")) if isinstance(sessions, dict) else False,
             kworks_on_exchange=len(published),
+            kworks_listed=bool(listed),
             kworks_waiting=len(await self.market_waiting(KW, chat_id)),
             samples_waiting=len(await self.market_waiting(PF, chat_id)),
             samples_saved=sum(1 for item in samples.values() if item.get("sent")),
