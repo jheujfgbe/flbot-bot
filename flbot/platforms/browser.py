@@ -97,10 +97,28 @@ PLATFORMS: dict[str, dict] = {
         "login_url_part": "/login",
         "note": (
             "заказы читаются; отклик — вручную: биржа пускает к ставкам после заполнения профиля "
-            "(навыки, подтвердить почту, профиль), а часть заказов — только при балансе от $20"
+            "(навыки, подтвердить почту, профиль), а часть заказов — только при балансе от $20; "
+            "на бесплатном аккаунте — всего 6 ставок в месяц"
         ),
     },
 }
+
+
+# Ключ входа и ключ заказов одной биржи везде одинаковы, кроме Freelancer.com: вход лежит
+# под «freelancercom», а заказы этой биржи в базе — «freelancer». Из одного ключа в другой
+# переходят только этими двумя функциями — иначе вход, подтверждённый в «🌐 Биржи», не найдётся.
+LOGIN_FOR = {"freelancer": "freelancercom"}
+ORDER_FOR = {login: orders for orders, login in LOGIN_FOR.items()}
+
+
+def login_platform(orders: str) -> str:
+    """Ключ входа на биржу по ключу её заказов."""
+    return LOGIN_FOR.get(orders, orders)
+
+
+def order_platform(login: str) -> str:
+    """Ключ заказов биржи по ключу её входа."""
+    return ORDER_FOR.get(login, login)
 
 
 class SessionError(Exception):
@@ -360,6 +378,7 @@ class SendResult:
     screenshot: Path | None = None  # снимок страницы: до подтверждения и при любой неудаче
     needs_confirm: bool = False  # форма заполнена и ждёт «✅ Подтвердить»
     unconfirmed: bool = False  # кнопку нажали, а ответ биржи не распознан — решает человек
+    closed: bool = False  # кнопки отклика на странице нет: заказ закрыт — биржа тут ни при чём
     # Текст страницы после нажатия: если человек скажет «отклик ушёл», бот выучит по нему надпись,
     # которой Kwork подтверждает отправку.
     after_text: str = ""
@@ -764,7 +783,7 @@ def _run_offer_page(
         try:
             opened = _open_logged_in(stack, playwright, sessions, platform, chat_id, order_id)
         except OrderClosed as closed:
-            return SendResult(False, NO_OFFER_BUTTON, closed.screenshot)
+            return SendResult(False, NO_OFFER_BUTTON, closed.screenshot, closed=True)
         if isinstance(opened, str):
             return SendResult(False, opened)
         source, context, page = opened
@@ -790,7 +809,7 @@ def _run_offer_page(
             page.locator("button").filter(has_text=SUBMIT_BUTTON).last.click(timeout=10_000)
             if _wait_for_sent(page):
                 sessions.remember(context, page, platform, chat_id, source)
-                return SendResult(True, "✅ Отклик отправлен на Kwork")
+                return SendResult(True, f"✅ Отклик отправлен на {PLATFORMS[platform]['title']}")
             text = (
                 "Kwork не подтвердил отправку, и я ничего не отметил как отправленное. Снимок "
                 "прилагаю. Перед повтором загляни в «Мои отклики» на Kwork — вдруг отклик всё же ушёл."

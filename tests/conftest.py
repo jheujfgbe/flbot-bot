@@ -7,6 +7,16 @@ import asyncio
 import aiosqlite
 import pytest
 
+from flbot.telegram.bot import BotApp
+
+
+@pytest.fixture(autouse=True)
+def no_holds(monkeypatch):
+    """Проверки логики автоотправки не ждут человеческой выдержки перед откликом — иначе каждый
+    тест с очередью держал бы минуту. Сама выдержка проверяется отдельно (tests/test_auto_pacing.py)
+    с явными сроками: там тест ставит свои значения поверх этих нулей."""
+    monkeypatch.setattr(BotApp, "HOLDS", {"lightning": (0, 0), "auto_replies": (0, 0)})
+
 
 @pytest.fixture(autouse=True)
 async def tidy_loop(monkeypatch):

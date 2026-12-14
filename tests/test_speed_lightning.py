@@ -439,32 +439,50 @@ async def test_lightning_sends_reports_and_counts_it_as_its_own(tmp_path, monkey
         await db.close()
 
 
-async def test_auto_sending_stops_itself_after_two_failures_in_a_row(tmp_path, monkeypatch):
+async def test_auto_sending_stops_itself_only_after_three_failures_in_a_row(tmp_path, monkeypatch):
+    """Две неудачи подряд 10 декабря 2026 года выключили авто-отклики владельца на три дня — из-за
+    временного сбоя (Kwork не открылся с сервера), о котором он не вспомнил. Теперь первые две дают
+    паузу и возвращаются сами, и только третья подряд выключает — да и тогда «Главное» напоминает."""
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await lightning_app(db)
-        await stored(db, best("1"))
-        await stored(db, best("2"))
+        for number in ("1", "2", "3"):
+            await stored(db, best(number))
         attempts: list[str] = []
 
         async def send(chat_id, order, text):
             attempts.append(order.external_id)
-            return SendResult(False, "Kwork не открыл страницу заказа")
+            return SendResult(False, "Страница заказа не открылась: TimeoutError")
 
         monkeypatch.setattr(app, "send_offer", send)
         await app.auto_send(1, best("1"), "lightning")
         assert attempts == ["1"] and app.config.auto.lightning  # одна неудача — не повод выключаться
         assert not await app.replied_keys(1)  # неудачная отправка откликом не считается
+        low, high = (part * 60 for part in bot_module.PAUSES[0])
+        assert low <= app.cooling(1, "kwork") <= high  # первая — пауза на полчаса-час
+        assert "подождёт до" in app.bot.sent[-1] and "вернётся сама" in app.bot.sent[-1]
         await app.auto_send(1, best("2"), "lightning")
-        assert attempts == ["1", "2"]
-        assert not app.config.auto.lightning  # две подряд — выключилась сама
+        assert attempts == ["1"]  # пока пауза — бирже, которая только что отказала, не шлём
+        assert "не стала отправлять отклик" in app.bot.sent[-1] and app._auto_fails[1] == 1
+        assert_well_formed(app.bot.sent)
+        app._cooldown.clear()  # первая пауза прошла
+        await app.auto_send(1, best("2"), "lightning")
+        assert attempts == ["1", "2"] and app.config.auto.lightning  # вторая — ещё работает
+        low, high = (part * 60 for part in bot_module.PAUSES[1])
+        assert low <= app.cooling(1, "kwork") <= high  # но пауза уже на три-шесть часов
+        assert "2-я подряд" in app.bot.sent[-1] and "вернётся сама" in app.bot.sent[-1]
+        app._cooldown.clear()  # и эта прошла
+        await app.auto_send(1, best("3"), "lightning")
+        assert attempts == ["1", "2", "3"]
+        assert not app.config.auto.lightning  # три подряд — выключилась сама
         assert (await db.kv_get(bot_module.AUTO_KV))["lightning"] is False  # и осталась выключенной
-        assert "2-я неудача подряд" in app.bot.sent[-1]
+        assert "3-я неудача подряд" in app.bot.sent[-1]
         assert (await app.stats.snapshot())["today"]["auto"] == 0
         assert_well_formed(app.bot.sent)
-        assert await app.auto_line(1) is None
+        assert await app.auto_line(1) == bot_module.AUTO_STOPPED_HINT  # «Главное» напоминает, не молчит
         await app.cb_auto(FakeCallback(1, "cfg:lightning"))
         assert app.config.auto.lightning and app._auto_fails[1] == 0  # включил снова — счёт заново
+        assert "Молния: работает" in await app.auto_line(1)  # и напоминание ушло
     finally:
         await db.close()
 
@@ -485,6 +503,7 @@ async def test_daily_limit_and_a_crash_are_told_apart(tmp_path, monkeypatch):
 
         monkeypatch.setattr(app, "send_offer", boom)
         app._replies["count"]["kwork"] = {}
+        app._auto_log.clear()  # и за час лимит не выбран
         app.spawn(app.sender_loop())
         await app.auto_act(1, best("2"))
         await drained(app)

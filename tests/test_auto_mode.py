@@ -520,11 +520,11 @@ async def test_daily_limit_and_failures_are_counted_per_person(tmp_path):
             app.count_reply(OWNER, "kwork")
         assert app.replies_left(OWNER, "kwork") == 0 < app.replies_left(USER, "kwork")
 
-        await app.auto_failed(USER, best("1"), "lightning", "Kwork не открыл страницу заказа")
-        await app.auto_failed(USER, best("2"), "lightning", "Kwork не открыл страницу заказа")
+        for number in ("1", "2", "3"):
+            await app.auto_failed(USER, best(number), "lightning", "Kwork не открыл страницу заказа")
         assert not (await app.person_auto(USER)).lightning  # себе он авто-отправку выключил…
         assert app.config.auto.lightning  # …а у владельца она работает
-        assert "2-я неудача подряд" in app.bot.sent[-1]
+        assert "3-я неудача подряд" in app.bot.sent[-1]
     finally:
         await db.close()
 
