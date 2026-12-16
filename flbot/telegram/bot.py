@@ -200,6 +200,7 @@ from flbot.telegram.keyboards import (
     FILTER_EDIT_KEYS,
     NOTIFY_MODES,
     PAGE_SIZE,
+    SHORT_MARK,
     access_decision_keyboard,
     access_panel_keyboard,
     assistant_chat_keyboard,
@@ -912,6 +913,8 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith("ast:"))(self.cb_assistant)
         dp.callback_query(F.data.startswith("nb:"))(self.cb_newbie)
         dp.callback_query(F.data == "noop")(self.noop_callback)
+        # Кнопка с укороченным id заказа разворачивается до обработчиков — во всех, не только в меню.
+        dp.callback_query.outer_middleware(self.expand_short_key)
         # Последние три — общий приём: любой файл, любое фото или видео, любой текст. Они должны
         # стоять в конце, иначе заберут сообщения себе раньше кнопок панели и команд.
         dp.message(F.document)(self.on_document)
@@ -920,6 +923,17 @@ class BotApp(CabinetMixin):
         # Нажатие кнопки из старого сообщения Telegram отклоняет («query is too old») —
         # не считаем это ошибкой бота.
         self.dp.errors.register(self.on_callback_too_old)
+
+    async def expand_short_key(self, handler, event: CallbackQuery, data: dict):
+        """Внешняя прослойка кнопок: id заказа, укороченный ради предела Telegram (keyboards.fit_key),
+        заменить полным — обработчики знают только полные ключи. Хвост совпал у двух заказов или
+        заказа нет в базе — остаётся как есть: обработчик честно ответит «не найден»."""
+        if event.data and SHORT_MARK in event.data:
+            head, _, tail = event.data.partition(SHORT_MARK)
+            full = await self.db.order_id_by_tail(head.rstrip(":").rsplit(":", 1)[-1], tail)
+            if full:
+                event.data = f"{head}{full}"
+        return await handler(event, data)  # так aiogram передаёт данные дальше по цепочке
 
     async def on_callback_too_old(self, event: ErrorEvent) -> bool:
         """Обработчику ошибок aiogram отдаёт одно событие с исключением внутри. Чужую ошибку

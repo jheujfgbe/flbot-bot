@@ -215,6 +215,16 @@ class Database:
         row = await cursor.fetchone()
         return order_from_row(row) if row else None
 
+    async def order_id_by_tail(self, platform: str, tail: str) -> str | None:
+        """Полный id заказа по его последним знакам — кнопка с укороченным id (keyboards.fit_key).
+        None — заказа нет или с таким концом несколько: тогда лучше не угадывать."""
+        cursor = await self.conn.execute(
+            "SELECT external_id FROM orders WHERE platform = ? AND substr(external_id, -?) = ?",
+            (platform, len(tail), tail),
+        )
+        rows = await cursor.fetchall()
+        return rows[0][0] if len(rows) == 1 else None
+
     async def get_order_full(self, platform: str, external_id: str) -> dict | None:
         """Сырая строка заказа, включая статус и решение модели."""
         cursor = await self.conn.execute(

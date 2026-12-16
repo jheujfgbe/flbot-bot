@@ -656,6 +656,32 @@ async def seed(db: Database, app: BotApp, scenario: Scenario, folder: Path) -> N
         await db.save_decision("kwork", order.external_id, passed=True, decision=item.to_dict())
         if draft:
             await db.save_proposal("kwork", order.external_id, draft, persona_key=str(actor))
+    # Заказ Freelancer.com с длинным id-«слагом»: в кнопку он не влезает (предел Telegram — 64 байта),
+    # в кнопке стоит укороченный — тур проверяет, что бот разворачивает его до обработчиков.
+    slug = "build-a-modern-responsive-website-for-my-small-business-with-online-store-40870345"
+    long_id = Order(
+        platform="freelancer",
+        external_id=slug,
+        title="Собрать интернет-магазин на Tilda",
+        description="Каталог на 300 товаров, корзина, приём оплаты. Подробности в переписке.",
+        url=f"https://www.freelancer.com/projects/php/{slug}",
+        budget_min=300,
+        budget_max=800,
+        currency="USD",
+        free_to_reply=True,
+    )
+    await db.add_orders([long_id])
+    await db.conn.execute(
+        "UPDATE orders SET fetched_at = ?, seen_at = ? WHERE platform = ? AND external_id = ?",
+        (now, now, long_id.platform, long_id.external_id),
+    )
+    item = Processed(
+        long_id,
+        Verdict(True, "", "low", (), True),
+        Assessment(can_execute=True, fit=8, clarity=8, hours=6, risk="low", days=2, proposal=LETTERS[1]),
+    )
+    await db.save_decision("freelancer", slug, passed=True, decision=item.to_dict())
+    await db.save_proposal("freelancer", slug, LETTERS[1], persona_key=str(actor))
     work = folder / f"job-{re.sub(r'[^а-яa-z0-9]+', '-', scenario.name.lower())}"
     work.mkdir()
     (work / "README.txt").write_text("Готово", encoding="utf-8")
@@ -815,6 +841,9 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 bug("маршрут", f"кнопка «{button.text}» ({data}) не обрабатывается")
             if (stage.mark(), len(stage.alerts)) == before:
                 bug("молчит", f"кнопка «{button.text}» ({data}): ни ответа, ни сообщения")
+            if "~" in data and any("не найден" in alert for alert in stage.alerts[before[1]:]):
+                # кнопка с укороченным id заказа: бот должен был развернуть его до обработчика
+                bug("кнопка", f"кнопка с длинным id заказа не нашла заказ ({data})")
             if data == "nb:persona":  # «📝 Анкета» у новичка включает рассказ о себе — выходим из него
                 await say("стоп")
                 inspect()

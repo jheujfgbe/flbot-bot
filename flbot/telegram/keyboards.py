@@ -89,6 +89,37 @@ def order_key(item: Processed) -> str:
     return f"{item.order.platform}:{item.order.external_id}"
 
 
+# Telegram принимает в callback_data не больше 64 байт — длинную кнопку отвергает вместе со всем
+# сообщением (BUTTON_DATA_INVALID). Freelancer.com даёт заказам id-«слаги» по 50–60 знаков: список
+# заказов с такой кнопкой не уходил в чат, а после трёх неудач заказы помечались показанными.
+CALLBACK_BYTES = 64
+SHORT_MARK = "~"  # укороченный id в кнопке: платформа, «~» и последние знаки полного id
+SHORT_TAIL = 24
+
+
+def fit_key(prefix: str, key: str) -> str:
+    """Ключ заказа для кнопки с этим prefix: целиком, если влезает в предел, иначе укороченный.
+    Укороченный обратно разворачивает бот до обработчиков (BotApp.expand_short_key)."""
+    if len((prefix + key).encode()) <= CALLBACK_BYTES:
+        return key
+    platform, _, external_id = key.partition(":")
+    return f"{platform}:{SHORT_MARK}{external_id[-SHORT_TAIL:]}"
+
+
+def fitted(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    """Клавиатура без кнопок, которых Telegram не примет: одна длинная не должна ронять сообщение."""
+    kept = [
+        [
+            button
+            for button in row
+            if getattr(button, "callback_data", None) is None
+            or len(button.callback_data.encode()) <= CALLBACK_BYTES
+        ]
+        for row in rows
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[row for row in kept if row])
+
+
 def _on_off(value: bool) -> str:
     return "вкл ✅" if value else "выкл"
 
@@ -166,10 +197,11 @@ def digest_keyboard(
         rows.append(nav)
     for offset, item in enumerate(items):
         key = order_key(item)
+        button = fit_key("card:", key)  # проверки — по полному ключу, в кнопку — какой влезет
         row = [
             InlineKeyboardButton(
                 text="📝 отклик" if key in ready_keys else "📖 карточка",
-                callback_data=f"card:{key}",
+                callback_data=f"card:{button}",
             )
         ]
         if item.order.url:
@@ -178,9 +210,9 @@ def digest_keyboard(
             title = item.order.title[:width] + ("…" if len(item.order.title) > width else "")
             row.append(InlineKeyboardButton(text=f"{number}. 🔗 {title}", url=item.order.url))
         if key in sendable_keys:
-            row.append(InlineKeyboardButton(text="📤", callback_data=f"send:{key}"))
+            row.append(InlineKeyboardButton(text="📤", callback_data=f"send:{button}"))
         rows.append(row)
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return fitted(rows)
 
 
 def card_keyboard(
@@ -197,7 +229,7 @@ def card_keyboard(
     а «Выполнить ТЗ» остаётся: заказ закрывается и тогда, когда заказчик выбрал этого исполнителя.
     edited — этот человек уже поправил ТЗ или приложил файлы (у каждого свои).
     files — сколько файлов заказчик приложил к заказу на самой бирже: их можно получить сюда."""
-    key = order_key(item)
+    key = fit_key("tzreset:", order_key(item))  # самый длинный prefix этой клавиатуры
     rows = []
     if gone:
         rows.append([InlineKeyboardButton(text="⛔ Отклик уже поздно — заказ закрыт", callback_data="noop")])
@@ -240,11 +272,12 @@ def card_keyboard(
         tail.append(InlineKeyboardButton(text="🔗 Открыть заказ", url=item.order.url))
     tail.append(InlineKeyboardButton(text="❌ Скрыть", callback_data=f"hide:{key}"))
     rows.append(tail)
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return fitted(rows)
 
 
 def tz_keyboard(key: str, *, edited: bool) -> InlineKeyboardMarkup:
     """Панель правки ТЗ: «Готово» — вернуться к карточке; «↩️» — убрать и текст, и файлы."""
+    key = fit_key("tzreset:", key)
     rows = [[InlineKeyboardButton(text="✅ Готово", callback_data=f"tzdone:{key}")]]
     if edited:
         rows[0].append(
@@ -287,7 +320,11 @@ def case_keyboard(key: str) -> InlineKeyboardMarkup:
     """Работа сдана заказчику: записать её в анкету как реальную работу."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="➕ В анкету как работу", callback_data=f"pers:add:{key}")]
+            [
+                InlineKeyboardButton(
+                    text="➕ В анкету как работу", callback_data=f"pers:add:{fit_key('pers:add:', key)}"
+                )
+            ]
         ]
     )
 
@@ -557,6 +594,7 @@ def logs_keyboard() -> InlineKeyboardMarkup:
 
 def confirm_send_keyboard(key: str) -> InlineKeyboardMarkup:
     """Шаг 2 отправки отклика: форма заполнена и снят скриншот — ждём подтверждения."""
+    key = fit_key("sendgo:", key)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -569,6 +607,7 @@ def confirm_send_keyboard(key: str) -> InlineKeyboardMarkup:
 
 def sent_answer_keyboard(key: str) -> InlineKeyboardMarkup:
     """Биржа не подтвердила отправку: «ушёл ли отклик?» — решает человек."""
+    key = fit_key("sentok:", key)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -731,6 +770,7 @@ def placed_answer_keyboard(prefix: str, item_id: str) -> InlineKeyboardMarkup:
 
 def job_keyboard(key: str, *, finished: bool, deliver: bool = False) -> InlineKeyboardMarkup:
     """Работа и её файлы. deliver — заказчику известен чат на Kwork: работу можно отправить ему."""
+    key = fit_key("deliver:", key)
     rows = []
     if not finished:
         rows.append(
