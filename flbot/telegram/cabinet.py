@@ -220,6 +220,7 @@ class CabinetMixin:
         for chat_id in await self.cabinet_people():
             try:
                 await self.check_cabinet_of(chat_id, problems, deep=deep)
+                await self.refresh_connects(chat_id)  # месячный запас откликов читаем тем же входом
             except Exception:  # noqa: BLE001 — чужой кабинет не должен остановить остальных
                 log.exception("кабинет Kwork не проверился у чата %s", chat_id)
         if problems:

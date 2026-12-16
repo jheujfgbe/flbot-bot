@@ -1,0 +1,418 @@
+"""Коннекты Kwork — месячный запас откликов аккаунта (у новичка 30, каждое предложение стоит один,
+докупить нельзя). Счётчик читается с биржи; серая кнопка «Предложить услугу» узнаётся с первого
+захода; запас тратится по норме на день; заказы Kwork встают в очередь первыми; биржа, куда
+владелец отправить не может, получает не больше десяти писем за сутки."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from flbot.config import Env
+from flbot.core.persona import save_persona
+from flbot.core.pipeline import fair_order
+from flbot.db import Database
+from flbot.platforms import browser
+from flbot.platforms.browser import Connects, SendResult
+from flbot.telegram import bot as bot_module
+from flbot.telegram.bot import BotApp
+from tests.test_auto_mode import OWNER, exchange, kept, owner_app, stub_sending
+from tests.test_bot_parts import GOOD_PARTS, PERSONA, _order, stub_chain, varied_chain
+from tests.test_equal_exchanges import order
+from tests.test_offer_form import OFFER, FakePage, element
+from tests.test_sessions_transfer import TOKEN, FakeCallback, callbacks, make_app
+from tests.test_speed_lightning import REPLY, best, drained
+from tests.test_subscription import assert_well_formed
+
+GENITIVE = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+TOOLTIP = browser.CONNECTS_EXHAUSTED + " Отправка каждого предложения покупателю требует одного коннекта."
+COUNTER = "Коннекты Осталось 0 из 30 Дата пополнения 22 декабря Настройка уведомлений Отправка каждого…"
+MSK = bot_module.MSK
+
+
+def in_days(count: int) -> str:
+    """Дата пополнения через count дней — как её пишет Kwork: «22 декабря»."""
+    day = datetime.now(MSK) + timedelta(days=count)
+    return f"{day.day} {GENITIVE[day.month - 1]}"
+
+
+# --- чтение счётчика ---
+
+
+def test_counter_text_becomes_left_total_and_refill_day():
+    assert browser.parse_connects(COUNTER) == Connects(0, 30, "22 декабря")
+    assert browser.parse_connects("Коннекты Осталось 17 из 50 Дата пополнения 3 января") == Connects(
+        17, 50, "3 января"
+    )
+    assert browser.parse_connects("Коннекты") is None  # счётчика в тексте нет
+    page = FakePage(browser.CONNECTS_URL, {browser.CONNECTS_BLOCK: [element(COUNTER)]})
+    assert browser.read_connects(page) == Connects(0, 30, "22 декабря")
+    assert browser.read_connects(FakePage(browser.CONNECTS_URL, {})) is None  # не дождались счётчика
+
+
+def test_refill_day_becomes_a_real_date_in_the_future():
+    assert bot_module.refill_date("22 декабря", datetime(2026, 12, 16).date()).isoformat() == "2026-12-22"
+    assert bot_module.refill_date("1 января", datetime(2026, 12, 16).date()).isoformat() == "2027-01-01"
+    assert bot_module.refill_date("5 мая", datetime(2026, 12, 16).date()).isoformat() == "2027-05-05"
+    assert bot_module.refill_date("32 декабря", datetime(2026, 12, 16).date()) is None
+    assert bot_module.refill_date("", datetime(2026, 12, 16).date()) is None
+    assert bot_module.refill_date("скоро", datetime(2026, 12, 16).date()) is None
+
+
+# --- норма на день: месячного запаса хватает до пополнения ---
+
+
+def test_daily_norm_divides_the_stock_by_the_days_left():
+    assert bot_module.connects_per_day(30, 30) == 1  # тридцать коннектов — по одному в день
+    assert bot_module.connects_per_day(30, 15) == 2  # половина месяца прошла — по два
+    assert bot_module.connects_per_day(30, 3) == 10
+    assert bot_module.connects_per_day(1, 20) == 1  # минимум один, иначе последний не потратить
+    assert bot_module.connects_per_day(5, 0) == 5  # сегодня пополнение — всё, что осталось
+    assert bot_module.connects_per_day(0, 20) == 0
+
+
+def test_norm_is_counted_from_the_stock_and_resets_next_day():
+    now = datetime(2026, 12, 16, 14, 0, tzinfo=MSK)
+    assert bot_module.connects_left_today(None, now) is None  # остаток неизвестен — нормы нет
+    stock = {"left": 30, "total": 30, "date": "2027-01-15", "day": "20261216", "used": 0}
+    assert bot_module.connects_left_today(stock, now) == 1
+    stock["used"] = 1
+    assert bot_module.connects_left_today(stock, now) == 0  # на сегодня потратили
+    tomorrow = datetime(2026, 12, 17, 9, 0, tzinfo=MSK)
+    stock["left"] = 29  # коннект ушёл с остатка
+    assert bot_module.connects_left_today(stock, tomorrow) == 1  # завтра норма новая, остаток тот же
+    assert bot_module.connects_left_today(stock | {"used": 0, "left": 30}, tomorrow) == 2  # вчера не тратили
+    older = {"left": 30, "total": 30, "date": "2026-12-31"}  # до пополнения 15 дней
+    assert bot_module.connects_left_today(older, now) == 2
+    assert bot_module.connects_left_today({"left": 0, "total": 30}, now) == 0
+    assert bot_module.connects_left_today({"left": 30}, now) == 1  # даты нет — считаем на месяц
+
+
+# --- серая кнопка на странице заказа ---
+
+
+def test_greyed_offer_button_is_recognised_by_its_tooltip():
+    def page(disabled: bool, tip: str = "") -> FakePage:
+        button = element("Предложить услугу")
+        button["attrs"]["class"] = "kw-button projects-offer-btn disabled has-tooltip" if disabled else ""
+        return FakePage(
+            "https://kwork.ru/projects/1/view",
+            {OFFER: [button], browser.TOOLTIP: [element(tip, visible=bool(tip))]},
+        )
+
+    live = page(False)
+    assert browser._offer_blocked(live, browser._find_offer_button(live)) == ""
+    empty = page(True, TOOLTIP)
+    assert browser.CONNECTS_EXHAUSTED in browser._offer_blocked(empty, browser._find_offer_button(empty))
+    mute = page(True)  # серая, а подсказки добыть не вышло
+    assert browser._offer_blocked(mute, browser._find_offer_button(mute)) == browser.OFFER_DISABLED
+
+
+def test_exhausted_connects_stop_before_the_form_and_are_not_a_broken_form():
+    button = element("Предложить услугу")
+    button["attrs"]["class"] = "projects-offer-btn disabled"
+    page = FakePage(
+        "https://kwork.ru/projects/1/view", {OFFER: [button], browser.TOOLTIP: [element(TOOLTIP)]}
+    )
+    with pytest.raises(browser.ConnectsExhausted):
+        browser._open_offer_form(page)
+    assert not [action for action in page.actions if action[0] == "click"]  # по серой кнопке не бьют
+    page.elements[browser.TOOLTIP] = [element("Вы уже отправляли предложение по этому проекту")]
+    with pytest.raises(browser.OfferBlocked) as other:
+        browser._open_offer_form(page)
+    assert not isinstance(other.value, browser.ConnectsExhausted)
+    assert "уже отправляли" in str(other.value)
+
+
+async def test_send_result_names_the_exhausted_connects(monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", contextlib.nullcontext)
+
+    def exhausted(*args):
+        raise browser.ConnectsExhausted(TOOLTIP)
+
+    monkeypatch.setattr(browser, "_open_logged_in", exhausted)
+    args = (None, "kwork", 1, "1", "Текст", 500, None, True, "Название")
+    result = browser._run_offer_page(*args)
+    assert result.no_connects and not result.sent and not result.closed and "коннект" in result.text
+    assert result.text == browser.NO_CONNECTS
+
+
+# --- остаток в базе: когда кончились, когда вернулись ---
+
+
+async def test_refresh_reads_the_counter_once_in_a_while_and_tells_once(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.owner_id = OWNER
+        await app.refresh_connects(OWNER)  # входа на Kwork нет — читать нечего
+        assert await app.connects_of(OWNER) is None
+        await db.kv_set(f"sessions:{OWNER}", {"kwork": True})
+        readings = iter(
+            [Connects(0, 30, "22 декабря"), Connects(0, 30, "22 декабря"), Connects(30, 30, "1 января")]
+        )
+
+        async def read(sessions, chat_id):
+            return next(readings)
+
+        monkeypatch.setattr(bot_module, "read_connects", read)
+        state = await app.refresh_connects(OWNER)
+        assert (state["left"], state["total"], state["refill"]) == (0, 30, "22 декабря")
+        assert state["date"].endswith("-12-22")  # «22 декабря» стало настоящей датой
+        assert state["told"] and len(app.bot.sent) == 1
+        assert "На Kwork кончились коннекты" in app.bot.sent[0] and "0 из 30" in app.bot.sent[0]
+        assert "твоя месячная норма — 30" in app.bot.sent[0]
+        assert "Пополнение — 22 декабря" in app.bot.sent[0] and "не больше 1 в день" in app.bot.sent[0]
+        assert_well_formed(app.bot.sent)
+
+        assert await app.refresh_connects(OWNER) == state  # свежий остаток перечитывать не нужно
+        assert len(app.bot.sent) == 1
+        again = await app.refresh_connects(OWNER, force=True)  # перечитали — а человек уже знает
+        assert again["told"] and len(app.bot.sent) == 1
+
+        back = await app.refresh_connects(OWNER, force=True)  # прошло пополнение
+        assert back["left"] == 30 and not back["told"]
+        assert len(app.bot.sent) == 2 and "Коннекты Kwork восстановились" in app.bot.sent[1]
+        assert "30 из 30" in app.bot.sent[1] and "до 1 января" in app.bot.sent[1]
+        assert_well_formed(app.bot.sent)
+        assert await app.refresh_connects(OWNER) == back  # только что читали — не читаем
+    finally:
+        await db.close()
+
+
+async def test_stale_stock_is_no_answer_until_it_is_read_again(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+
+        class Clock(datetime):
+            moment = datetime(2026, 12, 22, 0, 15, tzinfo=MSK)  # ночь пополнения
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.moment.astimezone(tz) if tz else cls.moment.replace(tzinfo=None)
+
+        monkeypatch.setattr(bot_module, "datetime", Clock)
+        state = await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
+        assert app.connects_out(state) and await app.connects_gone(OWNER)  # только что читали: верим
+        Clock.moment = datetime(2026, 12, 22, 6, 30, tzinfo=MSK)
+        assert BotApp.connects_stale(state) and not app.connects_out(state)  # шесть часов прошло
+        evening = {**state, "checked": "2026-12-21T22:50:00+03:00"}  # читали до полуночи
+        Clock.moment = datetime(2026, 12, 22, 0, 15, tzinfo=MSK)
+        assert BotApp.connects_stale(evening)  # а пополнение — сегодня: остаток с прошлого раза
+        assert not app.connects_out({"left": 12, "total": 30}) and not app.connects_out(None)
+    finally:
+        await db.close()
+
+
+# --- авто-отправка и коннекты ---
+
+
+async def test_exhausted_connects_are_an_account_state_not_a_failure(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        app.registry = exchange()
+        item = best(offers=40)
+        await kept(db, item)
+
+        async def ran_out(chat_id, order, text):
+            return SendResult(False, browser.NO_CONNECTS, no_connects=True)
+
+        monkeypatch.setattr(app, "send_offer", ran_out)
+        app.spawn(app.sender_loop())
+        assert await app.auto_act(OWNER, item) == "auto_replies"  # остаток неизвестен — пробует
+        await drained(app)
+        assert app._auto_fails.get(OWNER, 0) == 0 and not app.cooling(OWNER, "kwork")  # не неудача
+        assert app.config.auto.auto_replies  # и не повод выключать
+        state = await app.connects_of(OWNER)
+        assert state["left"] == 0 and state["told"]
+        assert len(app.bot.sent) == 1 and "На Kwork кончились коннекты" in app.bot.sent[0]
+        assert_well_formed(app.bot.sent)
+        assert await db.count_delivered(OWNER) == 1
+        assert (OWNER, "kwork", "1") not in await app.replied_keys(OWNER)
+
+        # Теперь бот знает: заказ карточкой, без очереди и без новых писем об одном и том же
+        await kept(db, best("2", offers=40))
+        assert await app.auto_act(OWNER, best("2", offers=40)) is None
+        line = await app.auto_line(OWNER)
+        assert "ждут коннекты Kwork (0)" in line  # норма неизвестна — только остаток
+        note = await app.connects_note(OWNER)
+        assert "коннекты исчерпаны (0)" in note  # норму и дату пополнения бот так и не узнал
+    finally:
+        await db.close()
+
+
+async def test_auto_replies_spend_the_monthly_stock_by_the_daily_norm(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        app.registry = exchange()
+        state = await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        assert state["refill"] == in_days(30)
+        assert await app.connects_allow(OWNER)
+        assert bot_module.connects_left_today(state, datetime.now(MSK)) == 1
+        sent = stub_sending(app, monkeypatch)
+        await kept(db, best(offers=40))
+        await kept(db, best("2", offers=40))
+        app.spawn(app.sender_loop())
+        assert await app.auto_act(OWNER, best(offers=40)) == "auto_replies"
+        await drained(app)
+        assert sent == [(OWNER, "1", REPLY)]
+        after = await app.connects_of(OWNER)
+        assert after["left"] == 29 and after["used"] == 1  # один коннект ушёл с остатка
+        assert not await app.connects_allow(OWNER)  # норма на сегодня выбрана
+        assert await app.auto_act(OWNER, best("2", offers=40)) is None  # второй — карточкой человеку
+        assert await app.auto_line(OWNER) == (
+            f"⚡ Авто-отклики: работает · сегодня отправлено 1 из {app.config.auto.max_daily_replies}"
+            " · коннекты 29 из 30, норма на сегодня выбрана"
+        )
+        assert "норма на сегодня выбрана" in await app.connects_note(OWNER)
+        tomorrow = datetime.now(MSK) + timedelta(days=1)
+        assert bot_module.connects_left_today(after, tomorrow) == 1  # завтра — снова можно
+    finally:
+        await db.close()
+
+
+async def test_norm_used_up_while_the_order_waited_leaves_it_to_the_person(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        item = best(offers=40)
+        await kept(db, item)
+        state = await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        state.update(day=datetime.now(MSK).strftime("%Y%m%d"), used=1)
+        await db.kv_set(f"connects:{OWNER}", state)
+        await app.auto_send(OWNER, item, "auto_replies")
+        assert "норма коннектов на сегодня выбрана" in app.bot.sent[0] and "Откликни сам" in app.bot.sent[0]
+        assert app._auto_fails.get(OWNER, 0) == 0
+    finally:
+        await db.close()
+
+
+async def test_cards_and_lists_do_not_offer_sending_that_cannot_work(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        item = best(offers=40)
+        await kept(db, item)
+        assert "send:kwork:1" in callbacks(await app.card_buttons(item, OWNER))
+        await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
+        assert "send:kwork:1" not in callbacks(await app.card_buttons(item, OWNER))
+        assert await app.sendable_keys(OWNER, [item]) == set()
+        click = FakeCallback(OWNER, "send:kwork:1")
+        await app.cb_send(click)
+        assert "исчерпаны коннекты (0 из 30, пополнение 22 декабря)" in click.answers[0]
+        await app.send_digest(OWNER, [item])
+        assert app.bot.sent[0].startswith("🔌 Kwork: коннекты исчерпаны (0 из 30, пополнение 22 декабря)")
+        await app.send_digest(OWNER, [item, best("2", offers=40)])
+        # строка о коннектах стоит под заголовком списка
+        assert "🔌 Kwork: коннекты исчерпаны" in app.bot.sent[1].splitlines()[1]
+        assert "Коннекты Kwork</b> — 0 из 30, пополнение 22 декабря" in await app.mode_text(OWNER)
+    finally:
+        await db.close()
+
+
+async def test_manual_send_that_ran_out_of_connects_names_the_refill_day(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
+        ran_out = SendResult(False, browser.NO_CONNECTS, no_connects=True)
+        await app.report_send(OWNER, best(offers=40).order, ran_out)
+        assert app.bot.sent[0].startswith("У аккаунта Kwork исчерпан лимит коннектов")
+        assert "Пополнение — 22 декабря: тогда отклик снова уйдёт." in app.bot.sent[0]
+        assert_well_formed(app.bot.sent)
+    finally:
+        await db.close()
+
+
+# --- очередь и письма модели ---
+
+
+def test_orders_of_the_exchange_that_can_send_go_first():
+    orders = [order("freelancer", number, minutes=number) for number in range(5)]
+    orders += [order("kwork", 100, offers=3, minutes=30), order("kwork", 101, offers=5, minutes=20)]
+    orders += [order("flru", 200), order("mql5", 300)]
+    queue = fair_order(orders, 4, first=("kwork",))
+    assert [(item.platform, item.external_id) for item in queue[:2]] == [("kwork", "100"), ("kwork", "101")]
+    assert {item.platform for item in queue[2:]} == {"freelancer", "flru"}  # дальше — по-прежнему по очереди
+    assert len(fair_order(orders, 60, first=("kwork",))) == 9
+    assert fair_order(orders, 4, first=()) == fair_order(orders, 4)  # без first ничего не меняется
+    assert [item.platform for item in fair_order(orders, 2, first=("kwork",))] == ["kwork", "kwork"]
+
+
+async def test_scan_writes_no_letter_for_kwork_while_the_connects_are_out(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        chain, engine = stub_chain(GOOD_PARTS)
+
+        async def fetch(quick=False):
+            return [_order()]
+
+        app = make_app(db, chain)
+        app.owner_id = OWNER
+        app.config.mode, app.config.auto.auto_replies = "auto", True
+        app.registry = SimpleNamespace(
+            statuses={}, fetched={"kwork"}, fetch_orders=fetch, fresh_window=lambda platform: 5.0
+        )
+        await save_persona(db, OWNER, PERSONA)
+        await db.kv_set("sessions:1", {"kwork": True})
+        await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
+        await app.run_scan()
+        assert engine.calls == 0 and app._queued == set()  # модель не занята, в очередь ничего не встало
+        saved = await db.get_order_full("kwork", "1")
+        assert saved["decision"] and bot_module.CONNECTS_WAIT in saved["decision"]
+        assert any("коннекты исчерпаны" in text for text in app.bot.sent)  # а человек узнал почему
+    finally:
+        await db.close()
+
+
+async def test_exchange_without_sending_gets_a_daily_cap_of_letters(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        monkeypatch.setattr(bot_module, "READONLY_DRAFTS_PER_DAY", 2)
+        chain, engine = varied_chain()  # письма разные — контроль двойников не переспрашивает модель
+        rows = [
+            _order(platform="flru", external_id=str(number), title=f"Выгрузка {number}")
+            for number in range(4)
+        ]
+
+        async def fetch(quick=False):
+            return list(rows)
+
+        app = make_app(db, chain)
+        app.owner_id = OWNER
+        app.registry = SimpleNamespace(
+            statuses={}, fetched={"flru"}, fetch_orders=fetch, fresh_window=lambda platform: 5.0
+        )
+        await save_persona(db, OWNER, PERSONA)
+        await app.run_scan()
+        assert engine.calls == 2  # четыре заказа, лимит за сутки — два письма
+        assert await app.readonly_left("flru") == 0 and await app.readonly_left("mql5") == 2
+        for row in rows[2:]:
+            saved = await db.get_order_full("flru", row.external_id)
+            assert "лимит черновиков" in saved["decision"]
+        assert await app.sendable_platforms() == ()  # входа на Kwork нет — отправлять неоткуда
+        await db.kv_set("sessions:1", {"kwork": True})
+        assert await app.sendable_platforms() == ("kwork",)
+        app._sendable = ("kwork",)
+        assert await app.readonly_left("kwork") is None  # с этой биржи владелец отправит сам — без лимита
+    finally:
+        await db.close()
+
+
+async def test_paid_bot_keeps_kwork_first_because_subscribers_send_there(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.owner_id = OWNER
+        assert await app.sendable_platforms() == ()  # личный бот: всё решает вход самого владельца
+        app.env = Env(telegram_bot_token=TOKEN, payment_text="Подписка: 15 000 ₽ в месяц")
+        assert await app.sendable_platforms() == ("kwork",)  # платный: там отправляют подписчики
+    finally:
+        await db.close()

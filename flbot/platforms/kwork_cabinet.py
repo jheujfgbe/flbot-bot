@@ -29,13 +29,16 @@ from flbot.core.tz import safe_name
 from flbot.models import Order
 from flbot.platforms.browser import (
     AUTH_LOST,
+    CONNECTS_URL,
     HOWTO,
+    Connects,
     SendResult,
     SessionError,
     Sessions,
     _screenshot,
     _type_text,
 )
+from flbot.platforms.browser import read_connects as _connects_on_page
 from flbot.platforms.kwork import CATEGORY_TITLES, FILE_MAX_BYTES, _published
 
 log = logging.getLogger(__name__)
@@ -857,6 +860,31 @@ async def read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
     return await asyncio.to_thread(_read_chat, sessions, chat_id, login)
 
 
+def _read_connects(sessions: Sessions, chat_id: int) -> Connects | str:
+    """Счётчик коннектов аккаунта этого человека: сколько предложений ещё можно отправить и когда
+    биржа пополнит норму. Не прочитался — текст причины."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright, ExitStack() as stack:
+        opened = _open_cabinet(stack, playwright, sessions, chat_id, CONNECTS_URL)
+        if isinstance(opened, str):
+            return opened
+        source, context, page = opened
+        try:
+            info = _connects_on_page(page)
+        except Exception as exc:  # noqa: BLE001
+            return f"Счётчик коннектов Kwork не прочитался: {_why(exc)}"
+        if info is None:
+            return "на странице биржи Kwork нет счётчика коннектов"
+        sessions.remember(context, page, "kwork", chat_id, source)
+        return info
+
+
+async def read_connects(sessions: Sessions, chat_id: int) -> Connects | str:
+    """Коннекты аккаунта на Kwork — месячный запас откликов; текст — почему не прочитались."""
+    return await asyncio.to_thread(_read_connects, sessions, chat_id)
+
+
 async def fetch_files(
     sessions: Sessions | None,
     chat_id: int | None,
@@ -885,6 +913,7 @@ __all__ = [
     "CHAT_FILE_MAX",
     "ChatMessage",
     "ChatRead",
+    "Connects",
     "Conversation",
     "DELIVER_FILE_MAX",
     "MODERATION",
@@ -903,5 +932,6 @@ __all__ = [
     "prepare_chat_message",
     "read_cabinet",
     "read_chat",
+    "read_connects",
     "send_chat_message",
 ]

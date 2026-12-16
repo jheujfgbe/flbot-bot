@@ -84,6 +84,9 @@ class FakeLocator:
     def press(self, key):
         self.page.keyboard.press(key)
 
+    def hover(self):
+        self.page.actions.append(("hover", self.selector))
+
 
 class FakeKeyboard:
     def __init__(self, page) -> None:

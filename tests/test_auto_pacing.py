@@ -247,7 +247,7 @@ async def test_the_owner_gets_his_auto_replies_switched_on_once_by_the_bot_itsel
         await app.restore_state()
         auto = app.config.auto
         assert auto.lightning and auto.auto_replies and auto.auto_jobs  # отклики включил, остальное не тронул
-        assert not auto.auto_delivery
+        assert auto.auto_delivery  # …кроме того, что просил 16.12: «полная автоматизация всего»
         saved = await db.kv_get("auto_config")
         assert saved["lightning"] is True and saved["auto_replies"] is True  # и так сохранил
         assert "Включил тебе" in app.owner_replies_note
@@ -265,6 +265,57 @@ async def test_the_owner_gets_his_auto_replies_switched_on_once_by_the_bot_itsel
         await paid_db.kv_set("auto_config", {"lightning": False, "auto_replies": False})
         await paid.restore_state()
         assert not paid.config.auto.lightning and paid.owner_replies_note == ""  # там автоматика не положена
+    finally:
+        await db.close()
+        await fresh.close()
+        await paid_db.close()
+
+
+async def test_the_owner_gets_full_automation_switched_on_once(tmp_path):
+    """«Нужна полная автоматизация всего» (2026-12-16): бот стоял на паузе, а готовую работу не
+    отдавал заказчику сам. Один раз бот включает режим «Авто» и выключенные переключатели — дальше
+    настройки владельца неприкосновенны, и свежая установка стартует как раньше."""
+    db = await Database.open(tmp_path / "bot.db")
+    fresh = await Database.open(tmp_path / "fresh.db")
+    paid_db = await Database.open(tmp_path / "paid.db")
+    try:
+        app = make_app(fresh)
+        app.owner_id = 1
+        await app.restore_state()
+        assert app.config.mode == "manual" and app.owner_replies_note == ""
+        assert await fresh.kv_get(bot_module.OWNER_FULL_AUTO_KV) is True  # и повторно это решение не всплывёт
+
+        app = make_app(db)
+        app.owner_id = 1
+        await db.kv_set("mode", "off")
+        await db.kv_set(
+            "auto_config",
+            {"lightning": True, "auto_replies": True, "auto_jobs": True, "auto_delivery": False},
+        )
+        await app.restore_state()
+        assert app.config.mode == "auto" and app.config.auto.auto_delivery
+        assert await db.kv_get("mode") == "auto"
+        assert (await db.kv_get("auto_config"))["auto_delivery"] is True
+        note = app.owner_replies_note
+        assert "Полная автоматизация" in note and "режим «Авто»" in note and "«Авто-сдачу»" in note
+        assert "«Молнию»" not in note and "«Авто-отклики»" not in note  # что уже работало — не засчитано
+        assert_well_formed([note])
+
+        app.config.mode, app.config.auto.auto_delivery = "off", False  # потом сам всё выключил
+        await db.kv_set("mode", "off")
+        await app.save_person_auto(1, app.config.auto)
+        app.owner_replies_note = ""
+        await app.restore_state()
+        assert app.config.mode == "off" and not app.config.auto.auto_delivery
+        assert app.owner_replies_note == ""  # бот больше не вмешивается
+
+        paid = make_app(paid_db)
+        paid.env = Env(telegram_bot_token=TOKEN, payment_text="Подписка: 15 000 ₽ в месяц")
+        paid.owner_id = 1
+        await paid_db.kv_set("auto_config", {"lightning": True, "auto_replies": True})
+        await paid.restore_state()
+        assert paid.config.mode == "manual" and not paid.config.auto.auto_delivery
+        assert paid.owner_replies_note == ""  # там автоматика не положена
     finally:
         await db.close()
         await fresh.close()

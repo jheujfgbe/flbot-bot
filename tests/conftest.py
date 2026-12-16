@@ -7,6 +7,7 @@ import asyncio
 import aiosqlite
 import pytest
 
+from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 
 
@@ -16,6 +17,18 @@ def no_holds(monkeypatch):
     тест с очередью держал бы минуту. Сама выдержка проверяется отдельно (tests/test_auto_pacing.py)
     с явными сроками: там тест ставит свои значения поверх этих нулей."""
     monkeypatch.setattr(BotApp, "HOLDS", {"lightning": (0, 0), "auto_replies": (0, 0)})
+
+
+@pytest.fixture(autouse=True)
+def connects_unread(monkeypatch):
+    """Счётчик коннектов Kwork в проверках не читается с биржи: настоящий браузер не нужен. Тест,
+    которому нужен остаток, подменяет чтение своим (tests/test_connects.py) или кладёт остаток прямо
+    в базу — так его кладёт и сам бот."""
+
+    async def unread(*args, **kwargs):
+        return "проверка: счётчик коннектов не читается"
+
+    monkeypatch.setattr(bot_module, "read_connects", unread)
 
 
 @pytest.fixture(autouse=True)

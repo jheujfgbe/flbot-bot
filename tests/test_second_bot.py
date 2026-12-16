@@ -393,6 +393,23 @@ def test_both_copies_restart_themselves_the_same_checked_way():
         assert step["env"]["WORKFLOW_NAME"] == "${{ github.workflow }}"
 
 
+def test_restart_waits_out_a_github_outage_and_cron_comes_every_two_hours():
+    """15.12.2026 GitHub дважды за десять секунд ответил «HTTP 500» на команду перезапуска — шаг
+    сдался, а подстраховка раз в шесть часов пропустила два слота из трёх: бот молчал 14 часов.
+    Теперь шаг повторяет почти полчаса, а cron приходит в два раза чаще — и не в круглый час,
+    когда GitHub всего задерживает."""
+    for name, minute in (("bot.yml", "13"), ("users.yml", "23")):
+        data = load_workflow(name)
+        trigger = data.get("on", data.get(True))  # PyYAML читает ключ «on» как истину
+        assert trigger["schedule"][0]["cron"] == f"{minute} */2 * * *"
+        job = data["jobs"]["run"]
+        assert job["timeout-minutes"] >= 340 + 30  # бот и повторы перезапуска должны влезть в задачу
+        restart = next(step for step in job["steps"] if step.get("name", "").startswith("Перезапустить"))
+        script = restart["run"]
+        assert "for attempt in 1 2 3 4 5 6" in script and 'sleep "$rest"' in script
+        assert script.rstrip().endswith("exit 1")  # сдаётся только после всех повторов — и запуск красный
+
+
 def test_repository_holds_no_tokens_and_no_payment_details():
     """Репозиторий публичный: токен бота и номер карты для оплаты в нём оказаться не должны."""
     token = re.compile(r"\b\d{9,10}:[A-Za-z0-9_-]{35}\b")

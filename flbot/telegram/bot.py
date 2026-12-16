@@ -16,7 +16,7 @@ import uuid
 import zipfile
 from collections import deque
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -130,6 +130,7 @@ from flbot.platforms.browser import (
     PLATFORMS,
     SCREENSHOTS,
     SEND_NOTE,
+    Connects,
     SendResult,
     SessionError,
     Sessions,
@@ -141,7 +142,7 @@ from flbot.platforms.browser import (
     restore_success,
     submit_offer,
 )
-from flbot.platforms.kwork_cabinet import ORDERED, VIEWED
+from flbot.platforms.kwork_cabinet import ORDERED, VIEWED, read_connects
 from flbot.platforms.phone_login import (
     SCROLL_STEP,
     Control,
@@ -290,6 +291,35 @@ AUTO_NIGHT_HOURLY = 1  # ночью — один в час
 PAUSES = ((30, 60), (180, 360))  # минуты паузы после первой и второй неудачи подряд
 AUTO_STOPPED_KV = "auto_stopped"  # чат → бот сам выключил авто-отклики: напоминать, пока не включит
 OWNER_REPLIES_KV = "owner_replies_on"  # бот уже один раз включил владельцу авто-отклики по его просьбе
+OWNER_FULL_AUTO_KV = "owner_full_auto_on"  # …и один раз — полную автоматизацию: режим «Авто» и «Авто-сдачу»
+# Коннекты Kwork — месячный запас откликов аккаунта: у новичка 30, каждое предложение заказчику
+# стоит один, докупить их нельзя, норма возобновляется раз в 30 дней. В декабре 2026 запас ушёл
+# за десять дней, и с 10-го по 22-е отклик с аккаунта не уходил ни сам, ни кнопкой — а бот писал
+# «форма не заполнилась» и считал это сбоем. Счётчик читается с самой биржи.
+CONNECTS_KV = "connects"  # чат → остаток, дата пополнения, сколько потрачено сегодня, сказали ли человеку
+CONNECTS_CHECK_SEC = 6 * 3600  # остаток перечитывается не чаще; после даты пополнения — заново
+CONNECTS_START_SEC = 25  # после запуска: остаток коннектов владельца читается первым делом
+MONTH_STEMS = {  # первые буквы названия месяца в родительном падеже: «22 декабря»
+    "янв": 1,
+    "фев": 2,
+    "мар": 3,
+    "апр": 4,
+    "май": 5,
+    "мая": 5,
+    "июн": 6,
+    "июл": 7,
+    "авг": 8,
+    "сен": 9,
+    "окт": 10,
+    "ноя": 11,
+    "дек": 12,
+}
+# Письма модели по бирже, куда владелец сам отправить не может (входа нет или отправка не
+# подключена), — за сутки. 14.12.2026 один Freelancer.com получил 48 писем из семидесяти, хотя
+# воспользоваться ими было нельзя, — а модели на Kwork не хватило.
+READONLY_DRAFTS_PER_DAY = 10
+READONLY_KV = "readonly_drafts"  # за сегодня: {день, count: {биржа: сколько писем}}
+CONNECTS_WAIT = "на Kwork у тебя исчерпаны коннекты — письмо подождёт пополнения; кнопка «✍️» напишет и сейчас"
 AUTO_OFF_HINT = (
     "📋 Авто-отклики и «Молния» выключены — в режиме «Авто» бот не отправит ни одного отклика сам "
     "(включить: «🎛 Режим»)"
@@ -586,6 +616,44 @@ def make_archive(folder: Path) -> Path | None:
     return target
 
 
+def refill_date(text: str, today: date) -> date | None:
+    """«22 декабря» — датой. Год берётся тот, где дата ещё не прошла: пополнение всегда впереди."""
+    found = re.match(r"\s*(\d{1,2})\s+([а-яё]+)", (text or "").lower())
+    month = MONTH_STEMS.get(found.group(2)[:3]) if found else None
+    if month is None:
+        return None
+    try:
+        candidate = date(today.year, month, int(found.group(1)))
+    except ValueError:
+        return None
+    return candidate if candidate >= today else candidate.replace(year=today.year + 1)
+
+
+def connects_per_day(left: int, days: int) -> int:
+    """Норма авто-откликов на день: остаток коннектов, делённый на дни до пополнения, — минимум
+    один и не больше остатка. Нулевой остаток — нулевая норма."""
+    return min(left, max(1, -(-left // max(1, days)))) if left > 0 else 0
+
+
+def connects_left_today(state: dict | None, now: datetime) -> int | None:
+    """Сколько коннектов бот может потратить на авто-отклики этого человека сегодня; None — остаток
+    неизвестен (счётчик ещё не читали), и нормы нет.
+
+    Норма — остаток, делённый на дни до пополнения: тридцать коннектов новичка иначе улетают за
+    три дня, и остаток месяца аккаунт молчит. Не потраченное сегодня не сгорает — завтра норма
+    считается от того же остатка.
+    """
+    if not state:
+        return None
+    used = int(state.get("used", 0)) if state.get("day") == now.strftime("%Y%m%d") else 0
+    try:
+        refill = date.fromisoformat(state.get("date") or "")
+    except ValueError:
+        refill = None
+    days = max(0, (refill - now.date()).days) if refill else 30
+    return max(0, connects_per_day(int(state.get("left", 0)), days) - used)
+
+
 class BotApp(CabinetMixin):
     """Владелец + одобренные пользователи; цикл опроса бирж живёт внутри."""
 
@@ -670,6 +738,8 @@ class BotApp(CabinetMixin):
         self._phone_wait: dict[int, Control] = {}
         self._phone_gen: dict[int, int] = {}
         self._market_edit: dict[int, tuple[str, str, str, float]] = {}  # чат → (вид, id, поле, когда)
+        self._sendable: tuple[str, ...] = ()  # биржи, с которых владелец может отправить отклик
+        self._connects_locks: dict[int, asyncio.Lock] = {}  # чат → счётчик коннектов читается по очереди
         self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
 
     # --- базовые вещи ---
@@ -1178,9 +1248,17 @@ class BotApp(CabinetMixin):
             f"{auto.lightning_max_offers} откликов у заказа) бот отправляет сам за пару минут в любом "
             f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n\n"
             "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
-            "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе.\n"
+            "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе. "
             "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
         )
+        connects = await self.connects_of(chat_id)
+        if connects:
+            refill = f", пополнение {connects['refill']}" if connects.get("refill") else ""
+            text += (
+                f"\n\n🔌 <b>Коннекты Kwork</b> — {self.connects_line(connects)}{refill}. Каждое "
+                "предложение стоит один коннект, докупить их нельзя, поэтому бот тратит их по норме: "
+                "остаток, делённый на дни до пополнения, — чтобы хватило на месяц."
+            )
         if await self.automation_on(chat_id) and not await self.can_send("kwork", chat_id):
             text += "\n\n🌐 Входа на Kwork нет — автоматике неоткуда отправлять: панель «🌐 Биржи»."
         return text
@@ -1928,11 +2006,12 @@ class BotApp(CabinetMixin):
         if self.paused or self.owner_id is None or self.registry is None:
             return stats
         async with self._scan_lock:
+            self._sendable = await self.sendable_platforms()
             try:
                 if quick:
                     pending = await self.fresh_orders()
                 else:
-                    pending = await self.pipeline.pending(self.registry)
+                    pending = await self.pipeline.pending(self.registry, first=self._sendable)
                     if "kwork" in self.registry.fetched:
                         self._last_quick = time.monotonic()  # первые страницы только что прочитаны
             except Exception as exc:  # noqa: BLE001 — бот не должен падать из-за бирж
@@ -1961,8 +2040,15 @@ class BotApp(CabinetMixin):
                 if edit is not None and edit.text:
                     order = order.model_copy(update={"description": edit.text})
                 try:
+                    # Письмо не пишут, когда отправить его заведомо нельзя: на Kwork у владельца
+                    # исчерпаны коннекты, или лимит писем за сутки по бирже без отправки выбран.
+                    waiting = order.platform == "kwork" and await self.connects_gone(self.owner_id)
+                    limited = await self.readonly_left(order.platform)
                     item = await self.pipeline.process_one(
-                        order, owner_persona, recent, allow_draft=drafts_left > 0
+                        order,
+                        owner_persona,
+                        recent,
+                        allow_draft=drafts_left > 0 and not waiting and limited != 0,
                     )
                 except Exception:  # noqa: BLE001 — баг не должен зациклить заказ
                     log.exception("не обработался заказ %s", order.key)
@@ -1978,6 +2064,8 @@ class BotApp(CabinetMixin):
                     await self.release_held(held, key)
                 if item.busy:
                     item.note = OVERLOAD_NOTE
+                elif waiting and not item.has_draft:
+                    item.note = CONNECTS_WAIT
                 if not item.verdict.ok or item.declined:
                     await self.db.save_decision(order.platform, order.external_id, passed=False)
                     continue
@@ -1993,6 +2081,8 @@ class BotApp(CabinetMixin):
                     recent.append(item.assessment.proposal)
                     drafts_left -= 1
                     stats.drafted += 1
+                    if limited:  # биржа без отправки: письмо из её лимита за сутки
+                        await self.count_readonly(order.platform)
                 await self.db.save_decision(
                     order.platform, order.external_id, passed=True, decision=item.to_dict()
                 )
@@ -2005,11 +2095,44 @@ class BotApp(CabinetMixin):
             stats.delivered += await self.deliver()
         return stats
 
+    async def sendable_platforms(self) -> tuple[str, ...]:
+        """Биржи, с которых владелец может отправить отклик: их заказы встают в очередь первыми.
+
+        В платном боте отправляют подписчики со своих входов, поэтому там считается любая биржа,
+        где отправка подключена, — независимо от входа самого владельца.
+        """
+        if self.paid:
+            return tuple(SEND_PLATFORMS)
+        sendable = []
+        for platform in SEND_PLATFORMS:
+            if await self.can_send(platform, self.owner_id):
+                sendable.append(platform)
+        return tuple(sendable)
+
+    async def readonly_left(self, platform: str) -> int | None:
+        """Сколько ещё писем за сутки модель напишет по бирже, куда владелец отправить не может;
+        None — лимита нет (биржа с отправкой)."""
+        if platform in self._sendable:
+            return None
+        spent = await self.db.kv_get(READONLY_KV, {})
+        today = datetime.now(MSK).strftime("%Y%m%d")
+        if not isinstance(spent, dict) or spent.get("day") != today:
+            return READONLY_DRAFTS_PER_DAY
+        return READONLY_DRAFTS_PER_DAY - int((spent.get("count") or {}).get(platform, 0))
+
+    async def count_readonly(self, platform: str) -> None:
+        spent = await self.db.kv_get(READONLY_KV, {})
+        today = datetime.now(MSK).strftime("%Y%m%d")
+        same_day = isinstance(spent, dict) and spent.get("day") == today
+        count = dict(spent.get("count") or {}) if same_day else {}
+        count[platform] = count.get(platform, 0) + 1
+        await self.db.kv_set(READONLY_KV, {"day": today, "count": count})
+
     async def fresh_orders(self) -> list[Order]:
         """Быстрый обход: заказы, замеченные только что на биржах, умеющих отдавать самое новое."""
         self._last_quick = time.monotonic()
         try:
-            pending = await self.pipeline.pending(self.registry, quick=True)
+            pending = await self.pipeline.pending(self.registry, quick=True, first=self._sendable)
         except Exception as exc:  # noqa: BLE001 — биржа не отвечает, обойдёмся тем, что есть
             log.warning("не получилось быстро перечитать биржи: %r", exc)
             return []
@@ -2103,6 +2226,200 @@ class BotApp(CabinetMixin):
         per_person[chat_id] = per_person.get(chat_id, 0) + 1
         self._auto_log.setdefault((chat_id, platform), []).append(time.monotonic())
 
+    # --- коннекты Kwork: месячный запас откликов аккаунта ---
+
+    async def connects_of(self, chat_id: int) -> dict | None:
+        """Остаток коннектов аккаунта этого человека, каким его последний раз прочитал бот;
+        None — остаток неизвестен."""
+        saved = await self.db.kv_get(f"{CONNECTS_KV}:{chat_id}")
+        return dict(saved) if isinstance(saved, dict) else None
+
+    @staticmethod
+    def connects_stale(state: dict) -> bool:
+        """Пора перечитать остаток: давно не читали — или прошло пополнение, а остаток с прошлого раза."""
+        try:
+            checked = datetime.fromisoformat(state.get("checked") or "")
+        except ValueError:
+            return True
+        now = datetime.now(MSK)
+        if (now - checked).total_seconds() >= CONNECTS_CHECK_SEC:
+            return True
+        try:
+            refill = date.fromisoformat(state.get("date") or "")
+        except ValueError:
+            return False
+        return refill <= now.date() and checked.date() < refill
+
+    def connects_out(self, state: dict | None) -> bool:
+        """Коннекты кончились и это точно: отклик с аккаунта не уйдёт ни кнопкой, ни сам.
+        Устаревший остаток — не ответ: сначала бот перечитает счётчик."""
+        return bool(state) and int(state.get("left", 1)) <= 0 and not self.connects_stale(state)
+
+    async def connects_gone(self, chat_id: int) -> bool:
+        return self.connects_out(await self.connects_of(chat_id))
+
+    async def connects_allow(self, chat_id: int, now: datetime | None = None) -> bool:
+        """Можно ли потратить один коннект этого человека на авто-отклик прямо сейчас.
+
+        Неизвестный остаток не мешает: норма появится, как только бот прочитает счётчик.
+        """
+        left = connects_left_today(await self.connects_of(chat_id), now or datetime.now(MSK))
+        return left is None or left > 0
+
+    async def save_connects(self, chat_id: int, info: Connects, *, told: bool = False) -> dict:
+        now = datetime.now(MSK)
+        refill = refill_date(info.refill, now.date())
+        state = {
+            "left": info.left,
+            "total": info.total,
+            "refill": info.refill,
+            "date": refill.isoformat() if refill else "",
+            "checked": now.isoformat(timespec="seconds"),
+            "told": told,  # человек уже знает, что коннекты кончились
+        }
+        await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
+        return state
+
+    async def refresh_connects(self, chat_id: int, *, force: bool = False) -> dict | None:
+        """Остаток коннектов с самой биржи. Читает, только если пора: не чаще раза в
+        CONNECTS_CHECK_SEC и заново после даты пополнения (force — в любом случае). О том, что
+        коннекты кончились или вернулись, человек узнает здесь же. None — прочесть не вышло."""
+        if not await self.can_send("kwork", chat_id):
+            return None
+        known = await self.connects_of(chat_id)
+        if not force and known and not self.connects_stale(known):
+            return known
+        async with self._connects_locks.setdefault(chat_id, asyncio.Lock()):
+            fresh = await self.connects_of(chat_id)  # пока ждали очереди, другой мог уже прочесть
+            if fresh and fresh != known and not self.connects_stale(fresh):
+                return fresh
+            info = await read_connects(self.sessions, chat_id)
+            if isinstance(info, str):
+                log.warning("коннекты Kwork не прочитались (чат %s): %s", chat_id, info[:160])
+                return known
+            log.info(
+                "коннекты Kwork (чат %s): %s из %s, пополнение %s",
+                chat_id,
+                info.left,
+                info.total,
+                info.refill or "—",
+            )
+            state = await self.save_connects(chat_id, info, told=bool(known and known.get("told")))
+            today = datetime.now(MSK).strftime("%Y%m%d")
+            if known and known.get("day") == today and info.left <= int(known.get("left", info.left)):
+                state["day"], state["used"] = known["day"], int(known.get("used", 0))  # норма та же
+                await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
+            await self.tell_connects(chat_id, known, state)
+            return state
+
+    async def connects_startup(self) -> None:
+        """Сразу после запуска — остаток коннектов владельца: если они кончились, он узнаёт об этом
+        первым сообщением, а не после неудачной отправки."""
+        await asyncio.sleep(CONNECTS_START_SEC)
+        if self.owner_id is None:
+            return
+        try:
+            await self.refresh_connects(self.owner_id)
+        except Exception:  # noqa: BLE001 — уведомление не должно уронить бот
+            log.warning("коннекты владельца не прочитались при запуске", exc_info=True)
+
+    @staticmethod
+    def connects_line(state: dict) -> str:
+        """«0 из 30» — запас коннектов кратко; норма неизвестна — просто остаток."""
+        left, total = int(state.get("left", 0)), int(state.get("total", 0))
+        return f"{left} из {total}" if total else str(left)
+
+    async def tell_connects(self, chat_id: int, before: dict | None, after: dict) -> None:
+        """О переменах с коннектами — по одному разу: кончились, вернулись."""
+        empty = int(after.get("left", 1)) <= 0
+        if empty:
+            if after.get("told"):
+                return
+            after["told"] = True
+            await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", after)
+            refill = f" {after['refill']}" if after.get("refill") else ""
+            await self.say(
+                chat_id,
+                "🔌 <b>На Kwork кончились коннекты</b> — "
+                f"{self.connects_line(after)}. Каждое предложение заказчику стоит один коннект, "
+                f"твоя месячная норма — {int(after.get('total', 0))}, и докупить их нельзя. До пополнения "
+                "отклик с твоего аккаунта не уйдёт ни сам, ни кнопкой — это не сбой, авто-отклики не "
+                "выключаются."
+                + (
+                    f"\n\nПополнение —{refill}: с этого дня бот снова отправляет сам и тратит не больше "
+                    f"{connects_per_day(int(after.get('total', 30)), 30)} в день, чтобы запаса хватило "
+                    "до следующего пополнения."
+                    if refill
+                    else ""
+                ),
+            )
+        elif before is not None and int(before.get("left", 1)) <= 0:
+            after["told"] = False
+            await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", after)
+            refill = f" до {after['refill']}" if after.get("refill") else ""
+            await self.say(
+                chat_id,
+                "🔌 <b>Коннекты Kwork восстановились</b> — "
+                f"{self.connects_line(after)}. Авто-отклики снова уходят сами: не больше "
+                f"{connects_per_day(int(after.get('left', 30)), 30)} в день, чтобы запаса хватило"
+                f"{refill}.",
+            )
+
+    async def spend_connect(self, chat_id: int) -> None:
+        """Отклик с аккаунта ушёл — один коннект потрачен: остаток и сегодняшняя норма уменьшаются."""
+        state = await self.connects_of(chat_id)
+        if not state:
+            return
+        today = datetime.now(MSK).strftime("%Y%m%d")
+        used = int(state.get("used", 0)) if state.get("day") == today else 0
+        state.update(day=today, used=used + 1, left=max(0, int(state.get("left", 0)) - 1))
+        await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
+
+    async def connects_ran_out(self, chat_id: int, item: Processed, sender: str) -> None:
+        """Автоотправка упёрлась в исчерпанные коннекты: это состояние аккаунта, а не сбой — счёт
+        неудач не трогаем и ничего не выключаем. Счётчик перечитываем: в нём дата пополнения."""
+        known = await self.connects_of(chat_id)
+        state = await self.refresh_connects(chat_id, force=True)
+        if state is None:
+            # Счётчик не читается — верим странице заказа: коннекты кончились, дата пополнения неизвестна.
+            state = {
+                **(known or {}),
+                "left": 0,
+                "checked": datetime.now(MSK).isoformat(timespec="seconds"),
+                "told": bool(known and known.get("told")),
+            }
+            await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
+            await self.tell_connects(chat_id, known, state)
+        key = (item.order.platform, item.order.external_id)
+        await self.db.mark_delivered(chat_id, [key])
+        if known and known.get("told") and int(state.get("left", 0)) <= 0:
+            # Человек уже знает о коннектах — короткая строка об этом заказе, с кнопками
+            await self.auto_handed(
+                chat_id,
+                item,
+                sender,
+                f"на Kwork по-прежнему нет коннектов ({self.connects_line(state)})",
+            )
+
+    async def connects_note(self, chat_id: int) -> str:
+        """Строка над списком заказов, когда авто-отклик с аккаунта Kwork сейчас не уйдёт."""
+        state = await self.connects_of(chat_id)
+        if not state:
+            return ""
+        refill = f", пополнение {state['refill']}" if state.get("refill") else ""
+        if self.connects_out(state):
+            return (
+                f"🔌 Kwork: коннекты исчерпаны ({self.connects_line(state)}{refill}) — отклик с твоего "
+                "аккаунта до пополнения не уйдёт."
+            )
+        left = connects_left_today(state, datetime.now(MSK))
+        if left == 0:
+            return (
+                f"🔌 Kwork: коннекты {self.connects_line(state)} · норма на сегодня выбрана — следующий "
+                f"авто-отклик завтра, чтобы запаса хватило{refill}."
+            )
+        return ""
+
     # --- паузы авто-отправки: как человек, а не очередь ---
 
     @staticmethod
@@ -2163,6 +2480,8 @@ class BotApp(CabinetMixin):
             return None
         if (order.platform, order.external_id) in await self.replied_keys(chat_id):
             return None  # человек уже откликнулся сам
+        if not await self.connects_allow(chat_id):
+            return None  # коннекты исчерпаны или норма на сегодня выбрана: отклик придёт карточкой
         if self.cooling(chat_id, order.platform):
             return None  # после неудачи авто-отправка на этой бирже подождёт — заказ придёт карточкой
         if self.replies_left(chat_id, order.platform) <= 0 or self.hourly_left(chat_id, order.platform) <= 0:
@@ -2258,6 +2577,16 @@ class BotApp(CabinetMixin):
             reason = f"авто-отправка на {title} на паузе до {self.pause_until(chat_id, platform)}"
             await self.auto_handed(chat_id, item, sender, reason)
             return
+        if not await self.connects_allow(chat_id):
+            # пока ждал, коннекты кончились или ушла сегодняшняя норма — беречь месячный запас
+            connects = await self.connects_of(chat_id) or {}
+            reason = (
+                "на Kwork кончились коннекты"
+                if int(connects.get("left", 1)) <= 0
+                else "норма коннектов на сегодня выбрана — беречь месячный запас, следующий сам уйдёт завтра"
+            )
+            await self.auto_handed(chat_id, item, sender, reason)
+            return
         auto = await self.person_auto(chat_id)
         mode = await self.person_mode(chat_id)
         allowed = auto.lightning if sender == "lightning" else auto.auto_replies and mode == "auto"
@@ -2287,6 +2616,9 @@ class BotApp(CabinetMixin):
             # Кнопку нажали, а чем Kwork подтверждает отправку, бот не понял — решает человек.
             self._auto_unconfirmed.add((chat_id, platform, external_id))
             await self.report_send(chat_id, order, result)
+            return
+        if result.no_connects:
+            await self.connects_ran_out(chat_id, item, sender)  # состояние аккаунта, а не сбой
             return
         await self.send_shot(chat_id, result)
         if result.closed:
@@ -2404,7 +2736,19 @@ class BotApp(CabinetMixin):
             state = f"отдыхает до {pause} после неудачи"
         else:
             state = "работает" if len(names) == 1 else "работают"
-        return f"⚡ {joined}: {state} · сегодня отправлено {sent} из {limit}"
+        connects = await self.connects_of(chat_id)
+        line = f"⚡ {joined}: {state} · сегодня отправлено {sent} из {limit}"
+        if connects:
+            # На Kwork каждый авто-отклик стоит коннект — месячный запас важнее суточного лимита.
+            stock = f"коннекты {self.connects_line(connects)}"
+            if self.connects_out(connects):
+                refill = f", пополнение {connects['refill']}" if connects.get("refill") else ""
+                line = f"⚡ {joined}: ждут коннекты Kwork ({self.connects_line(connects)}{refill})"
+            else:
+                left = connects_left_today(connects, datetime.now(MSK))
+                norm = f"сегодня ещё {left}" if left else "норма на сегодня выбрана"
+                line += f" · {stock}, {norm}"
+        return line
 
     # --- раздача списков ---
 
@@ -2633,6 +2977,8 @@ class BotApp(CabinetMixin):
             order = order_from_row(row)
             if self.pipeline.gone(order):
                 continue
+            if order.platform == "kwork" and await self.connects_gone(chat_id):
+                continue  # коннекты исчерпаны: письмо подождёт пополнения
             ready = await self.has_own_draft(chat_id, order)
             if ready and not sending:
                 continue
@@ -2689,14 +3035,16 @@ class BotApp(CabinetMixin):
         В списке первыми стоят быстрые заказы — работы на пару часов.
 
         title и note — свой заголовок и строка под ним (у «📚 Заказы» — «открыты сейчас» и
-        напоминание про паузу уведомлений); по умолчанию — «📡 Заказы — время».
+        напоминание про паузу уведомлений); по умолчанию — «📡 Заказы — время». Без своей строки
+        под заголовком встаёт состояние коннектов Kwork, если отклик с аккаунта сейчас не уйдёт.
         """
         items = sorted(items, key=rank)
         if len(items) == 1:
             item = items[0]
+            note_text = note or await self.connects_note(chat_id)
             await self.bot.send_message(
                 chat_id,
-                order_card(item, markup=True),
+                (f"{note_text}\n\n" if note_text else "") + order_card(item, markup=True),
                 reply_markup=await self.card_buttons(item, chat_id, items=items),
             )
             return
@@ -2705,7 +3053,7 @@ class BotApp(CabinetMixin):
             "chat": chat_id,
             "pages": split_pages(items, PAGE_SIZE),
             "title": title,
-            "note": note,
+            "note": note or await self.connects_note(chat_id),
         }
         while len(self._pages) > KEEP_DIGESTS:
             self._pages.pop(next(iter(self._pages)))
@@ -2748,6 +3096,8 @@ class BotApp(CabinetMixin):
         for platform in list(allowed):
             if not await self.can_send(platform, chat_id):
                 allowed.discard(platform)
+        if "kwork" in allowed and await self.connects_gone(chat_id):
+            allowed.discard("kwork")  # коннекты исчерпаны: кнопка 📤 в списке не нужна
         if not allowed:
             return set()
         replied = await self.replied_keys(chat_id)
@@ -3026,6 +3376,8 @@ class BotApp(CabinetMixin):
         )
         already_sent = key in await self.replied_keys(chat_id)
         can_send = await self.can_send(item.order.platform, chat_id)
+        if can_send and item.order.platform == "kwork" and await self.connects_gone(chat_id):
+            can_send = False  # коннекты исчерпаны: кнопка отправки только разочарует
         return card_keyboard(
             item,
             drafted=drafted,
@@ -3952,6 +4304,8 @@ class BotApp(CabinetMixin):
         await self.db.mark_replied(platform, external_id)
         await self.db.kv_set(f"{SEND_OK_KV}:{chat_id}", True)  # настоящая отправка с этого аккаунта проверена
         await self.stats.bump("auto" if auto else "sent")
+        if platform == "kwork":
+            await self.spend_connect(chat_id)  # каждое предложение с аккаунта стоило один коннект
 
     async def report_send(self, chat_id: int, order, result: SendResult) -> None:
         """Итог отправки в чат. Биржа не подтвердила — спрашивает человека: у него виднее."""
@@ -3969,6 +4323,11 @@ class BotApp(CabinetMixin):
             await self.say(chat_id, text)
             return
         text = esc(result.text) + label
+        if result.no_connects:
+            await self.refresh_connects(chat_id, force=True)  # заодно и дата пополнения
+            state = await self.connects_of(chat_id)
+            if state and state.get("refill"):
+                text += f" Пополнение — {state['refill']}: тогда отклик снова уйдёт."
         if result.unconfirmed:
             self._unconfirmed[chat_id] = (f"{order.platform}:{order.external_id}", result)
             try:
@@ -4023,6 +4382,14 @@ class BotApp(CabinetMixin):
         _, platform, external_id = (callback.data or "").split(":", 2)
         if not await self.can_send(platform, chat_id):
             await callback.answer("Сначала передай вход на биржу — панель «🌐 Биржи»", show_alert=True)
+            return
+        if platform == "kwork" and await self.connects_gone(chat_id):
+            state = await self.connects_of(chat_id) or {}
+            refill = f", пополнение {state['refill']}" if state.get("refill") else ""
+            await callback.answer(
+                f"На Kwork исчерпаны коннекты ({self.connects_line(state)}{refill}) — отклик не уйдёт",
+                show_alert=True,
+            )
             return
         order = await self.db.get_order(platform, external_id)
         if order is None:
@@ -5342,7 +5709,53 @@ class BotApp(CabinetMixin):
             self.config.auto.auto_jobs = False
             self.config.auto.auto_delivery = False
             self.config.auto.lightning = False
-        self.owner_replies_note = await self.switch_owner_replies_on()
+        notes = [await self.switch_owner_replies_on(), await self.switch_owner_full_auto()]
+        self.owner_replies_note = "\n\n".join(note for note in notes if note)
+
+    async def switch_owner_full_auto(self) -> str:
+        """Один раз — по просьбе владельца (2026-12-16: «нужна полная автоматизация всего») — режим
+        «Авто» и «Авто-сдача»: бот стоял на паузе, а готовую работу он не отдавал заказчику сам.
+        Публикация кворков и первое сообщение в чат остаются за его кнопкой: это его слово, а не
+        настройка. После этого решения бот в его настройки больше не вмешивается.
+
+        Возвращает текст для него; пусто — включать было нечего (не основной бот или уже сделано).
+        """
+        if self.paid or self.owner_id is None:
+            return ""
+        if await self.db.kv_get(OWNER_FULL_AUTO_KV, False):
+            return ""
+        await self.db.kv_set(OWNER_FULL_AUTO_KV, True)
+        if not isinstance(await self.db.kv_get(AUTO_KV), dict):
+            return ""  # свежая установка: автоматика по-прежнему выключена, пока сам не включит
+        auto = self.config.auto
+        turned = []
+        if self.config.mode != "auto":
+            self.config.mode = "auto"
+            await self.db.kv_set(MODE_KV, "auto")
+            turned.append("режим «Авто»")
+        for field, title in (
+            ("lightning", "«Молнию»"),
+            ("auto_replies", "«Авто-отклики»"),
+            ("auto_jobs", "«Авто-выполнение ТЗ»"),
+            ("auto_delivery", "«Авто-сдачу»"),
+        ):
+            if not getattr(auto, field):
+                setattr(auto, field, True)
+                turned.append(title)
+        if not turned:
+            return ""
+        await self.db.kv_set(AUTO_KV, auto.model_dump())
+        log.warning("включил владельцу полную автоматизацию по его просьбе: %s", ", ".join(turned))
+        return (
+            "🤖 <b>Полная автоматизация — включил сам</b>, по твоей просьбе: "
+            + ", ".join(turned)
+            + ".\n\n"
+            "Теперь бот делает всё сам: находит заказы, пишет отклики и отправляет их на Kwork, "
+            "берёт в работу оформленные заказы и сдаёт готовую работу заказчику в чат. Твоими "
+            "кнопками остаются публикация кворков и первое сообщение заказчику — это твоё слово. "
+            "Передумал — «🎛 Режим».\n\n"
+            "⚠️ Правила Kwork запрещают программы-автоматизаторы — риск блокировки на тебе."
+        )
 
     async def switch_owner_replies_on(self) -> str:
         """Один раз — по просьбе владельца (2026-12-14: «сделай все биржи авто сам») — включить ему
@@ -5396,6 +5809,7 @@ class BotApp(CabinetMixin):
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
         restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
         self.spawn(self.sender_loop())  # «Молния» и авто-отклики — в обеих копиях бота, у каждого свои
+        self.spawn(self.connects_startup())  # коннекты владельца: если кончились — сказать сразу
         self.spawn(self.cabinet_loop())  # отклики и чаты Kwork: своим ходом, скан не тормозит
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))

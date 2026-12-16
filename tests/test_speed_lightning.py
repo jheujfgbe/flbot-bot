@@ -179,6 +179,19 @@ async def test_stats_keep_today_yesterday_week_and_total(tmp_path):
         await db.close()
 
 
+async def test_two_counters_bumped_at_the_same_moment_are_both_kept(tmp_path):
+    """Список заказов и авто-отклик считаются одновременно — из разных задач. Без очереди второй
+    читал счётчик до записи первого, и авто-отклик пропадал из цифр дня."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        stats = Stats(db)
+        await asyncio.gather(*(stats.bump(field) for field in ("shown", "sent", "auto", "jobs", "auto")))
+        assert (await stats.snapshot())["today"] == {"shown": 1, "sent": 1, "auto": 2, "jobs": 1}
+        assert (await stats.snapshot())["total"] == {"shown": 1, "sent": 1, "auto": 2, "jobs": 1}
+    finally:
+        await db.close()
+
+
 async def test_evening_summary_arrives_once_a_day(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:

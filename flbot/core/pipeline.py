@@ -241,17 +241,28 @@ def priority(order: Order) -> tuple[int, int, float]:
     return (0, offers, -stamp) if offers is not None else (1, 0, -stamp)
 
 
-def fair_order(orders: list[Order], limit: int) -> list[Order]:
+def fair_order(orders: list[Order], limit: int, first: tuple[str, ...] = ()) -> list[Order]:
     """Очередь на круг: по одному заказу от каждой биржи по очереди. Какая бы ни была плодовитая,
     ни одна не занимает лимит черновиков целиком. Внутри биржи — priority; чья очередь в раунде
-    первой — у кого заказ свежее. limit — сколько заказов взять всего."""
+    первой — у кого заказ свежее. limit — сколько заказов взять всего.
+
+    first — биржи, чьи заказы встают впереди очереди, все сразу: лимита черновиков за круг
+    хватает той бирже, с которой человек может отправить отклик. 14.12.2026 на круг приходилось
+    по одному заказу от каждой из шести бирж, и у Kwork тринадцать прошедших отбор заказов
+    получили семь писем — остальные ждали позади Freelancer.com, откуда владелец отправить
+    отклик не может. Когда first пуст, биржи по-прежнему равны."""
     lanes: dict[str, list[Order]] = {}
     for order in sorted(orders, key=priority):
         lanes.setdefault(order.platform, []).append(order)
     queues = sorted(lanes.values(), key=lambda lane: priority(lane[0])[2])  # у priority третье — минус время
+    ahead = [queue for queue in queues if queue[0].platform in first]
+    rest = [queue for queue in queues if queue[0].platform not in first]
     result: list[Order] = []
-    while len(result) < limit and any(queues):
-        for queue in queues:
+    for queue in ahead:
+        while queue and len(result) < limit:
+            result.append(queue.pop(0))
+    while len(result) < limit and any(rest):
+        for queue in rest:
             if queue and len(result) < limit:
                 result.append(queue.pop(0))
     return result
@@ -289,17 +300,20 @@ class Pipeline:
         published = published if published.tzinfo else published.replace(tzinfo=UTC)
         return (datetime.now(UTC) - published).total_seconds() > hours * 3600
 
-    async def pending(self, registry, limit: int = 60, quick: bool = False) -> list[Order]:
+    async def pending(
+        self, registry, limit: int = 60, quick: bool = False, first: tuple[str, ...] = ()
+    ) -> list[Order]:
         """Свежие заказы с бирж плюс те, что не успели обработать в прошлый круг.
 
         Биржи идут наравне: по одному заказу от каждой по очереди, внутри биржи — где меньше
-        конкурентов. quick=True — быстрый обход: только самое новое с бирж, которые это умеют.
+        конкурентов; first — биржи, которые встают вперёд этой очереди (fair_order).
+        quick=True — быстрый обход: только самое новое с бирж, которые это умеют.
         """
         await self.db.add_orders(await registry.fetch_orders(quick=quick))
         # Прочитана только та биржа, что обновила время: у прочих «давно не видели» ничего не значит.
         now = datetime.now(UTC)
         self.seen_ok = {platform: now for platform in getattr(registry, "fetched", ())}
-        return fair_order(await self.db.pending_orders(limit), limit)
+        return fair_order(await self.db.pending_orders(limit), limit, first)
 
     async def process_one(
         self,

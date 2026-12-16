@@ -6,7 +6,11 @@ name: flbot-users
 
 on:
   schedule:
-    - cron: "30 */6 * * *"   # подстраховка: GitHub сам поднимает раз в 6 часов
+    # подстраховка: GitHub сам поднимает раз в 2 часа. Раз в 6 часов не спасло 15.12.2026:
+    # шаг перезапуска дважды получил от GitHub «HTTP 500» и сдался, а слоты в 15:00 и 21:00 по
+    # Москве GitHub пропустил вовсе, ночной пришёл с опозданием на два часа — бот молчал 14 часов.
+    # Лишний запуск не мешает: он ждёт своей очереди, а более новый заменяет его (concurrency).
+    - cron: "23 */2 * * *"
   workflow_dispatch: {}      # ручной запуск и самозапуск из конца задачи
 
 permissions:
@@ -20,7 +24,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 385  # бот (340) + установка + сохранение + повторы перезапуска (до 26 минут)
     steps:
       - uses: actions/checkout@v4
 
@@ -105,10 +109,20 @@ jobs:
           own="${WORKFLOW_REF#*/}"
           own="${own#*/}"
           own="${own%%@*}"
-          for target in "$WORKFLOW_NAME" "$own"; do
-            if gh workflow run "$target" --ref "${GITHUB_REF_NAME}"; then
-              echo "Перезапуск запланирован ($target)"
-              exit 0
+          # GitHub бывает недоступен минутами: 15.12.2026 он дважды за десять секунд ответил
+          # «HTTP 500», шаг сдался — и бот молчал 14 часов. Теперь повторы с выдержкой: всего
+          # шесть попыток за 26 минут (между ними 30 с, 1 мин, 6, 8 и 10 минут).
+          for attempt in 1 2 3 4 5 6; do
+            for target in "$WORKFLOW_NAME" "$own"; do
+              if gh workflow run "$target" --ref "${GITHUB_REF_NAME}"; then
+                echo "Перезапуск запланирован ($target)"
+                exit 0
+              fi
+            done
+            if [ "$attempt" -lt 6 ]; then
+              rest=$(( attempt < 3 ? attempt * 30 : attempt * 120 ))
+              echo "GitHub не принял запуск (попытка $attempt) — подожду $rest с и повторю"
+              sleep "$rest"
             fi
           done
           echo "::error::Не удалось перезапустить задачу — cron поднимет её по расписанию"

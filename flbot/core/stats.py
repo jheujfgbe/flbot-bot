@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=3))  # день считаем по Москве: фиксированный сдвиг, без zoneinfo
@@ -22,6 +23,10 @@ def today() -> str:
 class Stats:
     def __init__(self, db) -> None:
         self.db = db
+        # Счётчик читается и пишется в два шага. Список заказов и ушедший авто-отклик считаются
+        # одновременно, и без очереди второй успевал прочитать счётчик до записи первого — один
+        # из двух терялся (16.12.2026: авто-отклик ушёл, а в цифрах дня его не было).
+        self._lock = asyncio.Lock()
 
     async def _rolled(self) -> dict:
         """Счётчики с закрытыми сутками: первый заход в новый день убирает вчерашние в историю."""
@@ -40,11 +45,12 @@ class Stats:
         """Прибавить к счётчику за сегодня и к итогу."""
         if amount <= 0:
             return
-        data = await self._rolled()
-        for part in ("today", "total"):
-            counters = data.setdefault(part, {})
-            counters[field] = counters.get(field, 0) + amount
-        await self.db.kv_set(KEY, data)
+        async with self._lock:
+            data = await self._rolled()
+            for part in ("today", "total"):
+                counters = data.setdefault(part, {})
+                counters[field] = counters.get(field, 0) + amount
+            await self.db.kv_set(KEY, data)
 
     async def snapshot(self) -> dict:
         """Вчера, последние семь дней и всего — нули там, где счётчиков не было."""

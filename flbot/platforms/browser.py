@@ -379,6 +379,7 @@ class SendResult:
     needs_confirm: bool = False  # форма заполнена и ждёт «✅ Подтвердить»
     unconfirmed: bool = False  # кнопку нажали, а ответ биржи не распознан — решает человек
     closed: bool = False  # кнопки отклика на странице нет: заказ закрыт — биржа тут ни при чём
+    no_connects: bool = False  # у аккаунта исчерпаны коннекты: месячная норма откликов Kwork
     # Текст страницы после нажатия: если человек скажет «отклик ушёл», бот выучит по нему надпись,
     # которой Kwork подтверждает отправку.
     after_text: str = ""
@@ -390,6 +391,54 @@ class OrderClosed(Exception):
     def __init__(self, screenshot: Path | None) -> None:
         super().__init__("заказ закрыт для откликов")
         self.screenshot = screenshot
+
+
+@dataclass(frozen=True)
+class Connects:
+    """Месячный запас откликов аккаунта Kwork: каждое предложение заказчику стоит один коннект."""
+
+    left: int  # сколько ещё можно отправить
+    total: int  # месячная норма — зависит от уровня продавца
+    refill: str  # когда норма восстановится — «22 декабря», как пишет биржа
+
+
+# Счётчик коннектов на странице биржи для вошедшего (снят 2026-12-16): «Коннекты Осталось 0 из 30
+# Дата пополнения 22 декабря». Коннекты нельзя купить — месячная норма возобновляется каждые 30 дней.
+CONNECTS_URL = "https://kwork.ru/projects"
+CONNECTS_BLOCK = ".connects-points"
+_CONNECTS_LEFT = re.compile(r"Осталось\s+(\d+)\s+из\s+(\d+)")
+_CONNECTS_REFILL = re.compile(r"Дата пополнения\s+(.+?)\s*(?:Настройка|$)")
+# Подсказка серой кнопки «Предложить услугу», когда коннекты кончились (видна при наведении).
+CONNECTS_EXHAUSTED = "Лимит коннектов исчерпан"
+
+
+def parse_connects(text: str) -> Connects | None:
+    """Остаток и дата пополнения из текста счётчика; None — счётчика в тексте нет."""
+    left = _CONNECTS_LEFT.search(text)
+    if not left:
+        return None
+    refill = _CONNECTS_REFILL.search(text)
+    return Connects(int(left.group(1)), int(left.group(2)), refill.group(1).strip() if refill else "")
+
+
+def read_connects(page) -> Connects | None:
+    """Счётчик коннектов с открытой страницы биржи Kwork; None — счётчика на странице нет."""
+    block = page.locator(CONNECTS_BLOCK).first
+    try:
+        block.wait_for(state="attached", timeout=12_000)
+        text = block.inner_text(timeout=5_000)
+    except Exception:  # noqa: BLE001 — не дождались счётчика: скажем, что не прочитался
+        return None
+    return parse_connects(re.sub(r"\s+", " ", text or ""))
+
+
+class OfferBlocked(Exception):
+    """Кнопка «Предложить услугу» на странице заказа серая: биржа не принимает отклик с этого аккаунта.
+    Текст — её подсказка, почему. Другой источник входа тут не поможет."""
+
+
+class ConnectsExhausted(OfferBlocked):
+    """Месячная норма коннектов аккаунта исчерпана: отклик с него не уйдёт ни кнопкой, ни сам."""
 
 
 # Кнопка отклика на странице заказа Kwork — «Предложить услугу» (класс projects-offer-btn). Рядом
@@ -478,6 +527,12 @@ NO_OFFER_BUTTON = (
     "принимаются. Снимок прилагаю."
 )
 AUTH_LOST = "Kwork просит войти"
+NO_CONNECTS = (
+    "У аккаунта Kwork исчерпан лимит коннектов: каждое предложение заказчику стоит один коннект, "
+    "а месячная норма у новичка — 30, и докупить их нельзя. Отклик не отправлялся."
+)
+OFFER_DISABLED = "кнопка «Предложить услугу» недоступна"
+TOOLTIP = ".tooltip-inner"
 
 
 def _open_offer_page(context, order_id: str):
@@ -519,8 +574,34 @@ def _find_offer_button(page):
     return None
 
 
+def _offer_blocked(page, button) -> str:
+    """Почему кнопка «Предложить услугу» серая — подсказка биржи при наведении; '' — кнопка работает.
+
+    Так Kwork закрывает отклик с аккаунта, не закрывая заказ: с исчерпанными коннектами кнопка
+    остаётся на месте, но нажатие ничего не делает (снято 2026-12-16).
+    """
+    try:
+        if "disabled" not in (button.get_attribute("class") or "").split():
+            return ""
+        button.hover()
+        page.wait_for_timeout(600)
+        for tip in page.locator(TOOLTIP).all()[:6]:
+            try:
+                text = re.sub(r"\s+", " ", tip.inner_text(timeout=2_000) or "").strip()
+            except Exception:  # noqa: BLE001 — подсказка могла исчезнуть
+                continue
+            if tip.is_visible() and text and text.lower() != "null":
+                return text[:300]
+    except Exception:  # noqa: BLE001 — подсказку добыть не вышло, но кнопка серая — это главное
+        pass
+    return OFFER_DISABLED
+
+
 def _open_offer_form(page) -> None:
-    """Нажимает кнопку отклика и убеждается, что биржа показала форму, а не окно входа."""
+    """Нажимает кнопку отклика и убеждается, что биржа показала форму, а не окно входа.
+
+    Серая кнопка — не поломка формы и не закрытый заказ: OfferBlocked с подсказкой биржи, почему.
+    """
     try:  # страница достраивается: кнопка появляется позже события загрузки
         page.locator(OFFER_BUTTON).first.wait_for(state="attached", timeout=12_000)
     except Exception:  # noqa: BLE001 — не появилась: ниже скажем, что заказа нет
@@ -528,6 +609,9 @@ def _open_offer_form(page) -> None:
     button = _find_offer_button(page)
     if button is None:
         raise OrderClosed(_screenshot(page, "kwork-nobutton"))
+    blocked = _offer_blocked(page, button)
+    if blocked:
+        raise (ConnectsExhausted if CONNECTS_EXHAUSTED in blocked else OfferBlocked)(blocked)
     button.click()
     try:
         page.wait_for_url(f"**{FORM_URL_PART}*", wait_until="domcontentloaded", timeout=10_000)
@@ -757,6 +841,8 @@ def _open_logged_in(
             return source, context, page
         except OrderClosed:
             raise  # снимок уже внутри исключения; заказ закрыт — другой источник не поможет
+        except OfferBlocked:
+            raise  # серая кнопка — от входа не зависит: коннекты у аккаунта, а не у сессии
         except SessionError as exc:
             failure = f"{exc}: сессия не сработала — {HOWTO}" if exc.args[0] == AUTH_LOST else str(exc)
         except Exception as exc:  # noqa: BLE001 — страница могла не открыться по многим причинам
@@ -784,6 +870,10 @@ def _run_offer_page(
             opened = _open_logged_in(stack, playwright, sessions, platform, chat_id, order_id)
         except OrderClosed as closed:
             return SendResult(False, NO_OFFER_BUTTON, closed.screenshot, closed=True)
+        except ConnectsExhausted:
+            return SendResult(False, NO_CONNECTS, no_connects=True)
+        except OfferBlocked as blocked:
+            return SendResult(False, f"Kwork не принимает отклик на этот заказ: {blocked.args[0]}")
         if isinstance(opened, str):
             return SendResult(False, opened)
         source, context, page = opened
