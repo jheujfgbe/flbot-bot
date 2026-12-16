@@ -10,6 +10,7 @@ from aiogram.types import (
 )
 
 from flbot.config import AutoConfig
+from flbot.core.newbie import BOT_STEP_BUTTONS, MAIN_GUIDES, ExchangeGuide, others_buttons
 from flbot.core.pipeline import Processed
 from flbot.telegram.access import RENEW, plural_days, subscribed
 
@@ -27,6 +28,7 @@ BTN_ASSISTANT = "🧭 Ассистент"
 BTN_SESSIONS = "🌐 Биржи"
 BTN_LOGS = "📋 Логи"
 BTN_HELP = "❓ Помощь"
+BTN_START = "🎓 Новичку"
 BTN_ORDERS = "📚 Заказы"
 BTN_NOTIFY = "🔔 Уведомления"
 BTN_SUBSCRIPTION = "💳 Подписка"
@@ -57,7 +59,7 @@ def main_menu(
         last.append(KeyboardButton(text=BTN_SUBSCRIPTION))
     rows = [
         [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
-        [KeyboardButton(text=BTN_ASSISTANT), KeyboardButton(text=BTN_KWORKS)],
+        [KeyboardButton(text=BTN_ASSISTANT), KeyboardButton(text=BTN_KWORKS), KeyboardButton(text=BTN_START)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
         [
             KeyboardButton(text=BTN_SESSIONS),
@@ -317,6 +319,7 @@ def sessions_keyboard(
             )
         ]
     )
+    rows.append([InlineKeyboardButton(text="🎓 С чего начать — по каждой бирже", callback_data="nb:start")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -328,6 +331,77 @@ def login_ways_keyboard(platform: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="💻 С компьютера", callback_data=f"ses:pc:{platform}")],
         ]
     )
+
+
+# --- новичку: с чего начать на биржах ---
+
+
+def start_keyboard(logged: set[str] = frozenset()) -> InlineKeyboardMarkup:
+    """Экран «🎓 Новичку»: карточка каждой подключённой биржи (✅ — вход в боте уже есть)."""
+    rows = []
+    line = []
+    for guide in MAIN_GUIDES:
+        line.append(
+            InlineKeyboardButton(
+                text=("✅ " if guide.key in logged else "") + f"🎓 {guide.title}",
+                callback_data=f"nb:guide:{guide.key}",
+            )
+        )
+        if len(line) == 2:
+            rows.append(line)
+            line = []
+    if line:
+        rows.append(line)
+    rows.append([InlineKeyboardButton(text="🎓 Другие биржи — куда ещё идти", callback_data="nb:others")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🌐 Вход в боте", callback_data="nb:login"),
+            InlineKeyboardButton(text="📝 Анкета", callback_data="nb:persona"),
+            InlineKeyboardButton(text="🛒 Кворки", callback_data="ast:market"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def guide_keyboard(guide: ExchangeGuide, done: list[str] | tuple[str, ...] = ()) -> InlineKeyboardMarkup:
+    """Карточка биржи: шаги с галочками («✅ Сделал» — переключает), кнопки шагов бота, регистрация."""
+    checked = set(done or ())
+    rows = []
+    for step in guide.steps:
+        row = [
+            InlineKeyboardButton(
+                text=("✅ " if step.key in checked else "⬜ ") + step.title[:60],
+                callback_data=f"nb:tick:{guide.key}:{step.key}",
+            )
+        ]
+        if step.bot and step.key in BOT_STEP_BUTTONS:
+            text, data = BOT_STEP_BUTTONS[step.key]
+            row.append(InlineKeyboardButton(text=text, callback_data=data))
+        rows.append(row)
+    links = [
+        InlineKeyboardButton(text="🔗 Регистрация", url=guide.register_url),
+        InlineKeyboardButton(text="🔗 Справка биржи", url=guide.help_url) if guide.help_url else None,
+    ]
+    rows.append([button for button in links if button is not None])
+    if guide.bot:
+        rows.append([InlineKeyboardButton(text="🔐 Войти в боте", callback_data=f"ses:login:{guide.key}")])
+    rows.append([InlineKeyboardButton(text="◀️ К новичку", callback_data="nb:start")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def others_keyboard() -> InlineKeyboardMarkup:
+    """Остальные биржи: по строке ссылки на каждую."""
+    rows = []
+    line = []
+    for title, url in others_buttons():
+        line.append(InlineKeyboardButton(text=title[:42], url=url))
+        if len(line) == 2:
+            rows.append(line)
+            line = []
+    if line:
+        rows.append(line)
+    rows.append([InlineKeyboardButton(text="◀️ К новичку", callback_data="nb:start")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def phone_keyboard(screen, generation: int, *, computer: bool = False) -> InlineKeyboardMarkup:

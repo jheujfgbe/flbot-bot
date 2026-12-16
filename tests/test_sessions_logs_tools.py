@@ -83,8 +83,8 @@ def test_sessions_keyboard_lists_every_platform_with_login_and_check():
     assert ["ses:login:flru", "ses:check:flru"] in rows
     for platform in PLATFORMS:  # у каждой биржи из таблицы — своя пара кнопок
         assert [f"ses:login:{platform}", f"ses:check:{platform}"] in rows
-    assert ["ses:check:all"] == rows[-2]  # в самом низу — переключатель отправки без подтверждения
-    assert rows[-1] == ["ses:oneshot"]
+    assert ["ses:check:all"] == rows[-3]  # в самом низу — переключатель отправки без подтверждения
+    assert rows[-2] == ["ses:oneshot"] and rows[-1] == ["nb:start"]  # и путь к справке новичка
 
 
 def test_login_detection_by_redirect_to_login_form():

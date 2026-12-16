@@ -403,14 +403,163 @@ def _fill_price(page, draft) -> None:
     _pick_chosen(page, DAYS_CHOSEN, rf"^\s*{draft.days}\D", "Срок выполнения")
 
 
-def _fill_form(page, draft, cover: Path) -> None:
-    """Вся форма до кнопки «Готово»."""
+# Три пакета кворка: «Эконом», «Стандарт», «Бизнес». Ключи и заглавные — как в самой форме: описания и
+# сроки по ключу, в id цен ключ с заглавной буквы. Своих опций биржа даёт не больше трёх.
+BUNDLE_SWITCH = "bundle-switch"  # checkbox «1 пакет / 3 пакета»; его подпись невидима — щёлкаем поле
+BUNDLE_EDITOR = "#editor-bundle-{key}-description"
+BUNDLE_STORED = "#bundle-{key}-description"
+BUNDLE_DAYS = "#bundle-{key}-days"
+BUNDLE_PRICE = "#price{Key}Select"
+BUNDLE_PRICE_CHOSEN = "#price{Key}Select_chosen"
+BUNDLE_TABLE = "div.js-kwork-save-bundle"
+BUNDLE_ERRORS = ".js-bundle-errors .kwork-save-step__field-value_error:visible"
+OPTION_ADD = ".js-bundle-item__field_add-custom"
+OPTION_MODAL = ".add-package-extra-modal"
+OPTION_NAME = 'input[placeholder="Введите название опции"]'
+OPTION_HINT = 'input[placeholder="Введите подсказку для покупателя"]'
+OPTION_SAVE = "button.kw-button--green"
+BUNDLE_KEY = {"standard": "Standard", "medium": "Medium", "premium": "Premium"}
+
+CHECKED_JS = "(selector) => document.querySelector(selector)?.checked ?? null"
+DISABLED_JS = "(selector) => !!document.querySelector(selector)?.disabled"
+OPTION_NAMES_JS = (
+    "() => [...document.querySelectorAll('.js-add-bundle-extra-fields "
+    "input[name^=\"bundle_custom_extra_name\"]')].map((input) => input.value)"
+)
+TICK_OPTIONS_JS = """
+(levels) => {
+  // levels — по строке своих опций: [в «Эконом», в «Стандарт», в «Бизнес»]; возвращаем, что стоит
+  const out = [];
+  const rows = [...document.querySelectorAll('.js-bundle-extras tr.js-bundle-parent')];
+  rows.forEach((row, index) => {
+    ['standard', 'medium', 'premium'].forEach((key, column) => {
+      const box = row.querySelector('.js-bundle-' + key + ' input[type=checkbox]');
+      if (!box) { out.push([index, key, null]); return; }
+      const wanted = index < levels.length && !!levels[index][column];
+      if (box.checked !== wanted) box.click();
+      out.push([index, key, box.checked]);
+    });
+  });
+  return out;
+}
+"""
+
+
+def _bundle_errors(page) -> str:
+    try:
+        found = page.locator(BUNDLE_ERRORS)
+        lines = list(dict.fromkeys(_norm(found.nth(i).inner_text()) for i in range(found.count())))
+    except Exception:  # noqa: BLE001 — страница могла перестроиться
+        return ""
+    return "; ".join(line for line in lines if line)[:500]
+
+
+def _add_option(page, name: str, hint: str) -> None:
+    """Своя опция пакетов через окно «Добавление опции»: название, вид «Галка», подсказка, «Добавить».
+
+    Биржа проверяет текст опции у себя (плохие слова, опечатки) и при замечании окно не закрывает:
+    тогда пробуем без подсказки, не приняла и так — говорим, что именно она пишет."""
+    add = page.locator(OPTION_ADD)
+    add.first.scroll_into_view_if_needed(timeout=5_000)
+    add.first.click(timeout=10_000)
+    modal = page.locator(OPTION_MODAL)
+    modal.locator(".k-modal-content").first.wait_for(state="visible", timeout=10_000)
+    modal.locator(OPTION_NAME).click(timeout=5_000)
+    page.keyboard.type(name, delay=25)
+    for attempt_hint in (hint, ""):
+        field = modal.locator(OPTION_HINT)
+        field.click(timeout=5_000)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Delete")
+        if attempt_hint:
+            page.keyboard.type(attempt_hint, delay=12)
+        page.wait_for_timeout(600)
+        modal.locator(OPTION_SAVE).first.click(timeout=10_000)
+        try:
+            modal.locator(".k-modal-content").first.wait_for(state="hidden", timeout=15_000)
+            page.wait_for_timeout(800)
+            return
+        except Exception:  # noqa: BLE001 — окно открыто: читаем, что пишет биржа
+            if not attempt_hint:
+                break
+    try:
+        said = _norm(modal.inner_text())[:300]
+        modal.locator(".k-modal-content__header-close").first.click(timeout=5_000)
+    except Exception:  # noqa: BLE001
+        said = ""
+    raise FormProblem(
+        f"Kwork не принял опцию пакетов «{name}»" + (f": {said}" if said else "") + ".",
+        _screenshot(page, "kwork-option"),
+    )
+
+
+def _fill_packages(page, draft) -> bool:
+    """Три пакета: описания, сроки, цены и свои опции. False — рубрика держит кворк в одном пакете
+    (переключатель закрыт), и это не ошибка. Пакеты не встали — FormProblem со снимком."""
+    if not page.locator(f"#{BUNDLE_SWITCH}").count() or page.evaluate(DISABLED_JS, f"#{BUNDLE_SWITCH}"):
+        return False
+    page.evaluate(CLICK_JS, [BUNDLE_SWITCH])
+    page.wait_for_timeout(2_500)
+    if not page.evaluate(CHECKED_JS, f"#{BUNDLE_SWITCH}"):
+        return False
+    for package in draft.packages:
+        editor = page.locator(BUNDLE_EDITOR.format(key=package.key))
+        _type(page, editor, package.text, f"пакет «{package.title}»")
+        stored = str(page.evaluate(VALUE_JS, BUNDLE_STORED.format(key=package.key)))
+        if _plain_html(stored) != _norm(package.text):
+            raise FormProblem(
+                f"Kwork записал описание пакета «{package.title}» не полностью.",
+                _shot_at(page, "kwork-packages", BUNDLE_TABLE),
+            )
+        page.evaluate(SET_SELECT_JS, [BUNDLE_DAYS.format(key=package.key), str(package.days)])
+    page.wait_for_timeout(1_500)
+    for package in draft.packages:
+        key = BUNDLE_KEY[package.key]
+        _pick_chosen(
+            page,
+            BUNDLE_PRICE_CHOSEN.format(Key=key),
+            rf"^\s*{package.seller_price}(?!\d)",
+            f"цена пакета «{package.title}»",
+        )
+        if str(page.evaluate(VALUE_JS, BUNDLE_PRICE.format(Key=key))) != str(package.price):
+            raise FormProblem(
+                f"Цена пакета «{package.title}» не встала.", _shot_at(page, "kwork-packages", BUNDLE_TABLE)
+            )
+    for option in draft.options:
+        _add_option(page, option.name, option.hint)
+    page.wait_for_timeout(1_500)
+    names = page.evaluate(OPTION_NAMES_JS)
+    wanted = [list(option.levels) for option in draft.options]
+    if [name.strip() for name in names] != [option.name for option in draft.options]:
+        raise FormProblem(
+            "Kwork записал свои опции пакетов не так: " + "; ".join(str(name) for name in names[:4]),
+            _shot_at(page, "kwork-packages", BUNDLE_TABLE),
+        )
+    ticks = page.evaluate(TICK_OPTIONS_JS, wanted)
+    page.wait_for_timeout(2_000)
+    columns = ["standard", "medium", "premium"]
+    wrong = [tick for tick in ticks if tick[2] is not wanted[tick[0]][columns.index(tick[1])]]
+    errors = _bundle_errors(page)
+    if wrong or errors:
+        raise FormProblem(
+            "Kwork не принимает пакеты кворка"
+            + (f": {errors}" if errors else "")
+            + (f"; опций отмечено не так: {len(wrong)}" if wrong else "")
+            + ".",
+            _shot_at(page, "kwork-packages", BUNDLE_TABLE),
+        )
+    return True
+
+
+def _fill_form(page, draft, cover: Path) -> bool:
+    """Вся форма до кнопки «Готово»; True — кворк стоит тремя пакетами, False — одним."""
     _fill_basics(page, draft, cover)
     _click_next(page)
     _fill_texts(page, draft)
     _click_next(page)
     page.wait_for_timeout(2_000)
     _fill_price(page, draft)
+    return _fill_packages(page, draft)
 
 
 def _open_form(stack: ExitStack, playwright, sessions: Sessions, chat_id: int) -> tuple:
@@ -459,13 +608,16 @@ def _shot_at(page, name: str, selector: str | None) -> Path | None:
     return _screenshot(page, name)
 
 
-def _review_shots(page, tag: str) -> list[Path | None]:
-    """Три кадра заполненной формы: название с обложкой, описание, цена со сроком."""
-    return [
+def _review_shots(page, tag: str, packed: bool = False) -> list[Path | None]:
+    """Кадры заполненной формы: название с обложкой, описание, цена со сроком, пакеты с опциями."""
+    shots = [
         _shot_at(page, f"kwork-{tag}-top", None),
         _shot_at(page, f"kwork-{tag}-text", EDITORS),
         _shot_at(page, f"kwork-{tag}-price", PRICE_CHOSEN),
     ]
+    if packed:
+        shots.append(_shot_at(page, f"kwork-{tag}-packages", BUNDLE_TABLE))
+    return shots
 
 
 def _kwork_created(page) -> bool:
@@ -500,14 +652,15 @@ def run_kwork_page(
         if page is None:
             return PublishResult(False, failure, shot)
         try:
-            _fill_form(page, draft, cover)
-            shots = _review_shots(page, f"draft-{chat_id}") if not submit else []
+            packed = _fill_form(page, draft, cover)
+            shots = _review_shots(page, f"draft-{chat_id}", packed) if not submit else []
             if not submit:
                 sessions.remember(context, page, "kwork", chat_id, source)
                 return PublishResult(
                     False,
-                    "Форма на Kwork заполнена — снимки в чате. Kwork уже хранит её в «Черновиках»: "
-                    "нажми «✅ Готово», и кворк уйдёт на биржу.",
+                    "Форма на Kwork заполнена — снимки в чате"
+                    + ("; кворк стоит тремя пакетами: «Эконом / Стандарт / Бизнес»." if packed else ".")
+                    + " Kwork уже хранит её в «Черновиках»: нажми «✅ Готово», и кворк уйдёт на биржу.",
                     shots[0] if shots else None,
                     tuple(shot for shot in shots[1:] if shot),
                     needs_confirm=True,

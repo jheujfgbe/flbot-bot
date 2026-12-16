@@ -3,7 +3,8 @@
     python -m probes.check_market_forms            обе формы
     python -m probes.check_market_forms kwork      только форма кворка (или sample — окно примера)
 
-Форма кворка (kwork.ru/new): название, рубрика, характеристики, обложка, описание, цена и срок.
+Форма кворка (kwork.ru/new): название, рубрика, характеристики, обложка, описание, цена и срок,
+три пакета «Эконом / Стандарт / Бизнес» с описаниями, сроками, ценами и своими опциями.
 Окно «Загрузить работу» (kwork.ru/portfolio): название, рубрика двумя списками, картинки. Обе
 заполняются теми же функциями, что зовёт бот, но только шаг 1: «Готово» и «Сохранить» скрипт
 не нажимает никогда, страницы закрываются неотправленными.
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from flbot.market import art  # noqa: E402
-from flbot.market.drafts import KworkDraft  # noqa: E402
+from flbot.market.drafts import KworkDraft, KworkOption  # noqa: E402
 from flbot.market.portfolio import run_portfolio_page  # noqa: E402
 from flbot.market.publisher import run_kwork_page  # noqa: E402
 from flbot.market.samples import SampleWork, Screen  # noqa: E402
@@ -55,6 +56,16 @@ DRAFT = KworkDraft(
     days=3,
     type="Чат-боты",
     platforms=("Telegram", "Сайт"),
+    package_texts={  # как их пишет модель: код проверяет форму с настоящими описаниями пакетов
+        "standard": "Бот по одному сценарию: кнопки, приём заявок, уведомления админу, инструкция",
+        "medium": "Всё из «Эконом» + база данных, выгрузка заявок в таблицу, два круга правок",
+        "premium": "Всё из «Стандарт» + оплата, рассылка, запуск на сервере, поддержка неделю",
+    },
+    options=(
+        KworkOption("Инструкция", "Как запустить бота у себя", (True, True, True)),
+        KworkOption("Выгрузка в таблицу", "Заявки уходят в Google Таблицу", (False, True, True)),
+        KworkOption("Запуск на сервере", "Бот работает круглосуточно", (False, False, True)),
+    ),
 )
 
 WORK = SampleWork(

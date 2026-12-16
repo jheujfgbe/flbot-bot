@@ -36,6 +36,7 @@ from aiogram.types import (
 
 from flbot import updates
 from flbot.config import ROOT, AutoConfig, BotConfig, Env
+from flbot.core import newbie
 from flbot.core.assistant import (
     DAYS as NICHE_DAYS,
 )
@@ -112,6 +113,8 @@ from flbot.market.drafts import (
     draft_kwork,
     field_problems,
     kwork_ideas,
+    option_line,
+    package_parts,
 )
 from flbot.market.portfolio import prepare_sample, save_sample
 from flbot.market.publisher import (
@@ -190,6 +193,7 @@ from flbot.telegram.keyboards import (
     BTN_RESUME,
     BTN_SCAN,
     BTN_SESSIONS,
+    BTN_START,
     BTN_STATUS,
     BTN_SUBSCRIPTION,
     BTN_USERS,
@@ -208,6 +212,7 @@ from flbot.telegram.keyboards import (
     confirm_send_keyboard,
     digest_keyboard,
     filters_keyboard,
+    guide_keyboard,
     home_keyboard,
     job_keyboard,
     kwork_keyboard,
@@ -220,6 +225,7 @@ from flbot.telegram.keyboards import (
     niches_keyboard,
     notify_keyboard,
     order_key,
+    others_keyboard,
     persona_keyboard,
     phone_keyboard,
     placed_answer_keyboard,
@@ -227,6 +233,7 @@ from flbot.telegram.keyboards import (
     sample_keyboard,
     sent_answer_keyboard,
     sessions_keyboard,
+    start_keyboard,
     story_keyboard,
     tz_keyboard,
 )
@@ -865,6 +872,7 @@ class BotApp(CabinetMixin):
             (BTN_JOBS, self.cmd_jobs),
             (BTN_KWORKS, self.cmd_kworks),
             (BTN_ASSISTANT, self.cmd_assistant),
+            (BTN_START, self.cmd_newbie),
             (BTN_SESSIONS, self.cmd_sessions),
             (BTN_LOGS, self.cmd_logs),
             (BTN_HELP, self.cmd_help),
@@ -902,6 +910,7 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith("log:"))(self.cb_logs)
         dp.callback_query(F.data.startswith(("kw:", "pf:")))(self.cb_market)
         dp.callback_query(F.data.startswith("ast:"))(self.cb_assistant)
+        dp.callback_query(F.data.startswith("nb:"))(self.cb_newbie)
         dp.callback_query(F.data == "noop")(self.noop_callback)
         # Последние три — общий приём: любой файл, любое фото или видео, любой текст. Они должны
         # стоять в конце, иначе заберут сообщения себе раньше кнопок панели и команд.
@@ -930,6 +939,7 @@ class BotApp(CabinetMixin):
             text = (
                 "👋 <b>Панель владельца</b>\n\n"
                 "🔍 — собрать заказы · 📊 — состояние · 📝 — анкета, по которой пишутся отклики\n"
+                "🎓 — с чего начать на биржах · "
                 "👥 — кому открыт доступ · "
                 + mode
                 + " · 🛠 — работы · ⏸ — пауза\n\n"
@@ -937,6 +947,7 @@ class BotApp(CabinetMixin):
         else:
             text = (
                 "👋 <b>Добро пожаловать</b>\n\n"
+                "🎓 — с чего начать на биржах: регистрация и как стать продавцом · "
                 "🔍 — собрать заказы · 📊 — состояние · 📝 — своя анкета · 🛠 — работы · "
                 + mode
                 + "\nВ списке заказов: «✍️ отклик» — задание и готовый отклик, «🔗» — заказ на бирже.\n\n"
@@ -1016,6 +1027,8 @@ class BotApp(CabinetMixin):
             "🌐 <b>Биржи</b> — вход на биржи от твоего имени. Бот пришлёт установщик для "
             "компьютера: запусти его, войди в открывшемся окне браузера, полученный файл "
             "перетащи в чат. Без входа отклики на биржу не отправляются.\n"
+            "🎓 <b>Новичку</b> — с чего начать на каждой бирже: регистрация, как стать продавцом, "
+            "что бесплатно и что платно, и что дальше делает бот.\n"
             "📝 <b>Анкета</b> — кто ты и что умеешь. Расскажи о себе одним сообщением своими "
             "словами — бот сам разложит рассказ по анкете. Отклики пишутся только по анкете, "
             "без выдуманного опыта.\n"
@@ -1071,6 +1084,112 @@ class BotApp(CabinetMixin):
             )
         text += "\n\n⏸ Пауза останавливает сканирование, ▶️ — снова запускает."
         await message.answer(text, reply_markup=self.menu(message.chat.id))
+
+    # --- новичку: с чего начать на биржах ---
+
+    async def newbie_facts(self, chat_id: int) -> newbie.StartFacts:
+        """Что у человека уже готово — по состоянию бота: анкета, входы, отправка, кворки."""
+        saved = await self.db.kv_get(f"{SESSIONS_KV}:{chat_id}", {})
+        existing = _strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", []))
+        return newbie.StartFacts(
+            persona=bool((await self.own_persona(chat_id)).filled),
+            logins=tuple(platform for platform, state in saved.items() if state),
+            sendable=await self.can_send("kwork", chat_id),
+            kworks=len(existing),
+            waiting=len(await self.market_waiting(KW, chat_id)),
+        )
+
+    async def newbie_done(self, chat_id: int) -> dict:
+        """Шаги биржи, которые человек отметил сам: ключ биржи → список шагов."""
+        done = await self.db.kv_get(f"{newbie.GUIDE_KV}:{chat_id}", {})
+        return dict(done) if isinstance(done, dict) else {}
+
+    async def cmd_newbie(self, message: Message) -> None:
+        chat_id = message.chat.id
+        facts = await self.newbie_facts(chat_id)
+        await message.answer(
+            newbie.start_text(facts), reply_markup=start_keyboard(set(facts.logins))
+        )
+
+    async def show_guide(
+        self, callback: CallbackQuery, key: str | None, *, others: bool = False, answered: bool = False
+    ) -> None:
+        """Карточка биржи (или «другие биржи») — в то же сообщение, где нажата кнопка.
+
+        answered — на нажатие уже ответили (текстом «Отметил»), второго ответа не нужно."""
+        chat_id = callback.from_user.id
+        answer = self.answer_to(chat_id, callback.message)
+        if others:
+            text, markup = newbie.others_text(), others_keyboard()
+        else:
+            guide = next((item for item in newbie.MAIN_GUIDES if item.key == key), None)
+            if guide is None:
+                await callback.answer("Эта карточка устарела — открой «🎓 Новичку» ещё раз", show_alert=True)
+                return
+            facts = await self.newbie_facts(chat_id)
+            done = (await self.newbie_done(chat_id)).get(key, [])
+            text = newbie.guide_text(
+                guide,
+                logged=guide.key in facts.logins,
+                sendable=facts.sendable,
+                done=done,
+            )
+            markup = guide_keyboard(guide, done)
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(text, reply_markup=markup)
+                if not answered:
+                    await callback.answer()
+                return
+            except Exception:  # noqa: BLE001 — сообщение могло быть удалено
+                log.warning("не обновилась карточка новичка", exc_info=True)
+        if not answered:
+            await callback.answer()
+        await answer(text, reply_markup=markup)
+
+    async def cb_newbie(self, callback: CallbackQuery) -> None:
+        """Кнопки «🎓 Новичку»: карточки бирж, «✅ Сделал» на шагах, вход, анкета."""
+        parts = (callback.data or "").split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        key = parts[2] if len(parts) > 2 else ""
+        chat_id = callback.from_user.id
+        if action == "tick":
+            step = parts[3] if len(parts) > 3 else ""
+            done = await self.newbie_done(chat_id)
+            steps = set(done.get(key, []))
+            if step in steps:
+                steps.discard(step)
+            else:
+                steps.add(step)
+            done[key] = sorted(steps)
+            await self.db.kv_set(f"{newbie.GUIDE_KV}:{chat_id}", done)
+            await callback.answer("Отметил: сделал" if step in steps else "Снял отметку")
+            await self.show_guide(callback, key, answered=True)
+            return
+        if action == "guide":
+            await self.show_guide(callback, key)
+            return
+        if action == "others":
+            await self.show_guide(callback, None, others=True)
+            return
+        if action == "login":  # панель бирж: войти на любую из них
+            await callback.answer()
+            await self.answer_to(chat_id, callback.message)(*await self.sessions_screen(chat_id))
+            return
+        if action == "persona":
+            await callback.answer()
+            await self.answer_to(chat_id, callback.message)(*await self.persona_screen(chat_id))
+            return
+        await callback.answer()
+        facts = await self.newbie_facts(chat_id)
+        text, markup = newbie.start_text(facts), start_keyboard(set(facts.logins))
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(text, reply_markup=markup)
+                return
+            except Exception:  # noqa: BLE001
+                log.warning("не обновился экран новичка", exc_info=True)
+        await self.answer_to(chat_id, callback.message)(text, reply_markup=markup)
 
     async def cmd_filters(self, message: Message) -> None:
         if not self.is_owner(message.chat.id):
@@ -1647,7 +1766,11 @@ class BotApp(CabinetMixin):
     # --- анкета ---
 
     async def cmd_persona(self, message: Message) -> None:
-        chat_id = message.chat.id
+        text, markup = await self.persona_screen(message.chat.id)
+        await message.answer(text, reply_markup=markup)
+
+    async def persona_screen(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        """Панель анкеты: командой «📝 Анкета» и кнопкой у экрана новичка."""
         persona = await self.own_persona(chat_id)
         self.wizard.pop(chat_id, None)
         self._tz_mode.pop(chat_id, None)  # дальше текст — рассказ о себе, а не правка ТЗ
@@ -1658,7 +1781,7 @@ class BotApp(CabinetMixin):
             else "О себе ты ещё ничего не рассказал."
         )
         missing = story_missing(persona)
-        await message.answer(
+        text = (
             "📝 <b>Анкета исполнителя</b> — по ней пишутся отклики.\n"
             f"{state}\n"
             "У бота уже есть своя база — скрипты и парсеры, сайты, данные, тексты, документы: на ней "
@@ -1670,9 +1793,9 @@ class BotApp(CabinetMixin):
             + (f"\nНе хватает: {', '.join(missing)}.\n" if missing else "")
             + "\nУдобнее по одному вопросу — «✍️ Ответить по вопросам». «стоп» — выйти.\n"
             "Продаёшь на Kwork? «📥 Взять с Kwork» соберёт анкету из описаний твоих кворков — "
-            "ты проверишь результат перед сохранением.",
-            reply_markup=persona_keyboard(),
+            "ты проверишь результат перед сохранением."
         )
+        return text, persona_keyboard()
 
     def story_active(self, chat_id: int) -> bool:
         """Человек рассказывает о себе одним сообщением; режим гаснет, если он пропал на полчаса."""
@@ -3842,10 +3965,14 @@ class BotApp(CabinetMixin):
         )
 
     async def cmd_sessions(self, message: Message) -> None:
-        chat_id = message.chat.id
-        await message.answer(
+        text, markup = await self.sessions_screen(message.chat.id)
+        await message.answer(text, reply_markup=markup)
+
+    async def sessions_screen(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        """Панель «🌐 Биржи»: командой и кнопкой у экрана новичка."""
+        return (
             await self.sessions_text(chat_id),
-            reply_markup=sessions_keyboard(
+            sessions_keyboard(
                 PLATFORMS, self.open_windows(chat_id), oneshot=await self.oneshot_setting(chat_id)
             ),
         )
@@ -4968,7 +5095,10 @@ class BotApp(CabinetMixin):
             + (f"Рубрика: {esc(made.category)}\n" if made.category != CATEGORY_NAME else "")
             + f"Тип: {esc(made.type)} · {esc(made.kind)}\n"
             f"Объём: {esc(made.volume or '—')} · срок: {made.days} {plural_days(made.days)}\n"
-            f"💰 Заказчику {money(made.price)} → тебе {money(made.seller_price)}"
+            f"💰 Заказчику {money(made.price)} → тебе {money(made.seller_price)}\n"
+            "📦 " + " · ".join(
+                f"{package.title} {money(package.price)} / {package.days} дн." for package in made.packages
+            )
             + (f"\n\n{KWORK_STARTER_LINE}" if starter else "")
         )
 
@@ -4987,7 +5117,16 @@ class BotApp(CabinetMixin):
                 "",
                 "📋 <b>Что нужно от заказчика</b>",
                 esc(made.instruction),
+                "",
+                "📦 <b>Пакеты на Kwork</b>",
             ]
+            for package in made.packages:
+                lines.append(
+                    f"{esc(package.title)} — {money(package.price)} · {package.days} "
+                    f"{plural_days(package.days)}: {esc(package.text)}"
+                )
+            lines.append("Опции пакетов:")
+            lines += [f"· {esc(option_line(option))}" for option in made.options]
         if problems:
             lines += [
                 "",
@@ -4996,10 +5135,27 @@ class BotApp(CabinetMixin):
             ]
         return "\n".join(lines)
 
+    async def upgrade_packages(self, chat_id: int, item_id: str, made: KworkDraft) -> None:
+        """Кворок придуман до того, как появились пакеты: пусть модель допишет, что входит в «Эконом»,
+        «Стандарт» и «Бизнес» и с какими опциями. Не успела за минуту или сбой — останутся обычные."""
+        try:
+            texts, options = await asyncio.wait_for(package_parts(self.pipeline.chain, made), timeout=60)
+        except Exception:  # noqa: BLE001 — пакеты не стоят того, чтобы из-за них не показалась карточка
+            return
+        if not (texts and options):
+            return
+        made.package_texts, made.options = texts, options
+        items = await self.market_items(KW, chat_id)
+        if item_id in items:
+            items[item_id][KW.field] = made.to_dict()
+            await self.market_save(KW, chat_id, items)
+
     async def show_market(
         self, kind: MarketKind, chat_id: int, item_id: str, made, problems=(), *, starter: bool = False
     ) -> None:
         """Карточка придуманного: картинка с кнопками, под ней — полный текст."""
+        if kind is KW and (not made.package_texts or not made.options):
+            await self.upgrade_packages(chat_id, item_id, made)
         caption = self.market_caption(kind, made, starter=starter)
         can_form = await self.can_send("kwork", chat_id)
         markup = (

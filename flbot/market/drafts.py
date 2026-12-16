@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json
@@ -101,7 +101,14 @@ JavaScript | PHP | 1С | VBA | Google scripts | Java | C# | Go>],
 Slack | Discord | Kik | Email | SMS | WhatsApp | Другие>; иначе []>],
  "cover_tag": "<надпись-рубрика на обложке, до 14 знаков, заглавными>",
  "cover_title": "<заголовок обложки, до 36 знаков>",
- "cover_subtitle": "<подзаголовок обложки, до 60 знаков>"}
+ "cover_subtitle": "<подзаголовок обложки, до 60 знаков>",
+ "packages": {"standard": "<что входит в «Эконом» — базовый вариант услуги, 20–110 знаков, одна строка>",
+              "medium": "<что добавляет «Стандарт» сверх «Эконом», 20–110 знаков>",
+              "premium": "<что добавляет «Бизнес» сверх «Стандарт», 20–110 знаков>"},
+ "options": [{"name": "<опция пакета, до 18 знаков>", "hint": "<подсказка покупателю, до 90 знаков>",
+              "in": [<пакеты, в которых входит: эконом | стандарт | бизнес>]},
+             ... — ровно три опции лестницей: первая во всех трёх, вторая в «стандарт» и «бизнес», \
+третья только в «бизнес»]}
 
 Правила:
 — Только то, что исполнитель умеет по анкете. Опыт, заказчиков, отзывы и сроки стажа не выдумывать; \
@@ -110,7 +117,10 @@ Slack | Discord | Kik | Email | SMS | WhatsApp | Другие>; иначе []>],
 — Без ЦЕЛИКОМ ЗАГЛАВНЫХ слов, без «!!!», без эмодзи, без markdown и списков.
 — Название начинается с действия («Сделаю», «Напишу», «Настрою», «Спарсю») и без точки в конце.
 — Цена для заказчика — одно из чисел: 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000, \
-6000, 7000, 8000, 9000, 10000. Простая работа — ближе к нижним, ёмкая — к средним."""
+6000, 7000, 8000, 9000, 10000. Простая работа — ближе к нижним, ёмкая — к средним. Цена и срок отсчитываются \
+от пакета «Эконом»; цены и сроки «Стандарта» и «Бизнеса» бот поставит сам — их придумывать не нужно.
+— Описания пакетов — разные, каждый следующий пакет включает предыдущий и добавляет работу; \
+опции — то, за что покупатель доплачивает, переходя к пакету дороже."""
 # Чем заполнить «type»: в родной рубрике — готовый список типов формы, в любой другой — свободная
 # фраза (какие наборы характеристик там откроются, форме известно лучше нас).
 TYPE_ENUM = '"<один из: Парсеры | Чат-боты | Скрипты | Telegram Mini Apps | ИИ-агенты | ИИ-боты | Машинное обучение>"'  # noqa: E501
@@ -264,6 +274,75 @@ def _platforms(value: object) -> tuple[str, ...]:
     return tuple(picked[:PLATFORM_LIMIT])
 
 
+# Пакеты кворка на бирже: «Эконом», «Стандарт», «Бизнес». Ключи — как их называет форма (standard,
+# medium, premium). Цены и сроки пакетов бот считает из базовых цены и срока; модель придумывает только
+# что входит в каждый пакет и опции лестницей: в «Бизнес» опций больше, чем в «Стандарт», в «Стандарт»
+# больше, чем в «Эконом» — так требует биржа (иначе форму не принимает).
+PACKAGES = (("standard", "Эконом"), ("medium", "Стандарт"), ("premium", "Бизнес"))
+PACKAGE_TEXT_RANGE = (5, 120)  # знаков описания пакета — пределы самой биржи, одна строка
+PACKAGE_PRICE_FACTORS = (1.8, 3.2)  # «Стандарт» и «Бизнес» к цене «Эконом» (биржа допускает до 5)
+PACKAGE_DAYS_EXTRA = (1, 2)  # «Стандарт» и «Бизнес» дольше «Эконом» (должно быть не меньше)
+PACKAGE_DAYS_MAX = 30
+OPTION_NAME_MAX = 18  # знаков названия опции — окно «Добавление опции» на бирже
+OPTION_HINT_MAX = 100
+OPTION_LIMIT = 3  # своих опций биржа даёт не больше трёх (после третьей «Добавить свою опцию» пропадает)
+LEVEL_WORDS = (  # как модель может назвать пакеты, в которых входит опция
+    ("эконом", "standard", "базов"),
+    ("стандарт", "medium"),
+    ("бизнес", "премиум", "premium"),
+)
+DEFAULT_PACKAGE_TEXTS = (
+    "Базовый вариант: {unit} по вашему заданию, запуск и инструкция",
+    "Всё из «Эконом» + два круга правок и подробная инструкция по использованию",
+    "Всё из «Стандарт» + исходный код с комментариями, запуск на вашем сервере и поддержка после сдачи",
+)
+# Опции на случай, когда модель дала меньше трёх или не лестницей: годятся любой работе за компьютером
+DEFAULT_OPTIONS = (  # названия — до 18 знаков, как требует окно биржи
+    ("Инструкция", "Как запустить и пользоваться", (True, True, True)),
+    ("Правки после сдачи", "Два круга правок по вашим замечаниям", (False, True, True)),
+    ("Поддержка неделю", "Отвечу на вопросы неделю после заказа", (False, False, True)),
+)
+
+
+@dataclass(frozen=True)
+class KworkOption:
+    name: str
+    hint: str = ""
+    levels: tuple[bool, bool, bool] = (True, True, True)  # входит в «Эконом», «Стандарт», «Бизнес»
+
+    def included(self, key: str) -> bool:
+        return self.levels[[item[0] for item in PACKAGES].index(key)]
+
+
+@dataclass(frozen=True)
+class KworkPackage:
+    key: str  # standard / medium / premium
+    title: str  # Эконом / Стандарт / Бизнес
+    price: int  # сколько платит заказчик
+    days: int
+    text: str
+
+    @property
+    def seller_price(self) -> int:
+        return round(self.price * COMMISSION)
+
+
+def next_price(value: float) -> int:
+    """Ближайшая цена из списка биржи не ниже заданной; выше списка — последняя."""
+    wanted = int(value)
+    return next((allowed for allowed in PRICES if allowed >= wanted), PRICES[-1])
+
+
+def _one_line(value: object, limit: int) -> str:
+    return re.sub(r"\s+", " ", _plain(value, 2000)).strip()[:limit].strip()
+
+
+def _clean_text(value: object) -> str:
+    """Текст для биржи, если в нём нет запрещённого: контактов, обещаний, разметки и ЦЕЛИКОМ ЗАГЛАВНЫХ."""
+    text = _one_line(value, 400)
+    return "" if _BANNED.search(text) or _MARKDOWN.search(text) or _CAPS.search(text) else text
+
+
 @dataclass
 class KworkDraft:
     title: str = ""
@@ -280,6 +359,8 @@ class KworkDraft:
     cover_tag: str = ""
     cover_title: str = ""
     cover_subtitle: str = ""
+    package_texts: dict[str, str] = field(default_factory=dict)  # что входит в пакет — словами модели
+    options: tuple[KworkOption, ...] = ()  # опции пакетов; пусто — подставятся обычные
 
     @property
     def seller_price(self) -> int:
@@ -290,22 +371,172 @@ class KworkDraft:
     def language(self) -> str:
         return self.languages[0] if self.languages else "Python"
 
+    @property
+    def packages(self) -> tuple[KworkPackage, ...]:
+        """Три пакета кворка: «Эконом» — базовые цена и срок, выше — дороже и дольше."""
+        texts = package_texts(self)
+        days = [self.days]
+        prices = [self.price]
+        for factor, extra in zip(PACKAGE_PRICE_FACTORS, PACKAGE_DAYS_EXTRA, strict=True):
+            days.append(min(self.days + extra, PACKAGE_DAYS_MAX))
+            prices.append(next_price(self.price * factor))
+        return tuple(
+            KworkPackage(key, title, price, day, texts.get(key) or DEFAULT_PACKAGE_TEXTS[index].format(
+                unit=self.volume or "работа"
+            ))
+            for index, ((key, title), price, day) in enumerate(zip(PACKAGES, prices, days, strict=True))
+        )
+
     def to_dict(self) -> dict:
         data = asdict(self)
         data["languages"] = list(self.languages)
         data["platforms"] = list(self.platforms)
+        data["options"] = [
+            {"name": option.name, "hint": option.hint, "levels": list(option.levels)}
+            for option in self.options
+        ]
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> KworkDraft:
         known = {item.name for item in fields(cls)}
-        return cls(
-            **{
-                key: tuple(value) if isinstance(value, list) else value
-                for key, value in (data or {}).items()
-                if key in known
-            }
-        )
+        values = {}
+        for key, value in (data or {}).items():
+            if key not in known:
+                continue
+            if key == "options":
+                values[key] = fixed_options(value)
+            elif key == "package_texts":
+                values[key] = value if isinstance(value, dict) else {}
+            else:
+                values[key] = tuple(value) if isinstance(value, list) else value
+        return cls(**values)
+
+
+def package_texts(draft: KworkDraft) -> dict[str, str]:
+    """Описания пакетов: слова модели, если они годятся, иначе — обычные для любой работы."""
+    unit = draft.volume or "работа"
+    return {
+        key: text if PACKAGE_TEXT_RANGE[0] <= len(text) <= PACKAGE_TEXT_RANGE[1]
+        else DEFAULT_PACKAGE_TEXTS[index].format(unit=unit)
+        for index, (key, _title) in enumerate(PACKAGES)
+        for text in [_clean_text(draft.package_texts.get(key) or "")]
+    }
+
+
+def _levels(value: object) -> tuple[bool, bool, bool]:
+    levels = [False, False, False]
+    items: object = re.split(r"[,;\s]+", value) if isinstance(value, str) else value
+    if isinstance(items, (list, tuple)) and len(items) == 3 and all(isinstance(item, bool) for item in items):
+        return bool(items[0]), bool(items[1]), bool(items[2])  # как хранится в базе
+    for item in items if isinstance(items, (list, tuple)) else ():
+        word = str(item or "").lower().strip()
+        for index, aliases in enumerate(LEVEL_WORDS):
+            if any(alias in word for alias in aliases):
+                levels[index] = True
+    return levels[0], levels[1], levels[2]
+
+
+def _option_name(value: object) -> str:
+    """Название опции — до 18 знаков; длинное режется по слову, а не посередине."""
+    text = _clean_text(value)
+    if len(text) <= OPTION_NAME_MAX:
+        return text
+    head = text[:OPTION_NAME_MAX]
+    return (head.rsplit(" ", 1)[0] if " " in head else head).rstrip(" .,;:—-")
+
+
+def _counts(options: list[KworkOption]) -> list[int]:
+    return [sum(option.levels[index] for option in options) for index in range(3)]
+
+
+def fixed_options(value: object) -> tuple[KworkOption, ...]:
+    """Опции из ответа модели — приведённые к правилам биржи: название до 18 знаков и без повторов,
+    своих опций ровно три (четвёртую биржа уже не даёт добавить), обязательно лестницей — в «Бизнес»
+    опций больше, чем в «Стандарт», в «Стандарт» больше, чем в «Эконом». Недостающие берутся из
+    обычных, широкая стоит первой."""
+    options: list[KworkOption] = []
+    for item in value if isinstance(value, (list, tuple)) else ():
+        if not isinstance(item, dict) or len(options) >= OPTION_LIMIT:
+            continue
+        name = _option_name(item.get("name"))
+        levels = _levels(item.get("in") or item.get("packages") or item.get("levels"))
+        if name and any(levels) and name.lower() not in {option.name.lower() for option in options}:
+            options.append(KworkOption(name, _clean_text(item.get("hint"))[:OPTION_HINT_MAX], levels))
+    for name, hint, levels in DEFAULT_OPTIONS:  # лестницы меньше чем из трёх не бывает
+        if len(options) >= OPTION_LIMIT:
+            break
+        if name.lower() not in {option.name.lower() for option in options}:
+            options.append(KworkOption(name, hint, levels))
+    if not 0 < _counts(options)[0] < _counts(options)[1] < _counts(options)[2]:
+        # не лестница — расставляем по порядку: во всех пакетах, в «Стандарт» и «Бизнес», в «Бизнес»
+        options = [
+            replace(option, levels=_ladder(index, len(options))) for index, option in enumerate(options)
+        ]
+    return tuple(sorted(options, key=lambda option: -sum(option.levels)))
+
+
+def _ladder(index: int, total: int) -> tuple[bool, bool, bool]:
+    """В каких пакетах входит опция номер index (из total), чтобы каждый следующий пакет был щедрее:
+    первая — во всех, середина — в «Стандарт» и «Бизнес», последняя — только в «Бизнес»."""
+    return index == 0, index < total - 1, True
+
+
+def option_line(option: KworkOption) -> str:
+    """Опция для карточки: «Правки после сдачи — Стандарт, Бизнес»."""
+    where = [title for (key, title), inside in zip(PACKAGES, option.levels, strict=True) if inside]
+    return f"«{option.name}» — {', '.join(where) if len(where) < 3 else 'все пакеты'}"
+
+
+def packages_line(draft: KworkDraft) -> str:
+    """Пакеты одной строкой — для карточки: «Эконом 2 500 ₽ · 3 дня; Стандарт …»."""
+    return "; ".join(
+        f"{package.title} {package.price:,} ₽ · {package.days} дн.".replace(",", " ")
+        for package in draft.packages
+    )
+
+
+# Кворк придуман раньше, чем появились пакеты: для него модель дописывает только пакеты и опции.
+PACKAGES_SYSTEM = """Ты помогаешь фрилансеру оформить его услугу на бирже Kwork тремя пакетами — «Эконом», \
+«Стандарт», «Бизнес». Услуга уже придумана: опиши, что входит в каждый пакет, и придумай опции пакетов.
+
+Верни ТОЛЬКО JSON:
+{"packages": {"standard": "<что входит в «Эконом» — базовый вариант услуги, 20–110 знаков, одна строка>",
+              "medium": "<что добавляет «Стандарт» сверх «Эконом», 20–110 знаков>",
+              "premium": "<что добавляет «Бизнес» сверх «Стандарт», 20–110 знаков>"},
+ "options": [{"name": "<опция пакета, до 18 знаков>", "hint": "<подсказка покупателю, до 90 знаков>",
+              "in": [<пакеты, в которых входит: эконом | стандарт | бизнес>]},
+             ... — ровно три опции лестницей: первая во всех трёх, вторая в «стандарт» и «бизнес», \
+третья только в «бизнес»]}
+
+Правила: только то, что есть в услуге и что исполнитель умеет; без контактов, ссылок и обещаний, без \
+слов «опыт», «стаж», «гарантирую», «лучший», «100%», без ЦЕЛИКОМ ЗАГЛАВНЫХ слов, без эмодзи и markdown. \
+Описания пакетов — разные, каждый следующий пакет включает предыдущий и добавляет работу."""
+PACKAGES_USER = """УСЛУГА
+Название: {title}
+Что входит: {description}
+Объём: {volume}
+Цена «Эконом» для заказчика: {price} ₽, срок: {days} дн.
+
+ЗАДАНИЕ
+Опиши пакеты «Эконом», «Стандарт», «Бизнес» и придумай три опции лестницей."""
+
+
+async def package_parts(chain: Chain, draft: KworkDraft) -> tuple[dict[str, str], tuple[KworkOption, ...]]:
+    """Для готового кворка — что входит в пакеты и опции к ним: (описания по ключам формы, опции).
+    Модель ответила не JSON — ValueError, перегрузка и сбои — EngineError/EngineBusy."""
+    raw = await chain.complete(
+        PACKAGES_SYSTEM,
+        PACKAGES_USER.format(
+            title=draft.title,
+            description=draft.description,
+            volume=draft.volume or "—",
+            price=draft.price,
+            days=draft.days,
+        ),
+    )
+    data = extract_json(raw)
+    return _package_texts(data.get("packages")), fixed_options(data.get("options"))
 
 
 def snap_price(price: object) -> int:
@@ -335,7 +566,24 @@ def from_answer(data: dict, category: str = CATEGORY_NAME) -> KworkDraft:
         cover_subtitle=_plain(data.get("cover_subtitle"), 120)[:60],
     )
     draft.platforms = _platforms(data.get("platforms")) if draft.type == BOT_TYPE else ()
+    # Все три ключа на месте — такой кворок «с пакетами»; пустой текст значит, что возьмётся обычный.
+    # Кворки, придуманные до пакетов, хранятся без этих ключей — им модель допишет пакеты позже.
+    offered = _package_texts(data.get("packages"))
+    draft.package_texts = {key: offered.get(key, "") for key, _title in PACKAGES}
+    draft.options = fixed_options(data.get("options"))
     return draft
+
+
+def _package_texts(value: object) -> dict[str, str]:
+    """Описания пакетов из ответа модели по ключам формы биржи.
+
+    Что не годится — пусто: подставится обычное описание."""
+    return {
+        key: text[:PACKAGE_TEXT_RANGE[1]]
+        for key, _title in PACKAGES
+        for text in [_clean_text((value.get(key) if isinstance(value, dict) else None) or "")]
+        if len(text) >= PACKAGE_TEXT_RANGE[0]
+    }
 
 
 def kwork_problems(

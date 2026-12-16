@@ -66,6 +66,7 @@ from flbot.telegram.keyboards import (  # noqa: E402
     BTN_PERSONA_DONE,
     BTN_SCAN,
     BTN_SESSIONS,
+    BTN_START,
     BTN_STATUS,
     BTN_SUBSCRIPTION,
     BTN_USERS,
@@ -733,6 +734,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             menu = sorted(
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
                  BTN_ASSISTANT, BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS, BTN_MODE,
+                 BTN_START,
                  *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
             catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние
@@ -813,6 +815,9 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
                 bug("маршрут", f"кнопка «{button.text}» ({data}) не обрабатывается")
             if (stage.mark(), len(stage.alerts)) == before:
                 bug("молчит", f"кнопка «{button.text}» ({data}): ни ответа, ни сообщения")
+            if data == "nb:persona":  # «📝 Анкета» у новичка включает рассказ о себе — выходим из него
+                await say("стоп")
+                inspect()
 
         # 2a. Кнопки чата с заказчиком, файлов с заказа и сдачи работы в туре не появляются —
         # чтобы не ходить на Kwork настоящим входом, — проверяем только, что они маршрутизируются.
