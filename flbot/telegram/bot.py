@@ -374,6 +374,16 @@ SAMPLE_BATCH = 5  # сколько примеров работ бот рисуе
 SAMPLES_GOING = (
     "Рисую пять примеров работ по твоей анкете — у каждого своя работа и свои кадры. Это несколько минут."
 )
+# «✅ Поставить все на Kwork»: вся очередь ждущих кворков уходит по очереди после одного нажатия.
+KWORKS_PUBLISHING = (
+    "✅ Ставлю на Kwork по очереди: {count}. На каждый — пара минут, снимки и результат приходят сюда."
+)
+KWORKS_PUBLISHED = (
+    "✅ <b>Готово: поставлено {placed} из {total}</b>. Теперь каждый проходит модерацию Kwork."
+)
+KWORKS_PUBLISH_LEFT = (
+    "Остальные ({left}) ждут в «🛒 Кворки»: поставятся по одному или снова «✅ Поставить все»."
+)
 # Вход на биржу с телефона: страница открыта на сервере, человек ведёт её по снимку.
 PHONE_TTL_SEC = 600  # сколько страница входа ждёт человека
 PHONE_LIMIT = 3  # столько страниц входа открыто сразу на всех: сервер не резиновый
@@ -458,8 +468,9 @@ MARKET_KINDS = {kind.prefix: kind for kind in (KW, PF)}
 # Что сказать, когда партия готова: сколько ждёт решения и какими кнопками уходит на биржу…
 BATCH_DONE = {
     KW: lambda made: (
-        f"✅ <b>Готово: {kworks_count(made)} решения</b> — все в «🛒 Кворки». На биржу каждый уходит "
-        "после «📦 Заполнить форму» и «✅ Готово»; не нравится — «🔄 Другой вариант» под карточкой."
+        f"✅ <b>Готово: {kworks_count(made)} решения</b> — все в «🛒 Кворки». На биржу можно все сразу — "
+        "кнопка «✅ Поставить все на Kwork» в панели; или по одному: «📦 Заполнить форму» и "
+        "«✅ Готово»; не нравится — «🔄 Другой вариант» под карточкой."
     ),
     PF: lambda made: (
         f"✅ <b>Готово: {samples_count(made)}</b> — все в «🛒 Кворки». На биржу каждый уходит после "
@@ -4930,7 +4941,10 @@ class BotApp(CabinetMixin):
             for kind, waiting in ((KW, kworks), (PF, samples))
             for key, item in waiting[:6]
         ]
-        return "\n".join(text), market_keyboard(rows)
+        # Ждущие кворки можно поставить все сразу — кнопка появляется, когда есть вход на Kwork.
+        can_form = await self.can_send("kwork", chat_id)
+        publish_all = f"✅ Поставить все на Kwork ({len(kworks)})" if kworks and can_form else ""
+        return "\n".join(text), market_keyboard(rows, publish_all=publish_all)
 
     async def cmd_kworks(self, message: Message) -> None:
         text, markup = await self.market_panel(message.chat.id)
@@ -5273,6 +5287,19 @@ class BotApp(CabinetMixin):
                 return
             await self.make_market(kind, chat_id)
             return
+        if kind is KW and action == "go" and item_id == "all":  # «✅ Поставить все на Kwork»
+            if not await self.can_send("kwork", chat_id):
+                await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)
+            elif chat_id in self._market_busy:
+                await callback.answer(
+                    "Форма уже заполняется — подожди, сейчас пришлю снимки", show_alert=True
+                )
+            elif not await self.market_waiting(KW, chat_id):
+                await callback.answer("Ждущих кворков нет", show_alert=True)
+            else:
+                await callback.answer("Ставлю на Kwork по очереди…")
+                await self.publish_waiting(chat_id)
+            return
         items = await self.market_items(kind, chat_id)
         item = items.get(item_id)
         if item is None:
@@ -5462,6 +5489,63 @@ class BotApp(CabinetMixin):
             except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
                 log.warning("не ушёл вопрос о подтверждении публикации", exc_info=True)
         await self.say(chat_id, esc(result.text) + label)
+
+    async def publish_waiting(self, chat_id: int) -> int:
+        """Кворки, ждущие решения, — на Kwork по очереди, после одного «✅ Поставить все».
+
+        Каждый ставится как по кнопкам «📦 Заполнить форму» и «✅ Готово», только без паузы между
+        ними: снимки и результат приходят в чат после каждого. На первой неясности — Kwork не
+        подтвердил создание, форма изменилась, вход пропал — останавливается: решает человек,
+        остальные ждут своих кнопок. Возвращает, сколько поставлено.
+        """
+        waiting = await self.market_waiting(KW, chat_id)
+        total, placed, stopped = len(waiting), 0, False
+        self._market_busy.add(chat_id)
+        try:
+            await self.say(chat_id, KWORKS_PUBLISHING.format(count=total))
+            for number, (item_id, _item) in enumerate(waiting, 1):
+                items = await self.market_items(KW, chat_id)  # перечитать: могли поправить или убрать
+                item = items.get(item_id)
+                if item is None or item.get("sent"):
+                    continue
+                made = self.market_object(KW, item)
+                if not made.package_texts or not made.options:  # придуман до пакетов
+                    await self.upgrade_packages(chat_id, item_id, made)
+                await self.say(
+                    chat_id, f"📦 {number} из {total}: «{esc(made.title[:60])}» — заполняю форму…"
+                )
+                result = await publish_kwork(self.sessions, chat_id, made)
+                await self.send_shots(chat_id, result)
+                label = f"\n\n🛒 «{esc(made.title[:60])}»"
+                if not result.ok:
+                    stopped = True
+                    if result.unconfirmed:
+                        self._market_unconfirmed[chat_id] = (KW.key, item_id, result.after_text)
+                        await self.bot.send_message(
+                            chat_id,
+                            esc(result.text) + label + "\n\nЗагляни в кабинет на Kwork: получилось?",
+                            reply_markup=placed_answer_keyboard(KW.prefix, item_id),
+                        )
+                    else:
+                        await self.say(chat_id, esc(result.text) + label)
+                    break
+                items = await self.market_items(KW, chat_id)
+                if item_id in items:
+                    items[item_id]["sent"] = time.time()
+                    await self.market_save(KW, chat_id, items)
+                placed += 1
+                await self.say(chat_id, esc(result.text) + label)
+            left = total - placed  # не поставленные — и тот, на котором остановился, остаются ждать
+            if stopped and left < 2:
+                return placed  # неясность на последнем: объяснение и вопрос уже в чате, остального нет
+            if stopped:
+                text = KWORKS_PUBLISH_LEFT.format(left=left)
+            else:
+                text = KWORKS_PUBLISHED.format(placed=placed, total=total)
+            await self.say(chat_id, text, reply_markup=self.menu(chat_id))
+        finally:
+            self._market_busy.discard(chat_id)
+        return placed
 
     async def market_answer(self, callback: CallbackQuery, kind: MarketKind, item_id: str, action: str):
         """«Всё получилось?» после нажатия: да — запомним и отметим, нет — остаётся в черновиках."""

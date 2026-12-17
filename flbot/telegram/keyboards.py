@@ -674,10 +674,15 @@ def money(amount: int) -> str:
     return f"{amount:,}".replace(",", " ") + " ₽"
 
 
-def market_keyboard(items: list[tuple[str, str]] = ()) -> InlineKeyboardMarkup:
+def market_keyboard(
+    items: list[tuple[str, str]] = (), *, publish_all: str = ""
+) -> InlineKeyboardMarkup:
     """Панель «🛒 Кворки»: кворк или пример работы — по анкете либо на свою тему; выше — то, что
-    уже придумано и ждёт решения (текст кнопки и её callback_data)."""
+    уже придумано и ждёт решения (текст кнопки и её callback_data). publish_all — надпись кнопки
+    «поставить все ждущие кворки сразу»: пустая — кнопки нет (ждущих нет или нет входа на Kwork)."""
     rows = [[InlineKeyboardButton(text=text, callback_data=data)] for text, data in items[:12]]
+    if publish_all:
+        rows.append([InlineKeyboardButton(text=publish_all, callback_data="kw:go:all")])
     return InlineKeyboardMarkup(
         inline_keyboard=[
             *rows,

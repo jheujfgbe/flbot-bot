@@ -14,7 +14,7 @@ from flbot.core.pipeline import Pipeline
 from flbot.db import Database
 from flbot.engine.base import EngineBusy
 from flbot.engine.chain import PATIENT_STEP, PATIENT_WAIT_SEC, Chain
-from flbot.market.drafts import KworkDraft
+from flbot.market.drafts import PACKAGES, KworkDraft, fixed_options
 from flbot.market.publisher import PublishResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
@@ -210,6 +210,167 @@ async def test_unconfirmed_publication_asks_the_person(tmp_path, monkeypatch):
     assert (await db.kv_get("kwork_drafts:1", {}))[item_id]["sent"]
     assert await db.kv_get("kwork_success", "") == "Кворк «Бот» успешно создан"
     assert "Отметил" in app.bot.sent[-1]
+
+
+# --- «✅ Поставить все на Kwork»: очередь ждущих кворков уходит после одного нажатия ---
+
+
+TITLES = ("Бот для записи", "Парсер цен", "Выгрузка в Excel")
+
+
+async def three_waiting(db, *, packed: bool = True) -> list[str]:
+    """Три кворка ждут решения — придуманы по очереди; у каждого свои пакеты, если packed."""
+    items = {}
+    for number, title in enumerate(TITLES, 1):
+        draft = KworkDraft(
+            title=title,
+            description=f"Сделаю {title.lower()} под вашу задачу.",
+            instruction=f"Что нужно, чтобы начать: {title}",
+            price=1000 + 500 * number,
+            days=1 + number,
+        )
+        if packed:
+            draft.package_texts = {key: f"Что входит: {title}" for key, _title in PACKAGES}
+            draft.options = fixed_options(["Инструкция", "Правки после сдачи", "Поддержка неделю"])
+        items[f"id{number}"] = {"draft": draft.to_dict(), "hint": "", "created": float(number)}
+    await db.kv_set("kwork_drafts:1", items)
+    return list(items)
+
+
+def button_texts(markup) -> set[str]:
+    return {button.text for row in markup.inline_keyboard for button in row}
+
+
+def questions_of(app) -> list[list[str]]:
+    """Кнопки всех сообщений с рядными клавиатурами (главное меню — не рядная)."""
+    return [
+        callbacks(markup)
+        for markup in app.bot.markups
+        if getattr(markup, "inline_keyboard", None) is not None
+    ]
+
+
+def publisher(outcomes: dict[str, PublishResult], calls: list[str]):
+    """Подставная публикация: по названию кворка — чем кончилось; настоящая ходила бы на Kwork."""
+
+    async def fake_publish(sessions, chat_id, draft):
+        calls.append(draft.title)
+        return outcomes.get(draft.title, PublishResult(True, PLACED))
+
+    return fake_publish
+
+
+PLACED = "✅ Кворк поставлен: теперь он проходит модерацию Kwork."
+
+
+async def test_publish_all_puts_every_waiting_kwork_one_by_one(tmp_path, monkeypatch):
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    note = Note(1, "🛒 Кворки")
+    await app.cmd_kworks(note)
+    assert "kw:go:all" in callbacks(note.sheets[0])
+    assert "✅ Поставить все на Kwork (3)" in button_texts(note.sheets[0])
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    click = Click(1, "kw:go:all")
+    await app.cb_market(click)
+    assert click.answers == ["Ставлю на Kwork по очереди…"]
+    assert calls == list(TITLES)  # в порядке придумывания, ни одного дважды
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert all(stored[item_id]["sent"] for item_id in ids)
+    assert "Ставлю на Kwork по очереди: 3" in app.bot.sent[0]
+    assert "📦 1 из 3: «Бот для записи»" in app.bot.sent[1] and PLACED in app.bot.sent[2]
+    assert "📦 3 из 3: «Выгрузка в Excel»" in app.bot.sent[-3]
+    assert "Готово: поставлено 3 из 3" in app.bot.sent[-1] and app.bot.markups[-1] == app.menu(1)
+    assert not app._market_busy and 1 not in app._market_unconfirmed
+    assert engine.calls == 0  # пакеты у кворков уже были — модель не понадобилась
+    text, markup = await app.market_panel(1)  # всё поставлено — кнопки «поставить все» больше нет
+    assert "Кворков ждут решения: 0" in text and "kw:go:all" not in callbacks(markup)
+
+
+async def test_publish_all_adds_packages_to_kworks_invented_before_them(tmp_path, monkeypatch):
+    """Кворки от 12.12 придуманы без пакетов: перед публикацией модели дописывается, что входит
+    в «Эконом», «Стандарт» и «Бизнес» — как при открытии карточки."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db, packed=False)
+    upgraded: list[str] = []
+
+    async def fake_upgrade(chat_id, item_id, made):
+        upgraded.append(item_id)
+
+    monkeypatch.setattr(app, "upgrade_packages", fake_upgrade)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert upgraded == ids and calls == list(TITLES)
+
+
+async def test_publish_all_stops_at_the_first_problem_and_the_rest_wait(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    calls: list[str] = []
+    broken = PublishResult(False, "Форма заполнялась с ошибкой: TimeoutError")
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[1]: broken}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == list(TITLES[:2])  # третьего не трогали: решает человек
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert stored[ids[0]]["sent"] and not stored[ids[1]].get("sent") and not stored[ids[2]].get("sent")
+    assert "Форма заполнялась с ошибкой" in app.bot.sent[-2] and "Парсер цен" in app.bot.sent[-2]
+    assert "Остальные (2) ждут" in app.bot.sent[-1] and not app._market_busy
+    # починилось — снова «Поставить все»: уходят только оставшиеся, поставленный не повторяется
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    before = len(app.bot.sent)
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == [*TITLES[:2], *TITLES[1:]]
+    assert "Готово: поставлено 2 из 2" in app.bot.sent[-1]
+    assert not any("Бот для записи" in text for text in app.bot.sent[before:])
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert all(stored[item_id]["sent"] for item_id in ids)
+
+
+async def test_publish_all_asks_the_person_when_kwork_did_not_confirm(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    calls: list[str] = []
+    unconfirmed = PublishResult(
+        False, "Kwork не подтвердил создание кворка", unconfirmed=True, after_text="Кворк создан"
+    )
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[1]: unconfirmed}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == list(TITLES[:2]) and not (await db.kv_get("kwork_drafts:1", {}))[ids[1]].get("sent")
+    questions = questions_of(app)
+    assert [f"kw:yes:{ids[1]}", f"kw:no:{ids[1]}"] in questions  # «всё получилось?» — ему
+    assert app._market_unconfirmed[1][1] == ids[1] and "Остальные (2) ждут" in app.bot.sent[-1]
+    assert not app._market_busy
+    await app.cb_market(Click(1, f"kw:yes:{ids[1]}"))  # подтвердил руками — отмечен, третий ждёт
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert stored[ids[1]]["sent"] and not stored[ids[2]].get("sent") and calls == list(TITLES[:2])
+
+    # неясность на последнем: вопрос остаётся нижним сообщением, записки «остальные ждут» нет
+    app.bot.sent.clear()
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[2]: unconfirmed}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == list(TITLES[:2]) + [TITLES[2]]
+    assert questions_of(app)[-1] == [f"kw:yes:{ids[2]}", f"kw:no:{ids[2]}"]  # вопрос — нижним
+    assert not any("Остальные" in text for text in app.bot.sent) and not app._market_busy
+
+
+async def test_publish_all_button_needs_kwork_login_and_waiting_kworks(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch, login=False)
+    await three_waiting(db)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    note = Note(1, "🛒 Кворки")
+    await app.cmd_kworks(note)
+    assert "kw:go:all" not in callbacks(note.sheets[0])  # без входа на Kwork кнопки нет
+    click = Click(1, "kw:go:all")  # …и по старой кнопке в чате она не сработает
+    await app.cb_market(click)
+    assert "Сначала передай вход" in click.answers[0] and not calls
+    await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
+    await db.kv_set("kwork_drafts:1", {})
+    click = Click(1, "kw:go:all")
+    await app.cb_market(click)
+    assert click.answers == ["Ждущих кворков нет"] and not calls and not app.bot.sent
 
 
 async def test_other_variant_replaces_and_drop_removes(tmp_path, monkeypatch):
