@@ -212,6 +212,25 @@ async def test_files_that_do_not_fit_are_refused_with_a_reason(tmp_path, monkeyp
         await db.close()
 
 
+async def test_files_sent_within_one_clock_tick_keep_their_order(tmp_path, monkeypatch):
+    """Ждущие файлы держатся «как прислали» по времени изменения. Два файла за один такт часов
+    (в Windows это десятки миллисекунд) получали одно время — и порядок разваливался: мигавшая
+    неудача в QA 17.12. Теперь время нового файла — чуть позже последнего из ждущих."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        store = TzStore(db, tmp_path / "tz")
+        monkeypatch.setattr(tz_module.time, "time", lambda: 1_700_000_000.25)  # часы стоят
+        sent = ["данные.xlsx", "ТЗ.docx", "ещё.txt"]  # не по алфавиту и не так, как в папке
+        for name in sent:
+            store.hold(1, name, b"x")
+        assert [name for _, name in store.held(1)] == sent
+        monkeypatch.setattr(tz_module.time, "time", lambda: 1_699_999_000.0)  # часы ушли назад
+        store.hold(1, "четвёртый.txt", b"x")
+        assert [name for _, name in store.held(1)] == [*sent, "четвёртый.txt"]  # всё равно последний
+    finally:
+        await db.close()
+
+
 def test_which_files_the_model_can_read():
     assert unreadable_kind("ТЗ.docx") == "" and unreadable_kind("исходники.zip") == ""
     assert unreadable_kind("скриншот.png") == "изображение"

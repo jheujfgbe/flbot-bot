@@ -12,7 +12,7 @@ from flbot.core.pipeline import Pipeline
 from flbot.db import Database
 from flbot.engine.chain import Chain
 from flbot.platforms import phone_login, session_store, vault
-from flbot.platforms.browser import LOGIN_ON_PC, PLATFORMS, SessionError
+from flbot.platforms.browser import LOGIN_ON_MAC, LOGIN_ON_PC, PLATFORMS, SessionError
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_tz_files import Click, FakeBot, Note, callbacks
@@ -231,7 +231,8 @@ async def test_captcha_is_named_and_leads_to_the_computer(tmp_path, monkeypatch)
     app = await phone_app(tmp_path, monkeypatch, [screen(captcha=True)])
     await app.start_phone_login(1, "kwork")
     assert "Биржа показывает капчу" in app.bot.photos[-1]
-    assert "ses:pc:kwork" in callbacks(app.bot.markups[-1])  # и путь к компьютеру — тут же
+    # и путь к компьютеру — тут же, под обе системы
+    assert {"ses:pc:kwork", "ses:mac:kwork"} <= set(callbacks(app.bot.markups[-1]))
 
 
 async def test_a_page_without_a_form_and_a_shot_that_did_not_go(tmp_path, monkeypatch):
@@ -245,6 +246,7 @@ async def test_a_page_without_a_form_and_a_shot_that_did_not_go(tmp_path, monkey
     await app.start_phone_login(1, "kwork")
     assert "не форму входа" in app.bot.photos[-1]
     assert "ses:pc:kwork" in callbacks(app.bot.markups[-1])
+    assert "ses:mac:kwork" in callbacks(app.bot.markups[-1])
 
     async def no_photo(*args, **kwargs):
         raise RuntimeError("сеть Telegram не ответила")
@@ -295,7 +297,7 @@ async def test_page_that_did_not_open_or_fell_apart_says_why(tmp_path, monkeypat
     app = await phone_app(tmp_path, monkeypatch, [], problem="open")
     await app.start_phone_login(1, "kwork")
     assert "Страница входа не открылась: сеть или биржа не ответила" in app.bot.sent[-1]
-    assert callbacks(app.bot.markups[-1]) == ["ses:phone:kwork", "ses:pc:kwork"]
+    assert callbacks(app.bot.markups[-1]) == ["ses:phone:kwork", "ses:pc:kwork", "ses:mac:kwork"]
     assert not app._phone
 
     app = await phone_app(tmp_path, monkeypatch, [screen()])
@@ -333,9 +335,13 @@ async def test_login_button_on_the_server_offers_phone_or_computer(tmp_path, mon
     await app.cb_session(Click(1, "ses:login:kwork"))
     assert "Вход на Kwork" in app.bot.sent[-1] and "откуда?" in app.bot.sent[-1]
     assert "Открыл окно" not in app.bot.sent[-1] and not app.bot.documents
-    assert callbacks(app.bot.markups[-1]) == ["ses:phone:kwork", "ses:pc:kwork"]
+    assert callbacks(app.bot.markups[-1]) == ["ses:phone:kwork", "ses:pc:kwork", "ses:mac:kwork"]
     await app.cb_session(Click(1, "ses:pc:kwork"))
     assert LOGIN_ON_PC in app.bot.sent[-1] and len(app.bot.documents) == 1
+    await app.cb_session(Click(1, "ses:mac:kwork"))  # у Mac — своя инструкция и свой файл
+    assert LOGIN_ON_MAC in app.bot.sent[-1] and len(app.bot.documents) == 2
+    assert "macOS" in app.bot.documents[1] and "Установщик" in app.bot.documents[1]  # файл для Mac
+    assert "Терминал" in app.bot.documents[1] and LOGIN_ON_PC not in app.bot.sent[-1]
     await app.cb_session(Click(1, "ses:phone:kwork"))
     assert "Страница входа на Kwork" in app.bot.photos[-1]
     panel = await app.sessions_text(1)

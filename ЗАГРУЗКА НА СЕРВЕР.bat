@@ -48,7 +48,7 @@ echo and browser profiles never leave this computer.
 echo.
 echo Adding files...
 git add .gitattributes .gitignore README.md DEPLOY_TO_SERVER.md flbot config probes tests .github requirements.txt pyproject.toml .env.example 2>nul
-git add "*.bat" "*.ps1" 2>nul
+git add "*.bat" "*.ps1" "*.command" 2>nul
 
 git commit -m "flbot update %date% %time%" >nul 2>nul
 if errorlevel 1 echo Note: nothing new to commit, pushing current state.

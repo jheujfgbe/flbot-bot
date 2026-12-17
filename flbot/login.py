@@ -10,11 +10,16 @@ python -m flbot.login kwork      — сразу нужную (несколько
 
 Секретов инструменту не нужно: файл шифруется открытым ключом бота из кода, поэтому
 его можно ставить на компьютер любого пользователя.
+
+Работает на Windows (установщик SETUP-PC.bat) и на macOS (SETUP-MAC.command): окно
+браузера, ожидание входа и папка с файлом — на каждой системе своими средствами.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import select
 import subprocess
 import sys
 import time
@@ -22,7 +27,7 @@ from pathlib import Path
 
 from flbot.config import ROOT
 from flbot.platforms import session_store
-from flbot.platforms.browser import ON_WINDOWS, PLATFORMS, logged_in
+from flbot.platforms.browser import ON_MAC, ON_WINDOWS, PLATFORMS, logged_in
 
 DB_PATH = ROOT / "data" / "flbot.db"  # отсюда берём ID владельца — ответ по умолчанию
 WAIT_MIN = 10  # сколько ждать, пока человек войдёт
@@ -69,6 +74,8 @@ def probe(context, platform: str) -> bool | None:
 def enter_pressed() -> bool:
     """В окне программы нажали Enter: человек сам подтверждает вход, когда биржа молчит."""
     try:
+        if not ON_WINDOWS:
+            return _enter_posix()
         import msvcrt
 
         if not msvcrt.kbhit():
@@ -76,6 +83,17 @@ def enter_pressed() -> bool:
         return msvcrt.getwch() in ("\r", "\n")
     except Exception:  # noqa: BLE001 — окна консоли может не быть
         return False
+
+
+def _enter_posix() -> bool:
+    """Терминал macOS: ждать нельзя — окно входа живёт в этом же потоке, — поэтому читаем
+    только то, что уже набрано. Строка целиком (с текстом или пустая) считается Enter."""
+    if not sys.stdin.isatty():
+        return False
+    if not select.select([sys.stdin], [], [], 0)[0]:
+        return False
+    typed = os.read(sys.stdin.fileno(), 256)
+    return b"\n" in typed or b"\r" in typed
 
 
 def wait_login(context, platform: str, *, minutes: int = WAIT_MIN) -> tuple[str, str]:
@@ -208,7 +226,10 @@ def ask_platforms() -> list[str]:
 def show_in_folder(paths: list[Path]) -> None:
     """Открыть папку с файлом: его нужно перетащить в чат с ботом."""
     try:
-        subprocess.run(["explorer", f"/select,{paths[0]}"], check=False)
+        if ON_MAC:
+            subprocess.run(["open", "-R", str(paths[0])], check=False)  # Finder выделяет файл
+        else:
+            subprocess.run(["explorer", f"/select,{paths[0]}"], check=False)
     except OSError:
         pass
 
@@ -217,8 +238,8 @@ def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    if not ON_WINDOWS:
-        sys.exit("Вход делается с компьютера под Windows: здесь окно браузера не открыть.")
+    if not ON_WINDOWS and not ON_MAC:
+        sys.exit("Вход делается с компьютера под Windows или macOS: здесь окно браузера не открыть.")
     wanted = [part.lower() for part in sys.argv[1:] if part]
     unknown = [part for part in wanted if part not in PLATFORMS]
     if unknown:

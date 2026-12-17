@@ -128,7 +128,9 @@ from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks
 from flbot.models import Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
+    LOGIN_ON_MAC,
     LOGIN_ON_PC,
+    MAC_COMMAND,
     ON_WINDOWS,
     PLATFORMS,
     SCREENSHOTS,
@@ -258,6 +260,7 @@ LOG_LINES = 60  # строк журнала в сообщении Telegram
 LOG_MAX_CHARS = 3500  # журнал режется по знакам, чтобы влезть в сообщение
 SEND_PLATFORMS = {"kwork"}  # биржи, через которые бот умеет отправлять отклик
 SETUP_FILE = ROOT / "SETUP-PC.bat"  # установщик программы входа для компьютеров пользователей
+MAC_SETUP_FILE = ROOT / "SETUP-MAC.command"  # тот же установщик для Mac
 HANDOUT_CAPTION = (
     "💻 <b>Установщик для входа с компьютера</b>\n\n"
     "1. Сохрани файл. Если ты с телефона — перешли его себе на компьютер (например, в "
@@ -267,7 +270,21 @@ HANDOUT_CAPTION = (
     "3. Когда всё готово, откроется окно браузера — войди на биржу как обычно.\n"
     "4. Откроется папка с файлом <code>.flbot</code> — перетащи его сюда, в чат.\n\n"
     "Windows может спросить «Запустить это приложение?» — подтверди: файл из репозитория "
-    "бота. Пароль от биржи знает только биржа, бот его не видит."
+    "бота. Пароль от биржи знает только биржа, бот его не видит.\n\n"
+    "Это для Windows. Для Mac в «🌐 Биржи» есть своя кнопка — «💻 Установить — Mac»."
+)
+# Строка для Терминала — тем же текстом, что присылает бот: в HTML нужны свои «&» и «>».
+MAC_HANDOUT_CAPTION = (
+    "💻 <b>Установщик для входа с компьютера — macOS</b>\n\n"
+    "1. Сохрани файл — он ляжет в «Загрузки». Если ты с телефона — перешли файл себе на Mac.\n"
+    "2. Открой «Терминал» (⌘ и пробел → набери «Терминал» → Enter). Скопируй строку, вставь "
+    "в Терминал (⌘V) и нажми Enter. Если Mac спросит про доступ к «Загрузкам» — разреши:\n\n"
+    f"<code>{html.escape(MAC_COMMAND, quote=False)}</code>\n\n"
+    "3. Он сам поставит нужное (5–10 минут; если нет Python — откроет установщик с python.org, "
+    "после него запусти строку ещё раз) и откроет окно браузера — войди на биржу как обычно.\n"
+    "4. Finder покажет файл <code>.flbot</code> — перетащи его сюда, в чат.\n\n"
+    "Почему через Терминал: Mac не запускает двойным кликом файлы, скачанные из интернета. "
+    "Пароль от биржи знает только биржа, бот его не видит."
 )
 MAX_DELIVERY_FAILS = 3  # неудач подряд, после которых заказы чату помечают отправленными
 CLOSED_ANSWER = "Заказ уже закрыт на бирже — откликываться поздно"
@@ -364,8 +381,8 @@ LOGIN_WAYS = (
     "🔐 <b>Вход на {title}</b> — откуда?\n\n"
     "📱 <b>С телефона</b> — я открою страницу входа у себя на сервере и пришлю её снимок: "
     "кнопками под ним скажешь, что вписать и что нажать.\n"
-    "💻 <b>С компьютера</b> — пришлю файл установки: он откроет окно браузера, а ты перетащишь "
-    "сюда файл сессии."
+    "💻 <b>С компьютера</b> — пришлю файл установки под твою систему (Windows или Mac): "
+    "он откроет окно браузера, а ты перетащишь сюда файл сессии."
 )
 PHONE_OPENING = "📱 Открываю страницу входа на {title} у себя на сервере…"
 PHONE_OPENED = (
@@ -1615,7 +1632,8 @@ class BotApp(CabinetMixin):
                     f"✅ Подписка открыта до {until} включительно.\n\n"
                     "Что дальше:\n"
                     "1. 📝 Анкета — по ней бот пишет отклики.\n"
-                    "2. 🌐 Биржи → «💻 Установить на компьютер» — вход на биржу: он нужен, чтобы "
+                    "2. 🌐 Биржи → «💻 Установить — Windows» или «💻 Установить — Mac» — вход на "
+                    "биржу: он нужен, чтобы "
                     "отправлять отклики кнопкой «📤» от твоего имени.\n"
                     "3. «🎛 Режим» — ✋ ручной (всё кнопками) или 🤖 авто с переключателями: «Молния», "
                     "авто-отклики, авто-выполнение ТЗ и авто-сдача. Все выключены по умолчанию — "
@@ -3957,8 +3975,9 @@ class BotApp(CabinetMixin):
             how = (
                 "Бот работает на сервере, окно браузера здесь не открыть. Войди с телефона: жми "
                 "«🔓 Войти» → «📱 С телефона» и веди страницу входа по снимку. Или со своего "
-                "компьютера: жми «💻 Установить на компьютер» — пришлю файл. Он сам всё "
-                "поставит и откроет окно входа, а полученный файл (.flbot) перетащи в этот чат."
+                "компьютера: жми «💻 Установить — Windows» или «💻 Установить — Mac» — пришлю "
+                "файл под твою систему. Он сам всё поставит и откроет окно входа, а полученный "
+                "файл (.flbot) перетащи в этот чат."
             )
         return (
             "🌐 <b>Биржи и вход</b>\n\n"
@@ -3994,15 +4013,15 @@ class BotApp(CabinetMixin):
     def open_windows(self, chat_id: int) -> set[str]:
         return {platform for platform in PLATFORMS if self.sessions.is_open(platform, chat_id)}
 
-    async def send_setup_file(self, chat_id: int) -> None:
-        """Файл установки для компьютера: пользователь сам ставит программу входа у себя."""
+    async def send_setup_file(self, chat_id: int, *, mac: bool = False) -> None:
+        """Файл установки для компьютера (Windows или Mac): пользователь сам ставит программу входа."""
+        path, caption = (MAC_SETUP_FILE, MAC_HANDOUT_CAPTION) if mac else (SETUP_FILE, HANDOUT_CAPTION)
         try:
-            await self.bot.send_document(chat_id, FSInputFile(SETUP_FILE), caption=HANDOUT_CAPTION)
+            await self.bot.send_document(chat_id, FSInputFile(path), caption=caption)
         except Exception:  # noqa: BLE001 — файл не критичен, есть ссылка
             log.warning("не отправился файл установки", exc_info=True)
             await self.say(
-                chat_id,
-                HANDOUT_CAPTION + f"\n\n📎 Скачать файл: {setup_repo_url()}/raw/refs/heads/main/SETUP-PC.bat",
+                chat_id, caption + f"\n\n📎 Скачать файл: {setup_repo_url()}/raw/refs/heads/main/{path.name}"
             )
 
     async def cb_session(self, callback: CallbackQuery) -> None:
@@ -4014,6 +4033,10 @@ class BotApp(CabinetMixin):
         if action == "setup":
             await callback.answer()
             await self.send_setup_file(user_id)
+            return
+        if action == "macsetup":
+            await callback.answer()
+            await self.send_setup_file(user_id, mac=True)
             return
         if action == "oneshot":
             # Отправка одним касанием: удобнее, но текст отклика перед отправкой не видно.
@@ -4055,13 +4078,15 @@ class BotApp(CabinetMixin):
             await self.say(user_id, text)
             await callback.answer()
             return
-        if action in {"phone", "pc"}:
+        if action in {"phone", "pc", "mac"}:
             await callback.answer()
             if action == "phone":
                 await self.start_phone_login(user_id, platform)
             else:
-                await self.say(user_id, LOGIN_ON_PC)
-                await self.send_setup_file(user_id)
+                # Windows — файл запускают двойным кликом; Mac — строкой в Терминале.
+                mac = action == "mac"
+                await self.say(user_id, LOGIN_ON_MAC if mac else LOGIN_ON_PC)
+                await self.send_setup_file(user_id, mac=mac)
             return
         targets = list(PLATFORMS) if platform == "all" else [platform]
         await callback.answer("Проверяю вход…")

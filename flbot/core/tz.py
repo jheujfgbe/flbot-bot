@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import time
@@ -215,6 +216,13 @@ class TzStore:
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / unique_name(folder, safe_name(name))
         path.write_bytes(data)
+        # held() держит файлы «как прислали» по времени изменения — а два файла за один такт
+        # часов (в Windows это десятки миллисекунд) получают одно и то же время, и порядок
+        # разваливается. Поэтому время нового файла — на микросекунду позже последнего из ждущих,
+        # но не раньше настоящего.
+        latest = self._fresh(waiting[-1][0]) if waiting else 0.0
+        stamp = max(time.time(), latest + 1e-6)
+        os.utime(path, (stamp, stamp))
         return path
 
     def held(self, chat_id: int) -> list[tuple[Path, str]]:

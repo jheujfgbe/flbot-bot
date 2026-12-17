@@ -346,7 +346,12 @@ def sessions_keyboard(
                 ),
             ]
         )
-    rows.append([InlineKeyboardButton(text="💻 Установить на компьютер", callback_data="ses:setup")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="💻 Установить — Windows", callback_data="ses:setup"),
+            InlineKeyboardButton(text="💻 Установить — Mac", callback_data="ses:macsetup"),
+        ]
+    )
     rows.append([InlineKeyboardButton(text="🔄 Проверить все", callback_data="ses:check:all")])
     rows.append(
         [
@@ -361,11 +366,15 @@ def sessions_keyboard(
 
 
 def login_ways_keyboard(platform: str) -> InlineKeyboardMarkup:
-    """Откуда войти: с телефона страницу ведёт сам бот по снимку, с компьютера — программа входа."""
+    """Откуда войти: с телефона страницу ведёт сам бот по снимку, с компьютера — программа
+    входа (своя у Windows и у Mac)."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📱 С телефона", callback_data=f"ses:phone:{platform}")],
-            [InlineKeyboardButton(text="💻 С компьютера", callback_data=f"ses:pc:{platform}")],
+            [
+                InlineKeyboardButton(text="🪟 С компьютера — Windows", callback_data=f"ses:pc:{platform}"),
+                InlineKeyboardButton(text="🍎 С компьютера — Mac", callback_data=f"ses:mac:{platform}"),
+            ],
         ]
     )
 
@@ -463,7 +472,12 @@ def phone_keyboard(screen, generation: int, *, computer: bool = False) -> Inline
         ]
     )
     if computer:
-        rows.append([button("💻 Войти с компьютера", f"ses:pc:{screen.platform}")])
+        rows.append(
+            [
+                button("🪟 Войти с компьютера — Windows", f"ses:pc:{screen.platform}"),
+                button("🍎 Войти с компьютера — Mac", f"ses:mac:{screen.platform}"),
+            ]
+        )
     rows.append([button("❌ Отмена", f"ses:ph:no:{generation}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

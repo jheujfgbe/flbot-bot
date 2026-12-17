@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import io
+import os
+import re
+import shutil
 import subprocess
 import types
+from pathlib import Path
+
+import pytest
 
 from flbot import login, statestore, updates
 from flbot.config import ROOT, Env, load_config
@@ -517,10 +523,10 @@ async def test_exchange_panel_explains_how_to_hand_over_the_session(tmp_path, mo
     try:
         app = make_app(db)
         text = await app.sessions_text(12345)
-        assert "🔓 Войти" in text and "Установить на компьютер" not in text  # на компьютере — окно
+        assert "🔓 Войти" in text and "Установить —" not in text  # на компьютере — окно
         monkeypatch.setattr("flbot.telegram.bot.ON_WINDOWS", False)
-        text = await app.sessions_text(12345)  # на сервере — установщик
-        assert "Установить на компьютер" in text and ".flbot" in text
+        text = await app.sessions_text(12345)  # на сервере — установщик под каждую систему
+        assert "Установить — Windows" in text and "Установить — Mac" in text and ".flbot" in text
         assert "<code>12345</code>" in text
         assert "Kwork" in text and "FL.ru" in text and "Workzilla" in text
         # человек знает, на что идёт: правила Kwork запрещают автоматизацию — это сказано прямо
@@ -536,7 +542,8 @@ async def test_bot_hands_out_the_setup_file(tmp_path, monkeypatch):
     try:
         app = make_app(db)
         data = callbacks(keyboards.sessions_keyboard(PLATFORMS, set()))
-        assert "ses:setup" in data and data[-3] == "ses:check:all" and data[-1] == "nb:start"
+        assert "ses:setup" in data and "ses:macsetup" in data
+        assert data[-3] == "ses:check:all" and data[-1] == "nb:start"
 
         def no_window(platform: str, chat_id: int) -> str:
             raise SessionError("🖥 Вход — с твоего компьютера: на сервере окно не открыть")
@@ -547,15 +554,34 @@ async def test_bot_hands_out_the_setup_file(tmp_path, monkeypatch):
         callback = FakeCallback(5, "ses:login:kwork")
         await app.cb_session(callback)
         assert "откуда?" in app.bot.sent[-1] and not app.bot.documents
-        # «💻 С компьютера»: инструкция и следом файл установки
+        assert callbacks(keyboards.login_ways_keyboard("kwork")) == [
+            "ses:phone:kwork",
+            "ses:pc:kwork",
+            "ses:mac:kwork",
+        ]
+        # «🪟 С компьютера — Windows»: инструкция и следом файл установки
         callback = FakeCallback(5, "ses:pc:kwork")
         await app.cb_session(callback)
         assert len(app.bot.documents) == 1 and "Установщик" in app.bot.documents[0][1]
         assert "Вход — с твоего компьютера" in app.bot.sent[-1]
-        # отдельная кнопка «💻 Установить на компьютер»
-        callback = FakeCallback(5, "ses:setup")
+        assert app.bot.documents[0][0].filename == "SETUP-PC.bat"
+        assert "Windows" in app.bot.documents[0][1]
+        # «🍎 С компьютера — Mac»: своя инструкция (через Терминал) и свой файл
+        callback = FakeCallback(5, "ses:mac:kwork")
         await app.cb_session(callback)
         assert len(app.bot.documents) == 2 and callback.answers == [None]
+        assert "Вход — с твоего Mac" in app.bot.sent[-1] and "двойным кликом" not in app.bot.sent[-1]
+        document, caption = app.bot.documents[1]
+        assert document.filename == "SETUP-MAC.command" and "macOS" in caption
+        assert "<code>" in caption and "&amp;&amp;" in caption and "SETUP-MAC.command" in caption
+        assert len(caption) <= 1024  # предел Telegram на подпись к файлу
+        # отдельные кнопки в панели: «💻 Установить — Windows» и «💻 Установить — Mac»
+        callback = FakeCallback(5, "ses:setup")
+        await app.cb_session(callback)
+        assert len(app.bot.documents) == 3 and callback.answers == [None]
+        callback = FakeCallback(5, "ses:macsetup")
+        await app.cb_session(callback)
+        assert len(app.bot.documents) == 4 and app.bot.documents[3][0].filename == "SETUP-MAC.command"
     finally:
         await db.close()
 
@@ -576,6 +602,55 @@ def test_setup_files_are_ready_to_hand_out(monkeypatch):
     assert setup_repo_url() == "https://github.com/jheujfgbe/flbot-bot"
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/other")
     assert setup_repo_url() == "https://github.com/someone/other"
+
+
+def test_mac_setup_file_is_ready_for_terminal():
+    """Установщик для Mac Терминал читает как есть: начало файла «#!/bin/sh» без BOM и на LF
+    (с CRLF он не находит интерпретатор), текст — в UTF-8, а написан он для /bin/sh, каким бы
+    тот ни был (в macOS это bash 3.2) — без массивов и прочих новшеств bash 4."""
+    mac = (ROOT / "SETUP-MAC.command").read_bytes()
+    assert mac.startswith(b"#!/bin/sh\n") and b"\r" not in mac
+    text = mac.decode("utf-8")
+    assert text.count("jheujfgbe/flbot-bot") == 1  # архив проекта — из репозитория бота
+    assert "-m flbot.login" in text and text.count("playwright install chromium") == 2
+    # Скачанной копии хватает браузера без «безголовой» копии (минус 130 МБ), а в папке самого
+    # проекта ставится целиком — оттуда может работать и сам бот; и всегда есть запасной запуск.
+    assert 'BROWSER="--no-shell"' in text and "playwright install chromium $BROWSER ||" in text
+    assert "playwright install chromium || fail" in text and '[ -d "$HERE/.git" ]' in text
+    assert "обновляется при каждом запуске" in text and '[ -d "$HERE/.git" ]' in text
+    assert not re.search(r"declare -A|mapfile|readarray|\|&|&>>|\$\x27", text)
+    shell = shutil.which("sh") or shutil.which("bash")
+    if shell:  # где оболочки нет (Windows без Git), остаётся проверка содержимого
+        checked = subprocess.run([shell, "-n", str(ROOT / "SETUP-MAC.command")], capture_output=True)
+        assert checked.returncode == 0, checked.stderr
+
+
+def test_mac_terminal_line_finds_the_saved_installer(tmp_path):
+    """Строка, которую бот даёт для Терминала Mac: сама находит сохранённый файл (и в папке
+    Telegram внутри «Загрузок»), запускает его через bash без права исполнения, а файла нет —
+    говорит об этом словами, а не «No such file»."""
+    from flbot.platforms.browser import MAC_COMMAND
+
+    shell = shutil.which("bash") or shutil.which("sh")
+    if not shell:
+        pytest.skip("оболочки sh здесь нет — строку для Терминала не проверить")
+    downloads = tmp_path / "Downloads"
+    (downloads / "Telegram Desktop").mkdir(parents=True)
+    script = downloads / "Telegram Desktop" / "SETUP-MAC.command"
+    script.write_text('#!/bin/sh\necho "запущен: $0"\n', encoding="utf-8")
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [shell, "-c", MAC_COMMAND], capture_output=True, text=True, encoding="utf-8", env=env
+        )
+
+    found = run()
+    assert found.returncode == 0 and "запущен" in found.stdout, found.stderr
+    assert "Не нашёл файл" not in found.stdout and "Telegram Desktop" in found.stdout
+    script.unlink()
+    missing = run()
+    assert "Не нашёл файл" in missing.stdout and "запущен" not in missing.stdout
 
 
 async def test_new_platform_error_reaches_owner_with_screenshot(tmp_path, monkeypatch):
@@ -715,6 +790,66 @@ def test_login_tool_asks_for_telegram_id_and_exchange(monkeypatch):
     assert login.ask_platforms() == list(login.PLATFORMS)
 
 
+def test_login_tool_works_in_a_mac_terminal_too(monkeypatch):
+    """Программа входа на Mac: Enter в Терминале замечается без ожидания (окно входа живёт в этом
+    же потоке), файл показывает Finder, а на системе без окна (сервер) она сразу говорит, что
+    вход делается с компьютера."""
+    import sys
+
+    monkeypatch.setattr(login, "ON_WINDOWS", False)
+    monkeypatch.setattr(login, "ON_MAC", True)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+        def fileno(self) -> int:
+            return 0
+
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    ready: list = []
+    typed: list = []
+
+    def select(rlist, _wlist, _xlist, _timeout):
+        return ([rlist[0]] if ready else []), [], []
+
+    def read(_fd, _size):
+        ready.clear()
+        return typed.pop(0)
+
+    # подменяем только то, что видит программа входа, — не сами модули системы
+    monkeypatch.setattr(login, "select", types.SimpleNamespace(select=select))
+    monkeypatch.setattr(login, "os", types.SimpleNamespace(read=read))
+    assert login.enter_pressed() is False  # ничего не набрано
+    typed.append(b"abc\n")
+    assert login.enter_pressed() is False  # терминал ещё не отдал строку
+    ready.append(1)
+    assert login.enter_pressed() is True  # строка целиком — Enter в её конце
+    ready.append(1)
+    typed.append(b"\r")
+    assert login.enter_pressed() is True  # Enter в Терминале приходит и так
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    assert login.enter_pressed() is False  # ввод не с терминала — нажатий нет
+
+    shown: list = []
+
+    def run(argv, check=False):
+        shown.append(argv)
+
+    monkeypatch.setattr(login, "subprocess", types.SimpleNamespace(run=run))
+    file = Path("data") / "sessions" / "kwork-1.flbot"
+    login.show_in_folder([file])
+    assert shown == [["open", "-R", str(file)]]  # Finder выделяет файл
+    monkeypatch.setattr(login, "ON_MAC", False)
+    login.show_in_folder([file])
+    assert shown[-1] == ["explorer", f"/select,{file}"]
+
+    monkeypatch.setattr(sys, "argv", ["login", "kwork"])
+    with pytest.raises(SystemExit) as stopped:  # сервер: окна браузера здесь не открыть
+        login.main()
+    assert "Windows или macOS" in str(stopped.value)
+
+
 def test_server_without_session_file_explains_how_to_get_one(monkeypatch):
     """Путь сервера: профиля нет, файла нет — инструкция без запуска браузера."""
     import flbot.platforms.browser as browser_module
@@ -725,7 +860,7 @@ def test_server_without_session_file_explains_how_to_get_one(monkeypatch):
     try:
         sessions._check_sync("kwork", 5)
     except SessionError as exc:
-        assert str(exc) == SESSION_MISSING and "Установить на компьютер" in str(exc)
+        assert str(exc) == SESSION_MISSING and "Windows или Mac" in str(exc)
     else:
         raise AssertionError("ожидалась SessionError")
 
