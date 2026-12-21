@@ -411,6 +411,9 @@ async def test_mode_text_explains_the_strict_selection_while_connects_are_scarce
         assert_well_formed([text])
         await app.save_connects(OWNER, Connects(80, 80, in_days(30)))
         assert "Коннектов мало" not in await app.mode_text(OWNER)
+        await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))  # пусто — строгий отбор ни при чём
+        assert "Коннекты Kwork</b> — 0 из 30" in await app.mode_text(OWNER)
+        assert "Коннектов мало" not in await app.mode_text(OWNER)
     finally:
         await db.close()
 
