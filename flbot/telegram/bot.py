@@ -113,6 +113,7 @@ from flbot.market.drafts import (
     draft_kwork,
     field_problems,
     kwork_ideas,
+    kwork_twin,
     option_line,
     package_parts,
 )
@@ -308,6 +309,15 @@ NIGHT = (23, 7)  # московские часы, когда живой чело
 NIGHT_SLOW = 3  # ночью выдержка перед откликом длиннее
 AUTO_HOURLY = 4  # авто-откликов в час на человека и биржу: суточный лимит не уходит за один час
 AUTO_NIGHT_HOURLY = 1  # ночью — один в час
+# Отбор под коннекты (просьба владельца 2026-12-21: «оптимальный подбор заказов, чтобы отклики
+# брали»). Аудит 29 откликов декабря: бот отвечал через 3 минуты после публикации, но заказы были
+# из тех, где к вечеру по 76 откликов; открыли 10 писем, заказали ни одного. Без отзывов
+# заказчик достаётся на свежих и немноголюдных заказах, а коннект — один в день — не на любой.
+SCARCE_PER_DAY = 2  # суточная норма коннектов не выше — авто-отклик берёт только безупречные заказы
+SCARCE_MIN_FIT = 8  # …соответствие анкете не ниже
+SCARCE_MAX_OFFERS = 5  # …у заказа ещё столько откликов или меньше
+SCARCE_MIN_HIRED = 50  # …заказчик с опытом нанимает минимум в половине случаев; новичок на бирже — не помеха
+FAST_OFFERS = 5  # у заказа не больше откликов — авто-отклик не тянет, а уходит быстро, как «Молния»
 # Неудача авто-отправки чаще всего временная — биржа не открылась с сервера с первого раза. 10 декабря
 # 2026 года две такие подряд выключили авто-отклики владельца на три дня: он о выключении не
 # вспомнил, а заказы шли (119 показов за день, ни одного отклика). Поэтому после неудачи
@@ -383,6 +393,17 @@ KWORKS_PUBLISHED = (
 )
 KWORKS_PUBLISH_LEFT = (
     "Остальные ({left}) ждут в «🛒 Кворки»: поставятся по одному или снова «✅ Поставить все»."
+)
+# Кворк-близнец — та же услуга, что уже на бирже, другими словами: в партии ему не место.
+KWORK_TWIN = (
+    "↷ {number} из {total}: «{title}» — <b>не ставлю</b>: это та же услуга, что «{twin}», только "
+    "другими словами. Два одинаковых кворка в каталоге дерутся за одно место. Остаётся в "
+    "«🛒 Кворки» — ставить ли, реши сам."
+)
+KWORKS_TWINS = "↷ Ещё {count} не ставил — те же услуги, что уже на бирже."
+KWORKS_ONLY_TWINS = (
+    "↷ <b>Ничего не ставил</b>: всё, что ждёт ({count}), — те же услуги, что уже на бирже. "
+    "Оставил их в «🛒 Кворки» — ставить ли, реши сам."
 )
 # Вход на биржу с телефона: страница открыта на сервере, человек ведёт её по снимку.
 PHONE_TTL_SEC = 600  # сколько страница входа ждёт человека
@@ -671,6 +692,19 @@ def connects_per_day(left: int, days: int) -> int:
     return min(left, max(1, -(-left // max(1, days)))) if left > 0 else 0
 
 
+def connects_norm(state: dict | None, now: datetime) -> int | None:
+    """Суточная норма коннектов этого человека — без вычета потраченного; None — остаток неизвестен
+    (счётчик ещё не читали), и нормы нет."""
+    if not state:
+        return None
+    try:
+        refill = date.fromisoformat(state.get("date") or "")
+    except ValueError:
+        refill = None
+    days = max(0, (refill - now.date()).days) if refill else 30
+    return connects_per_day(int(state.get("left", 0)), days)
+
+
 def connects_left_today(state: dict | None, now: datetime) -> int | None:
     """Сколько коннектов бот может потратить на авто-отклики этого человека сегодня; None — остаток
     неизвестен (счётчик ещё не читали), и нормы нет.
@@ -679,15 +713,11 @@ def connects_left_today(state: dict | None, now: datetime) -> int | None:
     три дня, и остаток месяца аккаунт молчит. Не потраченное сегодня не сгорает — завтра норма
     считается от того же остатка.
     """
-    if not state:
+    norm = connects_norm(state, now)
+    if norm is None:
         return None
     used = int(state.get("used", 0)) if state.get("day") == now.strftime("%Y%m%d") else 0
-    try:
-        refill = date.fromisoformat(state.get("date") or "")
-    except ValueError:
-        refill = None
-    days = max(0, (refill - now.date()).days) if refill else 30
-    return max(0, connects_per_day(int(state.get("left", 0)), days) - used)
+    return max(0, norm - used)
 
 
 class BotApp(CabinetMixin):
@@ -1398,7 +1428,9 @@ class BotApp(CabinetMixin):
             "🤖 <b>Авто</b> — бот сам делает то, что включено переключателями «📋», «🛠» и «📦».\n"
             f"⏸ <b>Пауза</b> — {pause}.\n\n"
             f"📋 <b>Авто-отклики</b> — в режиме «Авто» бот сам отправляет отклик на подходящие заказы "
-            f"(⭐ от {auto.min_fit}/10, ясное ТЗ, без красных флагов), до {auto.max_daily_replies} в сутки.\n"
+            f"(⭐ от {auto.min_fit}/10, ясное ТЗ, без красных флагов, у заказа не больше {auto.max_offers} "
+            f"откликов), до {auto.max_daily_replies} в сутки. На заказ почти без конкурентов отвечает "
+            "быстро, как «Молния».\n"
             "🛠 <b>Авто-выполнение ТЗ</b> — в режиме «Авто», как только заказчик оформит заказ из твоего "
             "отклика, бот берёт его в работу и выполняет; результат приходит архивом на проверку. "
             f"Одновременно {auto.max_jobs}.\n"
@@ -1419,6 +1451,13 @@ class BotApp(CabinetMixin):
                 f"\n\n🔌 <b>Коннекты Kwork</b> — {self.connects_line(connects)}{refill}. Каждое "
                 "предложение стоит один коннект, докупить их нельзя, поэтому бот тратит их по норме: "
                 "остаток, делённый на дни до пополнения, — чтобы хватило на месяц."
+            )
+        if await self.connects_tight(chat_id):
+            text += (
+                f"\n📉 <b>Коннектов мало — отбор строгий</b>: сам уходит только отклик на безупречный "
+                f"заказ — точное совпадение с анкетой (⭐ от {SCARCE_MIN_FIT}/10), не больше "
+                f"{SCARCE_MAX_OFFERS} предложений у заказа, заказчик с опытом нанимает не реже, чем в "
+                f"половине случаев. Остальные приходят карточками — реши сам кнопкой «📤»."
             )
         if await self.automation_on(chat_id) and not await self.can_send("kwork", chat_id):
             text += "\n\n🌐 Входа на Kwork нет — автоматике неоткуда отправлять: панель «🌐 Биржи»."
@@ -2359,7 +2398,7 @@ class BotApp(CabinetMixin):
 
     def auto_eligible(self, item: Processed, auto: AutoConfig) -> bool:
         """Заказ, который бот без показа человеку считает безопасным взять на себя."""
-        assessment = item.assessment
+        assessment, offers = item.assessment, item.order.raw.get("offers")
         return (
             item.verdict.ok
             and item.declined is None
@@ -2372,6 +2411,31 @@ class BotApp(CabinetMixin):
             and assessment.risk == "low"
             and assessment.fit >= auto.min_fit
             and assessment.clarity >= auto.min_clarity
+            and (offers is None or offers <= auto.max_offers)  # многолюдный заказ коннекта не стоит
+        )
+
+    @staticmethod
+    def uncrowded(item: Processed | None) -> bool:
+        """У заказа ещё почти нет откликов — на нём важнее успеть, чем выдержать паузу.
+        Сколько их — неизвестно: не считается."""
+        offers = item.order.raw.get("offers") if item is not None else None
+        return isinstance(offers, int) and offers <= FAST_OFFERS
+
+    @staticmethod
+    def scarce_ok(item: Processed) -> bool:
+        """Безупречный заказ — тот, на который уйдёт коннект, когда их мало.
+
+        Точное соответствие анкете, конкурентов почти нет, а заказчик с опытом действительно
+        нанимает. У новичка биржи процента найма ещё нет — его это не касается.
+        """
+        assessment, raw = item.assessment, item.order.raw
+        offers, hired, projects = raw.get("offers"), raw.get("client_hired_pct"), raw.get("client_projects")
+        experienced = isinstance(hired, int) and isinstance(projects, int) and projects > 0
+        return (
+            assessment is not None
+            and assessment.fit >= SCARCE_MIN_FIT
+            and (offers is None or offers <= SCARCE_MAX_OFFERS)
+            and (not experienced or hired >= SCARCE_MIN_HIRED)
         )
 
     def replies_left(self, chat_id: int, platform: str) -> int:
@@ -2431,6 +2495,12 @@ class BotApp(CabinetMixin):
         """
         left = connects_left_today(await self.connects_of(chat_id), now or datetime.now(MSK))
         return left is None or left > 0
+
+    async def connects_tight(self, chat_id: int, now: datetime | None = None) -> bool:
+        """Коннектов у человека в обрез — суточная норма не выше SCARCE_PER_DAY, и она известна.
+        Тогда авто-отклик уходит только на безупречный заказ (scarce_ok); так же в «Молнии»."""
+        norm = connects_norm(await self.connects_of(chat_id), now or datetime.now(MSK))
+        return norm is not None and norm <= SCARCE_PER_DAY
 
     async def save_connects(self, chat_id: int, info: Connects, *, told: bool = False) -> dict:
         now = datetime.now(MSK)
@@ -2523,12 +2593,20 @@ class BotApp(CabinetMixin):
             after["told"] = False
             await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", after)
             refill = f" до {after['refill']}" if after.get("refill") else ""
+            norm = connects_norm(after, datetime.now(MSK))
+            strict = (
+                "\n\n📉 Коннектов мало, поэтому бот отвечает сам только на безупречные заказы — точное "
+                "совпадение с анкетой, почти без конкурентов, заказчик действительно нанимает. Остальные "
+                "приходят карточками."
+                if norm is not None and norm <= SCARCE_PER_DAY
+                else ""
+            )
             await self.say(
                 chat_id,
                 "🔌 <b>Коннекты Kwork восстановились</b> — "
                 f"{self.connects_line(after)}. Авто-отклики снова уходят сами: не больше "
                 f"{connects_per_day(int(after.get('left', 30)), 30)} в день, чтобы запаса хватило"
-                f"{refill}.",
+                f"{refill}." + strict,
             )
 
     async def spend_connect(self, chat_id: int) -> None:
@@ -2594,9 +2672,14 @@ class BotApp(CabinetMixin):
         hour = (now or datetime.now(MSK)).hour
         return hour >= NIGHT[0] or hour < NIGHT[1]
 
-    def hold(self, sender: str) -> float:
-        """Сколько выждать перед автоотправкой: случайная выдержка, ночью — втрое дольше."""
-        low, high = self.HOLDS.get(sender, (0, 0))
+    def hold(self, sender: str, item: Processed | None = None) -> float:
+        """Сколько выждать перед автоотправкой: случайная выдержка, ночью — втрое дольше.
+
+        Обычный авто-отклик на заказ почти без конкурентов не тянет — выдержка «Молнии»: заказчик
+        чаще всего нанимает среди первых откликнувшихся, и там важнее успеть.
+        """
+        quick = sender == "auto_replies" and self.uncrowded(item)
+        low, high = self.HOLDS.get("lightning" if quick else sender, (0, 0))
         seconds = random.uniform(low, high)
         return seconds * NIGHT_SLOW if self.quiet_hours() else seconds
 
@@ -2648,6 +2731,8 @@ class BotApp(CabinetMixin):
             return None  # человек уже откликнулся сам
         if not await self.connects_allow(chat_id):
             return None  # коннекты исчерпаны или норма на сегодня выбрана: отклик придёт карточкой
+        if await self.connects_tight(chat_id) and not self.scarce_ok(item):
+            return None  # коннект один в день: уйдёт только на безупречный заказ, этот — карточкой
         if self.cooling(chat_id, order.platform):
             return None  # после неудачи авто-отправка на этой бирже подождёт — заказ придёт карточкой
         if self.replies_left(chat_id, order.platform) <= 0 or self.hourly_left(chat_id, order.platform) <= 0:
@@ -2703,7 +2788,7 @@ class BotApp(CabinetMixin):
                     job = getter.result()
                     getter = None
                     number += 1
-                    heapq.heappush(waiting, (time.monotonic() + self.hold(job[2]), number, job))
+                    heapq.heappush(waiting, (time.monotonic() + self.hold(job[2], job[1]), number, job))
                     continue
                 _, _, (chat_id, item, sender) = heapq.heappop(waiting)
                 key = (chat_id, item.order.platform, item.order.external_id)
@@ -5494,21 +5579,44 @@ class BotApp(CabinetMixin):
         """Кворки, ждущие решения, — на Kwork по очереди, после одного «✅ Поставить все».
 
         Каждый ставится как по кнопкам «📦 Заполнить форму» и «✅ Готово», только без паузы между
-        ними: снимки и результат приходят в чат после каждого. На первой неясности — Kwork не
+        ними: снимки и результат приходят в чат после каждого. Кворк, который повторяет уже стоящий
+        на бирже, не ставится и остаётся ждать решения человека. На первой неясности — Kwork не
         подтвердил создание, форма изменилась, вход пропал — останавливается: решает человек,
         остальные ждут своих кнопок. Возвращает, сколько поставлено.
         """
         waiting = await self.market_waiting(KW, chat_id)
-        total, placed, stopped = len(waiting), 0, False
+        total, placed, stopped, twins = len(waiting), 0, False, 0
         self._market_busy.add(chat_id)
         try:
             await self.say(chat_id, KWORKS_PUBLISHING.format(count=total))
+            on_exchange = [  # что уже на бирже: поставленное раньше и прочитанное из кабинета
+                self.market_object(KW, item)
+                for item in (await self.market_items(KW, chat_id)).values()
+                if isinstance(item, dict) and item.get("sent")
+            ]
+            on_exchange += [
+                KworkDraft(title=title)
+                for title in _strings(await self.db.kv_get(f"{EXISTING_KV}:{chat_id}", []))
+            ]
             for number, (item_id, _item) in enumerate(waiting, 1):
                 items = await self.market_items(KW, chat_id)  # перечитать: могли поправить или убрать
                 item = items.get(item_id)
                 if item is None or item.get("sent"):
                     continue
                 made = self.market_object(KW, item)
+                twin = kwork_twin(made, on_exchange)
+                if twin is not None:
+                    twins += 1
+                    await self.say(
+                        chat_id,
+                        KWORK_TWIN.format(
+                            number=number,
+                            total=total,
+                            title=esc(made.title[:60]),
+                            twin=esc(twin.title[:60]),
+                        ),
+                    )
+                    continue
                 if not made.package_texts or not made.options:  # придуман до пакетов
                     await self.upgrade_packages(chat_id, item_id, made)
                 await self.say(
@@ -5534,14 +5642,23 @@ class BotApp(CabinetMixin):
                     items[item_id]["sent"] = time.time()
                     await self.market_save(KW, chat_id, items)
                 placed += 1
+                on_exchange.append(made)
                 await self.say(chat_id, esc(result.text) + label)
-            left = total - placed  # не поставленные — и тот, на котором остановился, остаются ждать
+            # Не поставленные — и тот, на котором остановился, — остаются ждать; близнецы не в счёт:
+            # они не поставятся и в следующий раз.
+            left = total - placed - twins
             if stopped and left < 2:
                 return placed  # неясность на последнем: объяснение и вопрос уже в чате, остального нет
             if stopped:
                 text = KWORKS_PUBLISH_LEFT.format(left=left)
+                if twins:
+                    text += "\n\n" + KWORKS_TWINS.format(count=twins)
+            elif not placed and twins:
+                text = KWORKS_ONLY_TWINS.format(count=twins)
             else:
-                text = KWORKS_PUBLISHED.format(placed=placed, total=total)
+                text = KWORKS_PUBLISHED.format(placed=placed, total=total - twins)
+                if twins:
+                    text += "\n\n" + KWORKS_TWINS.format(count=twins)
             await self.say(chat_id, text, reply_markup=self.menu(chat_id))
         finally:
             self._market_busy.discard(chat_id)
@@ -5714,9 +5831,17 @@ class BotApp(CabinetMixin):
             rounds=runner.rounds,
         )
         spent = f"{(time.monotonic() - started) / 60:.0f} мин"
+        # «Готова» — проверяющий принял; «с замечаниями» — вернул с конкретными пунктами; без тех и
+        # других — работа сделана, а проверки не было (модель ответила не по формату): смотрит человек.
+        unchecked = not accepted and not review["issues"]
+        if accepted:
+            verdict = "готова"
+        elif unchecked:
+            verdict = "сделана без проверки"
+        else:
+            verdict = "с замечаниями проверяющего"
         text = (
-            f"{'✅' if accepted else '⚠️'} <b>Работа "
-            f"{'готова' if accepted else 'с замечаниями проверяющего'}</b> — «{esc(order.title[:70])}»\n"
+            f"{'✅' if accepted else '⚠️'} <b>Работа {verdict}</b> — «{esc(order.title[:70])}»\n"
             f"⏱ {spent} · кругов {runner.rounds} · действий {runner.steps}\n"
             f"📋 {esc(review['summary'] or report[:300])}\n\n"
             f"🗣 <b>Отчёт исполнителя</b>\n<blockquote>{esc(report[:1200])}</blockquote>"

@@ -16,7 +16,7 @@ from flbot.telegram.keyboards import BTN_MODE, main_menu
 from tests.test_bot_parts import GOOD_PARTS, GOOD_REPLY, PERSONA, _order, stub_chain
 from tests.test_live_orders import message
 from tests.test_sessions_transfer import FakeCallback, callbacks, make_app
-from tests.test_speed_lightning import REPLY, best, drained
+from tests.test_speed_lightning import REPLY, best, drained, regular
 from tests.test_subscription import assert_well_formed
 from tests.test_user_drafts import MINE, OWNER, USER, Named, approve, build, passed_order
 
@@ -82,7 +82,7 @@ async def test_auto_replies_go_by_themselves_and_only_in_auto_mode(tmp_path):
     try:
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
-        plain = best(offers=40)  # «Молнии» не годится: конкурентов много
+        plain = regular()  # «Молнии» не годится: по анкете слабее и конкурентов заметно
         app.config.mode = "manual"
         assert await app.auto_act(OWNER, plain) is None  # ручной режим: заказ придёт карточкой
 
@@ -91,25 +91,29 @@ async def test_auto_replies_go_by_themselves_and_only_in_auto_mode(tmp_path):
         # стоящий в очереди ещё не отправлен: прежний авто-режим списывал лимит за один показ
         assert app.replies_left(OWNER, "kwork") == app.config.auto.max_daily_replies
         app._queued.clear()
-        weak = best("3", offers=40, fit=5)  # соответствие анкете ниже порога
-        unclear = best("4", offers=40)
+        weak = regular("3", fit=5)  # соответствие анкете ниже порога
+        unclear = regular("4")
         unclear.assessment.clarity = 4  # ТЗ мутное
-        risky = best("5", offers=40)
+        risky = regular("5")
         risky.assessment.risk = "medium"
-        flawed = best("6", offers=40)
+        flawed = regular("6")
         flawed.assessment.problems = ["в письме не названа цена"]
-        unsure = best("7", offers=40)
+        unsure = regular("7")
         unsure.assessment.can_execute = False
         for item in (weak, unclear, risky, flawed, unsure):
             assert await app.auto_act(OWNER, item) is None
         app._queued.clear()
+        crowded = best("9", offers=app.config.auto.max_offers + 1)  # опаздывать поздно: коннект не тратится
+        assert await app.auto_act(OWNER, crowded) is None
+        assert await app.auto_act(OWNER, best("10", offers=app.config.auto.max_offers)) is not None
+        app._queued.clear()
         await db.kv_set(f"sessions:{OWNER}", {})
-        assert await app.auto_act(OWNER, best("8", offers=40)) is None  # входа на биржу нет — некуда
+        assert await app.auto_act(OWNER, regular("8")) is None  # входа на биржу нет — некуда
         await db.kv_set(f"sessions:{OWNER}", {"kwork": True})
         app.registry = exchange(window=None)  # биржу только что прочитали впервые: сравнивать не с чем
-        assert await app.auto_act(OWNER, best("8", offers=40)) is None
+        assert await app.auto_act(OWNER, regular("8")) is None
         app.registry = exchange(window=bot_module.AUTO_FRESH_SEC + 1)  # читали давно: заказ мог висеть часами
-        assert await app.auto_act(OWNER, best("8", offers=40)) is None
+        assert await app.auto_act(OWNER, regular("8")) is None
     finally:
         await db.close()
 
@@ -120,10 +124,10 @@ async def test_auto_reply_is_sent_reported_and_the_list_does_not_repeat_it(tmp_p
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
         sent = stub_sending(app, monkeypatch)
-        await kept(db, best(offers=40))
-        await kept(db, best("2", offers=40, fit=5, title="Слабый заказ"))  # его человек получит карточкой
+        await kept(db, regular())
+        await kept(db, regular("2", fit=5, title="Слабый заказ"))  # его человек получит карточкой
         app.spawn(app.sender_loop())
-        assert await app.auto_act(OWNER, best(offers=40)) == "auto_replies"
+        assert await app.auto_act(OWNER, regular()) == "auto_replies"
         assert await app.deliver() == 1
         assert len(app.bot.sent) == 1 and "Слабый заказ" in app.bot.sent[0]  # списком — только неподошедшее
         await drained(app)
@@ -221,7 +225,7 @@ async def test_sent_reply_never_starts_the_job_the_approved_order_does(tmp_path,
         runs = job_recorder(app, monkeypatch)
         await approve(db, USER, MINE)  # второй человек с доступом к боту
         sent = stub_sending(app, monkeypatch)
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
         app.spawn(app.sender_loop())
         assert await app.auto_act(OWNER, item) == "auto_replies"
@@ -272,7 +276,7 @@ async def test_auto_job_waits_when_it_cannot_start_and_comes_back_by_itself(tmp_
         app = await owner_app(db, tmp_path, switches=("auto_jobs",))
         monkeypatch.setattr(bot_module, "ROOT", tmp_path)
         runs = job_recorder(app, monkeypatch)
-        huge = best(offers=40)
+        huge = regular()
         huge.assessment.hours = 200  # по оценке — непосильно
         await kept(db, huge)
         await app.track_offers(OWNER, [offer(SENT)])
@@ -319,7 +323,7 @@ async def test_approved_order_of_a_user_is_worked_on_for_that_user_only(tmp_path
         await db.kv_set(f"sessions:{USER}", {"kwork": True})
         await app.cb_mode(FakeCallback(USER, "mode:auto"))
         await app.cb_auto(FakeCallback(USER, "cfg:auto_jobs"))
-        await kept(db, best(offers=40), chat_id=USER)
+        await kept(db, regular(), chat_id=USER)
         await app.track_offers(USER, [offer(SENT)])
         app.bot.chats.clear()
         await app.track_offers(USER, [offer(ORDERED)])
@@ -338,7 +342,7 @@ async def test_manual_reply_in_auto_mode_does_not_start_the_job_either(tmp_path,
     try:
         app = await owner_app(db, tmp_path, switches=("auto_jobs",))
         runs = job_recorder(app, monkeypatch)
-        await kept(db, best(offers=40))
+        await kept(db, regular())
         await app.report_send(OWNER, await db.get_order("kwork", "1"), SendResult(True, "ок"))
         await asyncio.sleep(0.05)
         assert runs == []  # отклик ушёл — работа ждёт оформленного заказа
@@ -535,9 +539,9 @@ async def test_turning_the_sender_off_while_the_order_waits_cancels_the_sending(
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
         sent = stub_sending(app, monkeypatch)
-        await kept(db, best(offers=40))
+        await kept(db, regular())
         app.spawn(app.sender_loop())
-        await app.auto_act(OWNER, best(offers=40))
+        await app.auto_act(OWNER, regular())
         app.config.mode = "manual"  # передумал, пока заказ ждал в очереди
         await drained(app)
         assert sent == [] and app.bot.sent == []

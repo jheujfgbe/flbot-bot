@@ -261,7 +261,7 @@ async def test_expired_subscription_stops_automation_and_cabinet_at_once(tmp_pat
 
     from flbot.telegram import bot as bot_module
     from tests.test_auto_mode import exchange, job_recorder, kept, offer, stub_sending
-    from tests.test_speed_lightning import best, drained
+    from tests.test_speed_lightning import drained, regular
     from tests.test_subscription import assert_well_formed, paid_until, said, subscriber
     from tests.test_user_drafts import MINE, approve, passed_order
 
@@ -276,15 +276,15 @@ async def test_expired_subscription_stops_automation_and_cabinet_at_once(tmp_pat
         app.registry = exchange()
         assert await app.cabinet_people() == [5]  # платный бот читает кабинеты подписчиков
         sent = stub_sending(app, monkeypatch)
-        await kept(db, best(offers=40), chat_id=5)
+        await kept(db, regular(), chat_id=5)
         app.spawn(app.sender_loop())
-        assert await app.auto_act(5, best(offers=40)) == "auto_replies"  # подписан — работает
+        assert await app.auto_act(5, regular()) == "auto_replies"  # подписан — работает
 
         await subscriber(db, paid_until("2026-10-06"))  # оплаченный день прошёл, пока отклик ждал
         assert not await app.served(5)
         await drained(app)
         assert sent == []  # стоявший в очереди отклик не ушёл
-        assert await app.auto_act(5, best(offers=40)) is None  # и новый не поставится
+        assert await app.auto_act(5, regular()) is None  # и новый не поставится
         assert await app.cabinet_people() == []  # чужим входом без оплаты бот не пользуется
 
         monkeypatch.setattr(bot_module, "ROOT", tmp_path)
@@ -306,7 +306,7 @@ async def test_expired_subscription_stops_automation_and_cabinet_at_once(tmp_pat
         await app.cb_access(renewed)
         back = said(app, 5)[-1][0]
         assert "Подписка продлена" in back and "Автоматика снова работает" in back
-        assert await app.auto_act(5, best(offers=40)) == "auto_replies"  # как была настроена
+        assert await app.auto_act(5, regular()) == "auto_replies"  # как была настроена
     finally:
         await db.close()
 

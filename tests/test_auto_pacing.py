@@ -16,7 +16,7 @@ from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_auto_mode import LIMIT, OWNER, exchange, kept, owner_app, stub_sending
 from tests.test_sessions_transfer import TOKEN, FakeCallback, make_app
-from tests.test_speed_lightning import REPLY, best
+from tests.test_speed_lightning import REPLY, best, regular
 from tests.test_subscription import assert_well_formed
 from tests.test_user_drafts import USER
 
@@ -56,13 +56,30 @@ async def test_hold_is_a_random_wait_and_three_times_longer_at_night(tmp_path, m
         await db.close()
 
 
+async def test_an_auto_reply_on_an_order_without_rivals_leaves_as_fast_as_lightning(tmp_path, monkeypatch):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        monkeypatch.setattr(app, "quiet_hours", lambda now=None: False)
+        monkeypatch.setattr(app, "HOLDS", {"lightning": (45, 150), "auto_replies": (240, 900)})
+        monkeypatch.setattr(bot_module.random, "uniform", lambda low, high: low)
+        few, many, unknown = best("1", offers=bot_module.FAST_OFFERS), regular("2"), best("3", offers=None)
+        assert app.uncrowded(few) and not app.uncrowded(many) and not app.uncrowded(None)
+        assert not app.uncrowded(unknown)  # сколько конкурентов — неизвестно: пауза обычная
+        assert app.hold("auto_replies", few) == 45  # чуть ли не первый: важнее успеть
+        assert app.hold("auto_replies", many) == 240 and app.hold("auto_replies", unknown) == 240
+        assert app.hold("auto_replies") == 240 and app.hold("lightning", many) == 45  # как было
+    finally:
+        await db.close()
+
+
 async def test_an_auto_reply_waits_out_its_hold_before_it_leaves(tmp_path, monkeypatch):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
         monkeypatch.setattr(app, "HOLDS", {"lightning": (0, 0), "auto_replies": (0.3, 0.3)})
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
         sent = stub_sending(app, monkeypatch)
         app.spawn(app.sender_loop())
@@ -84,7 +101,7 @@ async def test_lightning_does_not_wait_behind_a_slow_reply(tmp_path, monkeypatch
         app = await owner_app(db, tmp_path, switches=("auto_replies", "lightning"))
         app.registry = exchange()
         monkeypatch.setattr(app, "HOLDS", {"lightning": (0.05, 0.05), "auto_replies": (3.0, 3.0)})
-        slow, fast = best(offers=40), best("2")
+        slow, fast = regular(), best("2")
         await kept(db, slow)
         await kept(db, fast)
         sent = stub_sending(app, monkeypatch)
@@ -113,11 +130,11 @@ async def test_daily_limit_cannot_leave_in_one_hour(tmp_path, monkeypatch):
         for _ in range(hourly):
             app.count_reply(OWNER, "kwork")
         assert app.replies_left(OWNER, "kwork") == LIMIT - hourly  # за сутки ещё можно
-        assert await app.auto_act(OWNER, best(offers=40)) is None  # но не в этот час: придёт карточкой
+        assert await app.auto_act(OWNER, regular()) is None  # но не в этот час: придёт карточкой
         assert app.hourly_left(USER, "kwork") == hourly  # лимит у каждого свой
         assert app.hourly_left(OWNER, "flru") == hourly  # и на каждой бирже свой
         app._auto_log[(OWNER, "kwork")][0] -= 3601  # час спустя первое место освобождается
-        assert await app.auto_act(OWNER, best(offers=40)) == "auto_replies"
+        assert await app.auto_act(OWNER, regular()) == "auto_replies"
         app._queued.clear()
 
         monkeypatch.setattr(app, "quiet_hours", lambda now=None: True)
@@ -133,7 +150,7 @@ async def test_a_failure_pauses_auto_sending_on_that_exchange(tmp_path, monkeypa
     try:
         app = await owner_app(db, tmp_path, switches=("auto_replies",))
         app.registry = exchange()
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
 
         async def refused(chat_id, order, text):
@@ -143,7 +160,7 @@ async def test_a_failure_pauses_auto_sending_on_that_exchange(tmp_path, monkeypa
         await app.auto_send(OWNER, item, "auto_replies")
         low, high = (part * MINUTE for part in bot_module.PAUSES[0])
         assert low <= app.cooling(OWNER, "kwork") <= high
-        assert await app.auto_act(OWNER, best("2", offers=40)) is None  # бирже, которая отказала, — тишина
+        assert await app.auto_act(OWNER, regular("2")) is None  # бирже, которая отказала, — тишина
         assert not app.cooling(USER, "kwork")  # пауза у одного человека
         line = await app.auto_line(OWNER)
         assert "отдыхает до" in line and "после неудачи" in line
@@ -161,7 +178,7 @@ async def test_a_closed_order_is_not_the_exchange_refusing(tmp_path, monkeypatch
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
 
         async def closed(chat_id, order, text):

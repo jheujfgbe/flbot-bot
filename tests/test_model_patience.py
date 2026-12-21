@@ -19,7 +19,7 @@ from flbot.engine import openai_compat
 from flbot.engine.base import EngineBusy, EngineError, humanize
 from flbot.engine.chain import Chain, patience
 from flbot.executor import runner as runner_module
-from flbot.executor.runner import JobRunner, fake_message
+from flbot.executor.runner import REVIEW_UNPARSED, JobRunner, fake_message, parse_review
 from flbot.platforms.browser import SendResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import JOB_RETRY_STEPS, job_wait_key
@@ -453,9 +453,67 @@ async def test_agent_gives_up_only_after_ten_minutes_of_waiting(tmp_path, monkey
 
 async def test_reviewer_too_waits_for_the_model(tmp_path, monkeypatch):
     no_waiting(monkeypatch)
-    chain = JobChain([fake_message("Готово")], reviews=[EngineBusy("сервис модели перегружен"), REVIEW_OK])
+    chain = JobChain([fake_message("Готово")], reviews=[EngineBusy("сервис модели перегружена"), REVIEW_OK])
     runner = JobRunner(chain, _order(), tmp_path)
     assert (await runner.review("отчёт"))["ok"] is True
+
+
+# --- проверяющий отвечает не по формату (журнал сервера 17.12: «Работа сорвалась» на готовой работе) ---
+
+
+def test_broken_review_json_is_repaired_on_the_spot():
+    broken = (  # забор, слова вокруг, кавычки в текстах и лишняя запятая — всё как у живой модели
+        "Вот проверка:\n```json\n"
+        '{"ok": false, "summary": "Пункт 1 "не" сделан", "issues": ["файла "app.py" нет"],}\n```\n'
+        "Нужно доработать."
+    )
+    assert parse_review(broken) == {
+        "ok": False,
+        "summary": 'Пункт 1 "не" сделан',
+        "issues": ['файла "app.py" нет'],
+    }
+    assert parse_review('{"ok": True, "summary": "Ок", "issues": []}')["ok"] is True
+    ahead = '{"ok": true, "summary": "Сделано "хорошо"", "issues": []}'  # кавычка перед закрывающей
+    assert parse_review(ahead)["summary"] == 'Сделано "хорошо"'
+    assert parse_review('{"ok": true, "summary": "Сделано "хорошо", но", "issues": []}')["summary"] == (
+        'Сделано "хорошо", но'
+    )
+    lost = '{"ok": true "summary": "Первая\nстрока", "issues": []}'  # запятая забыта, перенос в тексте
+    assert parse_review(lost)["summary"] == "Первая строка"
+    with pytest.raises(ValueError):  # вердикта нет — работа не может считаться принятой
+        parse_review('{"summary": "Всё хорошо", "issues": []}')
+    with pytest.raises(ValueError):
+        parse_review("По-моему, всё сделано")
+
+
+class AskingChain(JobChain):
+    """Та же цепочка, но помнит, о чём просили проверяющего."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.asked: list[str] = []
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        self.asked.append(user)
+        return await super().complete(system, user)
+
+
+async def test_reviewer_is_asked_again_more_strictly_when_its_answer_does_not_parse(tmp_path, monkeypatch):
+    no_waiting(monkeypatch)
+    words = "Посмотрел: скрипт на месте, README короткий."
+    chain = AskingChain([fake_message("Сделано")], reviews=[words, REVIEW_OK])  # со второй попытки — JSON
+    report, review = await JobRunner(chain, _order(), tmp_path).execute()
+    assert report == "Сделано" and review["ok"] is True and len(chain.asked) == 2
+    assert "НЕ РАЗОБРАЛСЯ КАК JSON" in chain.asked[1] and "НЕ РАЗОБРАЛСЯ" not in chain.asked[0]
+
+
+async def test_finished_work_survives_a_reviewer_that_never_answers_json(tmp_path, monkeypatch):
+    no_waiting(monkeypatch)
+    chain = AskingChain([fake_message("Сделано: скрипт")], reviews=["всё хорошо"])
+    report, review = await JobRunner(chain, _order(), tmp_path).execute()
+    assert report == "Сделано: скрипт"  # работа не выброшена
+    assert review == {"ok": False, "summary": REVIEW_UNPARSED, "issues": []}
+    assert len(chain.asked) == runner_module.REVIEW_TRIES == 2  # два раза спросил — и перестал
 
 
 async def test_waiting_for_model_is_not_counted_as_work_time(tmp_path, monkeypatch):
@@ -522,6 +580,42 @@ class JobEngine(StubEngine):
 
     async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
         return REVIEW_OK
+
+
+BLIND = "Посмотрел: сделано нормально."
+
+
+class BlindReviewer(JobEngine):
+    """Проверяющий отвечает словами, а не JSON — так бывает у бесплатной модели."""
+
+    async def complete(self, system: str, user: str, *, timeout_sec: int = 90) -> str:
+        self.calls += 1
+        return BLIND
+
+    async def chat(self, messages, tools=None):
+        self.calls += 1
+        if tools is None:
+            return fake_message(BLIND)
+        self.briefs.append(messages[1]["content"])
+        return fake_message("Сделано: скрипт и README")
+
+
+async def test_job_comes_to_the_person_unchecked_instead_of_failing(tmp_path, monkeypatch):
+    """Журнал сервера 17.12: исполнитель закончил заказ, проверящий ответил не по формату —
+    и человек получил «Работа сорвалась». Теперь готовая работа приходит к нему без проверки."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app, _ = quick_app(monkeypatch, tmp_path, db, BlindReviewer())
+        folder = tmp_path / "workspace" / "jobs" / "kwork-1"
+        folder.mkdir(parents=True)
+        await app._run_job(_order(), folder, 1, [], False)
+        job = await db.job_get("kwork", "1")
+        assert job["status"] == "review" and "Сделано: скрипт и README" in job["report"]
+        shown = "".join(app.bot.sent)
+        assert "Работа сделана без проверки" in shown and "сорвалась" not in shown
+        assert "посмотри её сам" in shown
+    finally:
+        await db.close()
 
 
 def record_retries(monkeypatch, app) -> list[tuple[str, float]]:

@@ -62,6 +62,12 @@ def best(key: str = "1", *, offers: int = 2, fit: int = 8, **fields) -> Processe
     return Processed(order, Verdict(True), assessment)
 
 
+def regular(key: str = "1", *, fit: int = 6, **fields) -> Processed:
+    """Заказ для обычного авто-отклика и не для «Молнии»: по анкете на «шестёрку», конкурентов
+    заметно, но не почти без них — выдержка обычная, а не как у «Молнии»."""
+    return best(key, offers=8, fit=fit, **fields)
+
+
 async def lightning_app(db: Database, *, window: float | None = 90.0, checked: bool = True):
     """Основной бот с включённой «Молнией»; checked — хозяин уже отправлял отклик через бота."""
     app = make_app(db)

@@ -26,6 +26,8 @@ MAX_STEPS = 40  # вызовов инструментов за один круг
 AGENT_TIMEOUT = 25 * 60  # секунд чистой работы на один круг: ожидание модели не считается
 JOB_WAIT_SEC = 10 * 60  # сколько круг пережидает перегруженную модель, не теряя разговор
 WAIT_STEP = 30.0  # пауза между попытками, пока модель перегружена
+REVIEW_TRIES = 2  # сколько раз проверяющему можно ответить не по формату, прежде чем махнуть рукой
+REVIEW_REPAIRS = 30  # сколько поломок в одном ответе чинится на месте
 _sleep = asyncio.sleep  # тесты подменяют
 
 AGENT_SYSTEM = """Ты — опытный фрилансер-разработчик, выполняющий заказ. Ты работаешь в папке \
@@ -54,10 +56,11 @@ REVIEW_SYSTEM = """Ты — приёмщик работы у фрилансер�
 честный. Придирайся только к фактам: пункт ТЗ не сделан, файл не существует, отчёт обещает то, \
 чего нет в папке. Стиль и оформление не оценивай.
 
-Верни ТОЛЬКО JSON:
+Верни ТОЛЬКО JSON — без markdown и без слов вокруг:
 {"ok": <true, если работу можно отдавать заказчику>,
  "summary": "<1-2 предложения: что за работа и готова ли>",
- "issues": ["<что именно не выполнено или сломано>"] или []}"""
+ "issues": ["<что именно не выполнено или сломано>"] или []}
+Внутри текстов не ставь двойные кавычки " — они ломают JSON; нужны кавычки — бери «ёлочки»."""
 
 
 def files_note(files: list[str] | tuple[str, ...]) -> list[str]:
@@ -139,15 +142,102 @@ def assistant_message(message) -> dict:
 
 
 def parse_review(text: str) -> dict:
+    """Вердикт проверяющего из его ответа.
+
+    Модель пишет не всегда аккуратный JSON: кавычки внутри текста, лишние или забытые запятые.
+    Раньше любая такая мелочь роняла всю работу — 17.12 исполнитель закончил заказ, проверяющий
+    поставил кавычку в тексте, и человек получил «Работа сорвалась» вместо готового. Теперь ответ
+    чинится на месте, не поддался — собирается по кускам; не вышло и этого — ValueError.
+    """
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
         raise ValueError("проверяющий ответил не JSON")
-    data = json.loads(match.group(0))
+    body = match.group(0)
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        data = _repaired(body, exc)
+    if not isinstance(data, dict) or "ok" not in data:
+        # без явного вердикта работу нельзя считать принятой: «нет замечаний» — не то же самое
+        raise ValueError("проверяющий не сказал, можно ли отдавать работу")
     return {
         "ok": bool(data.get("ok")),
         "summary": str(data.get("summary") or "")[:400],
         "issues": [str(issue) for issue in data.get("issues") or []][:10],
     }
+
+
+def _repaired(text: str, error: json.JSONDecodeError) -> dict:
+    for _ in range(REVIEW_REPAIRS):  # каждая починка должна двигать разбор вперёд
+        fixed = _fix_once(text, error)
+        if fixed is None:
+            break
+        text = fixed
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as next_error:
+            error = next_error
+    loose = _loose(text)
+    if loose is None:
+        raise ValueError(f"проверяющий ответил JSON с поломкой: {error.msg}") from None
+    return loose
+
+
+_FIELD_AHEAD = re.compile(r'"\s*\w+\s*"\s*:')
+
+
+def _fix_once(text: str, error: json.JSONDecodeError) -> str | None:
+    """Одна поломка — по месту, где разбор споткнулся. None — починить не знаю как."""
+    pos = error.pos
+    here = text[pos : pos + 1]
+    for word, replacement in (("True", "true"), ("False", "false"), ("None", "null")):
+        if text[pos:].startswith(word):  # Python-стиль вместо JSON
+            return text[:pos] + replacement + text[pos + len(word) :]
+    if error.msg.startswith("Invalid control character"):  # перенос строки внутри текста
+        return text[:pos] + " " + text[pos + 1 :]
+    if _FIELD_AHEAD.match(text[pos:]):  # забыли запятую перед следующим полем
+        return text[:pos] + "," + text[pos:]
+    if error.msg.startswith(("Expecting property name", "Expecting value")) and here in "}]":
+        head = text[:pos].rstrip()
+        if head.endswith(","):  # лишняя запятая перед закрытием
+            return head[:-1] + text[pos:]
+    if here == '"' and text[pos - 1 : pos] == '"':  # кавычка в тексте перед закрывающей
+        return text[: pos - 1] + '\\"' + text[pos:]
+    quote = text.rfind('"', 0, pos)  # кавычка внутри текста закрыла строку раньше времени
+    if quote < 0:
+        return None
+    return text[:quote] + '\\"' + text[quote + 1 :]
+
+
+def _loose(text: str) -> dict | None:
+    """JSON не собрался — поля выхватываются по одному. None — нет даже вердикта ok."""
+    verdict = re.search(r'"ok"\s*:\s*(true|false)', text, re.I)
+    if not verdict:
+        return None
+    summary = re.search(r'"summary"\s*:\s*"(.*?)"\s*,\s*"issues"', text, re.S)
+    block = re.search(r'"issues"\s*:\s*\[(.*)\]', text, re.S)
+    issues = re.findall(r'"([^"]*)"', block.group(1)) if block else []
+    if block and not issues and block.group(1).strip():  # список без кавычек — одна строка
+        issues = [block.group(1).strip()]
+    return {
+        "ok": verdict.group(1).lower() == "true",
+        "summary": (summary.group(1) if summary else "")[:400],
+        "issues": [str(issue) for issue in issues][:10],
+    }
+
+
+class ReviewUnparsed(Exception):
+    """Проверяющий отвечал не по формату столько раз, сколько позволено: работу показать, проверку — нет."""
+
+
+REVIEW_UNPARSED = (
+    "Независимая проверка не состоялась: модель-проверяющий дважды ответила не по формату. "
+    "Работа сделана — посмотри её сам, прежде чем отправлять."
+)
+REVIEW_AGAIN = (
+    "\n\nПРЕДЫДУЩИЙ ОТВЕТ НЕ РАЗОБРАЛСЯ КАК JSON. Ответь ещё раз ТОЛЬКО JSON-объектом по образцу: "
+    "без markdown и слов вокруг, без двойных кавычек внутри текста (нужны кавычки — бери «ёлочки»)."
+)
 
 
 class JobRunner:
@@ -216,22 +306,36 @@ class JobRunner:
 
     async def review(self, report: str) -> dict:
         listing = self.tools.list_files()
-        user = (
+        ask = (
             f"{brief_text(self.order, files=self.files)}\n\nФАЙЛЫ В ПАПКЕ:\n{listing}"
             f"\n\nОТЧЁТ ИСПОЛНИТЕЛЯ:\n{report[:4000]}"
         )
-        answer = await self._endure(lambda: self.chain.complete(REVIEW_SYSTEM, user))
-        return parse_review(answer)
+        for attempt in range(REVIEW_TRIES):
+            answer = await self._endure(lambda prompt=ask: self.chain.complete(REVIEW_SYSTEM, prompt))
+            try:
+                return parse_review(answer)
+            except ValueError:
+                if attempt + 1 >= REVIEW_TRIES:
+                    raise ReviewUnparsed(answer[:200]) from None
+                ask += REVIEW_AGAIN  # не по формату — переспросить строже, работа уже сделана
+        raise ReviewUnparsed  # недостижимо: цикл либо вернул, либо поднял
 
     async def execute(self, issues: list[str] | None = None, max_rounds: int = 2) -> tuple[str, dict]:
-        """Работа + проверка; при замечаниях ещё круг. Возвращает отчёт и вердикт."""
+        """Работа + проверка; при замечаниях ещё круг. Возвращает отчёт и вердикт.
+
+        Проверка не состоялась (модель дважды ответила не по формату) — работа не теряется:
+        вердикт «не проверено», человек смотрит сам; автоматически такое не отдаётся.
+        """
         report = ""
         review: dict = {"ok": False, "summary": "", "issues": ["работа не начата"]}
         outstanding = issues or []
         for _ in range(max_rounds):
             self.rounds += 1
             report = await self._agent_round(outstanding)
-            review = await self.review(report)
+            try:
+                review = await self.review(report)
+            except ReviewUnparsed:
+                return report, {"ok": False, "summary": REVIEW_UNPARSED, "issues": []}
             if review["ok"] or not review["issues"]:
                 review["ok"] = True
                 break

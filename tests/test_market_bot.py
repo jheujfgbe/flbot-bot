@@ -373,6 +373,74 @@ async def test_publish_all_button_needs_kwork_login_and_waiting_kworks(tmp_path,
     assert click.answers == ["Ждущих кворков нет"] and not calls and not app.bot.sent
 
 
+SIBLINGS = (
+    ("Сделаю адаптивную одностраничную сайт-визитку для бизнеса", "Структура, тексты, кнопка, форма."),
+    ("Создам адаптивную одностраничную сайт-визитку", "Блоки, анимация, адаптив под телефон."),
+    ("Создам лендинг на Tilda для вашего проекта", "Соберу лендинг в Tilda: блоки, формы, анимация."),
+    ("Сделаю адаптивную одностраничную визитку под ваш бизнес", "О вас, услуги, контакты, карта."),
+)
+
+
+async def waiting_kworks(db, invented: tuple[tuple[str, str], ...]) -> dict[str, dict]:
+    """Ждущие кворки с такими названиями и описаниями — придуманы по порядку, пакеты на месте."""
+    items = {}
+    for number, (title, description) in enumerate(invented, 1):
+        draft = KworkDraft(
+            title=title, description=description, instruction="Расскажите о задаче", price=1500, days=2
+        )
+        draft.package_texts = {key: f"Что входит: {title}" for key, _title in PACKAGES}
+        draft.options = fixed_options(["Инструкция", "Правки после сдачи", "Поддержка неделю"])
+        items[f"id{number}"] = {"draft": draft.to_dict(), "hint": "", "created": float(number)}
+    await db.kv_set("kwork_drafts:1", items)
+    return items
+
+
+async def test_publish_all_skips_kworks_that_repeat_a_service_already_put(tmp_path, monkeypatch):
+    """Партия от 14.12: дважды «адаптивную одностраничную сайт-визитку» с разными глаголами. Вторая и
+    четвёртая — та же услуга, что первая: не ставятся, остаются в «🛒 Кворки» на решение человека."""
+    app, db, engine = await market_app(tmp_path, monkeypatch)
+    ids = list(await waiting_kworks(db, SIBLINGS))
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == [SIBLINGS[0][0], SIBLINGS[2][0]]  # близнецов на форму не подавали
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert stored[ids[0]]["sent"] and stored[ids[2]]["sent"]
+    assert not stored[ids[1]].get("sent") and not stored[ids[3]].get("sent")
+    skipped = [text for text in app.bot.sent if "<b>не ставлю</b>" in text]
+    assert "↷ 2 из 4" in skipped[0] and "↷ 4 из 4" in skipped[1]
+    assert f"это та же услуга, что «{SIBLINGS[0][0]}», только другими словами" in skipped[0]
+    assert f"«{SIBLINGS[1][0]}»" in skipped[0] and f"«{SIBLINGS[3][0]}»" in skipped[1]
+    assert "Готово: поставлено 2 из 2" in app.bot.sent[-1] and "Ещё 2 не ставил" in app.bot.sent[-1]
+    assert not app._market_busy and engine.calls == 0
+
+    # снова «Поставить все»: остались одни близнецы — ничего не уходит, человек узнаёт почему
+    app.bot.sent.clear()
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == [SIBLINGS[0][0], SIBLINGS[2][0]]
+    assert "Ничего не ставил" in app.bot.sent[-1] and "(2)" in app.bot.sent[-1]
+    assert app.bot.markups[-1] == app.menu(1) and not app._market_busy
+
+
+async def test_publish_all_does_not_repeat_what_is_already_on_kwork(tmp_path, monkeypatch):
+    """Уже стоящее на бирже — поставленное раньше этой кнопкой или прочитанное из кабинета — новый
+    кворк не повторяет; разные услуги ставятся как ни в чём не бывало."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    items = await db.kv_get("kwork_drafts:1", {})
+    items[ids[0]]["sent"] = 1_700_000_000.0  # «Бот для записи» поставлен 12.12
+    await db.kv_set("kwork_drafts:1", items)
+    await db.kv_set(f"{bot_module.EXISTING_KV}:1", ["Выгрузка таблиц в Excel"])  # из кабинета
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    await app.cb_market(Click(1, "kw:go:all"))
+    assert calls == [TITLES[1]]  # «Парсер цен» — единственный, кого на бирже нет
+    assert "это та же услуга, что «Выгрузка таблиц в Excel»" in app.bot.sent[-2]
+    assert "Готово: поставлено 1 из 1" in app.bot.sent[-1] and "Ещё 1 не ставил" in app.bot.sent[-1]
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert stored[ids[1]]["sent"] and not stored[ids[2]].get("sent")
+
+
 async def test_other_variant_replaces_and_drop_removes(tmp_path, monkeypatch):
     app, db, engine = await invented(tmp_path, monkeypatch)
     first = await stored_id(db)

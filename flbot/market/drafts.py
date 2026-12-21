@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, fields, replace
 
 from flbot.engine.chain import Chain
@@ -700,6 +701,53 @@ async def draft_kwork(
         if not problems:
             break
     return best, best_problems
+
+
+# Два кворка — одна услуга, если совпадают по смыслу названия или описания. У декабря 2026 пять кворков
+# одной рубрики содержали трижды «адаптивную одностраничную сайт-визитку» — модель меняла глагол
+# («Сделаю…», «Создам…»), а не услугу. Два одинаковых кворка в каталоге дерутся за одно место поиска.
+TWIN_SHARE = 0.5  # доля общих смысловых слов названий
+TWIN_TEXT_SHARE = 0.5  # …или описаний
+_TWIN_WORD = re.compile(r"[а-яёa-z0-9]+")
+_TWIN_NOISE = frozenset(
+    (
+        "и в во не что он на я с со как а но его ее её это к по мы вы ты они она оно из у о об от до за для "
+        "при будет буду можно бы же ли ваш ваша ваше ваши вашего вашей вам вас под ключ или это тот те тем "
+        "чем наш наша наше наши любой любых каждый каждая каждую всё все всего "
+        "сделаю сделаем создам создадим напишу напишем разработаю разработаем подготовлю подготовим "
+        "оформлю оформим настрою настроим спроектирую сверстаю соберу помогу если когда чтобы"
+    ).split()
+)
+
+
+def _meaningful(text: str) -> set[str]:
+    """Смысловые слова текста: без предлогов, местоимений и «сделаю/создам», без окончаний —
+    «адаптивную» и «адаптивная» здесь одно слово."""
+    words = _TWIN_WORD.findall(text.lower())
+    return {word[:6] for word in words if len(word) > 1 and word not in _TWIN_NOISE}
+
+
+def _same_meaning(one: set[str], two: set[str], share: float) -> bool:
+    """Тексты об одном: у них не меньше двух общих смысловых слов, и они составляют не меньше share
+    их общего набора. Одно общее слово — не совпадение: «выгрузка» бывает из 1С и в Excel."""
+    common = len(one & two)
+    return common >= 2 and common / len(one | two) >= share
+
+
+def kwork_twin(draft: KworkDraft, others: Iterable[KworkDraft]) -> KworkDraft | None:
+    """Первый из others кворков, с которым этот — одна услуга под другим названием; None — разные.
+
+    Сравниваются названия и описания по множеству смысловых слов.
+    """
+    title, text = _meaningful(draft.title), _meaningful(draft.description)
+    for other in others:
+        if other is draft:
+            continue
+        if _same_meaning(title, _meaningful(other.title), TWIN_SHARE) or _same_meaning(
+            text, _meaningful(other.description), TWIN_TEXT_SHARE
+        ):
+            return other
+    return None
 
 
 IDEAS_SYSTEM = """Ты помогаешь фрилансеру выставить услуги на бирже Kwork. По его анкете придумай 12 РАЗНЫХ \

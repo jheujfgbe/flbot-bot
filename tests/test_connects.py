@@ -23,7 +23,7 @@ from tests.test_bot_parts import GOOD_PARTS, PERSONA, _order, stub_chain, varied
 from tests.test_equal_exchanges import order
 from tests.test_offer_form import OFFER, FakePage, element
 from tests.test_sessions_transfer import TOKEN, FakeCallback, callbacks, make_app
-from tests.test_speed_lightning import REPLY, best, drained
+from tests.test_speed_lightning import REPLY, best, drained, regular
 from tests.test_subscription import assert_well_formed
 
 GENITIVE = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
@@ -217,7 +217,7 @@ async def test_exhausted_connects_are_an_account_state_not_a_failure(tmp_path, m
     try:
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
 
         async def ran_out(chat_id, order, text):
@@ -237,8 +237,8 @@ async def test_exhausted_connects_are_an_account_state_not_a_failure(tmp_path, m
         assert (OWNER, "kwork", "1") not in await app.replied_keys(OWNER)
 
         # Теперь бот знает: заказ карточкой, без очереди и без новых писем об одном и том же
-        await kept(db, best("2", offers=40))
-        assert await app.auto_act(OWNER, best("2", offers=40)) is None
+        await kept(db, regular("2"))
+        assert await app.auto_act(OWNER, regular("2")) is None
         line = await app.auto_line(OWNER)
         assert "ждут коннекты Kwork (0)" in line  # норма неизвестна — только остаток
         note = await app.connects_note(OWNER)
@@ -257,16 +257,16 @@ async def test_auto_replies_spend_the_monthly_stock_by_the_daily_norm(tmp_path, 
         assert await app.connects_allow(OWNER)
         assert bot_module.connects_left_today(state, datetime.now(MSK)) == 1
         sent = stub_sending(app, monkeypatch)
-        await kept(db, best(offers=40))
-        await kept(db, best("2", offers=40))
+        await kept(db, best())  # безупречный заказ: коннект в день уходит только на такой
+        await kept(db, best("2"))
         app.spawn(app.sender_loop())
-        assert await app.auto_act(OWNER, best(offers=40)) == "auto_replies"
+        assert await app.auto_act(OWNER, best()) == "auto_replies"
         await drained(app)
         assert sent == [(OWNER, "1", REPLY)]
         after = await app.connects_of(OWNER)
         assert after["left"] == 29 and after["used"] == 1  # один коннект ушёл с остатка
         assert not await app.connects_allow(OWNER)  # норма на сегодня выбрана
-        assert await app.auto_act(OWNER, best("2", offers=40)) is None  # второй — карточкой человеку
+        assert await app.auto_act(OWNER, best("2")) is None  # второй — карточкой человеку
         assert await app.auto_line(OWNER) == (
             f"⚡ Авто-отклики: работает · сегодня отправлено 1 из {app.config.auto.max_daily_replies}"
             " · коннекты 29 из 30, норма на сегодня выбрана"
@@ -282,7 +282,7 @@ async def test_norm_used_up_while_the_order_waited_leaves_it_to_the_person(tmp_p
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
         state = await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
         state.update(day=datetime.now(MSK).strftime("%Y%m%d"), used=1)
@@ -298,7 +298,7 @@ async def test_cards_and_lists_do_not_offer_sending_that_cannot_work(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
-        item = best(offers=40)
+        item = regular()
         await kept(db, item)
         assert "send:kwork:1" in callbacks(await app.card_buttons(item, OWNER))
         await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
@@ -309,7 +309,7 @@ async def test_cards_and_lists_do_not_offer_sending_that_cannot_work(tmp_path):
         assert "исчерпаны коннекты (0 из 30, пополнение 22 декабря)" in click.answers[0]
         await app.send_digest(OWNER, [item])
         assert app.bot.sent[0].startswith("🔌 Kwork: коннекты исчерпаны (0 из 30, пополнение 22 декабря)")
-        await app.send_digest(OWNER, [item, best("2", offers=40)])
+        await app.send_digest(OWNER, [item, regular("2")])
         # строка о коннектах стоит под заголовком списка
         assert "🔌 Kwork: коннекты исчерпаны" in app.bot.sent[1].splitlines()[1]
         assert "Коннекты Kwork</b> — 0 из 30, пополнение 22 декабря" in await app.mode_text(OWNER)
@@ -323,10 +323,94 @@ async def test_manual_send_that_ran_out_of_connects_names_the_refill_day(tmp_pat
         app = await owner_app(db, tmp_path)
         await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))
         ran_out = SendResult(False, browser.NO_CONNECTS, no_connects=True)
-        await app.report_send(OWNER, best(offers=40).order, ran_out)
+        await app.report_send(OWNER, regular().order, ran_out)
         assert app.bot.sent[0].startswith("У аккаунта Kwork исчерпан лимит коннектов")
         assert "Пополнение — 22 декабря: тогда отклик снова уйдёт." in app.bot.sent[0]
         assert_well_formed(app.bot.sent)
+    finally:
+        await db.close()
+
+
+# --- отбор под коннекты: на какой заказ стоит потратить предложение ---
+
+
+async def test_a_crowded_order_is_not_worth_a_connect(tmp_path):
+    """Без отзывов письмо в хвосте из десятков откликов никто не читает: коннект на него не тратится,
+    заказ приходит карточкой — решает человек."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        app.registry = exchange()
+        top = app.config.auto.max_offers
+        assert top == app.config.auto.lightning_max_offers  # один порог для обоих отправителей
+        assert not app.auto_eligible(best(offers=top + 1), app.config.auto)
+        assert app.auto_eligible(best(offers=top), app.config.auto)
+        assert app.auto_eligible(best(offers=None), app.config.auto)  # биржа не сказала — не помеха
+        assert await app.auto_act(OWNER, best(offers=top + 1)) is None
+        app._queued.clear()
+        assert await app.auto_act(OWNER, best(offers=top)) == "auto_replies"
+    finally:
+        await db.close()
+
+
+async def test_scarce_connects_go_only_to_an_impeccable_order(tmp_path):
+    """Норма — коннект в день, как у новичка после пополнения: сам уходит только отклик на точное
+    совпадение без толпы конкурентов и с заказчиком, который нанимает. «Молния» — не исключение."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path, switches=("auto_replies", "lightning"))
+        app.registry = exchange()
+        assert not await app.connects_tight(OWNER)  # остаток неизвестен — строгого отбора нет
+        assert await app.auto_act(OWNER, regular()) == "auto_replies"
+        app._queued.clear()
+        await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        assert await app.connects_tight(OWNER)
+        module = bot_module
+        fit, offers, hired = module.SCARCE_MIN_FIT, module.SCARCE_MAX_OFFERS, module.SCARCE_MIN_HIRED
+        picky = best("6", offers=3)
+        picky.order.raw.update(client_hired_pct=hired - 1, client_projects=12)  # с опытом, но редко нанимает
+        turned_down = [
+            regular("3"),  # по анкете на «шестёрку» — не точное совпадение
+            best("4", fit=fit - 1, offers=3),  # даже «Молнии» этого мало
+            best("5", offers=offers + 1),  # конкурентов больше, чем дозволено
+            picky,
+        ]
+        for item in turned_down:
+            assert await app.auto_act(OWNER, item) is None
+            app._queued.clear()
+        newbie = best("7", offers=offers)  # без опыта на бирже процента найма нет
+        newbie.order.raw.update(client_hired_pct=0)
+        assert await app.auto_act(OWNER, newbie) == "lightning"
+        app._queued.clear()
+        exact = best("8", fit=fit, offers=offers)
+        exact.order.raw.update(client_hired_pct=hired, client_projects=12)
+        assert await app.auto_act(OWNER, exact) == "lightning"
+        app.config.auto.lightning = False
+        app._queued.clear()
+        assert await app.auto_act(OWNER, exact) == "auto_replies"
+        app._queued.clear()
+        await app.save_connects(OWNER, Connects(80, 80, in_days(30)))  # норма три в день — отбор обычный
+        assert not await app.connects_tight(OWNER)
+        assert await app.auto_act(OWNER, regular("3")) == "auto_replies"
+    finally:
+        await db.close()
+
+
+async def test_mode_text_explains_the_strict_selection_while_connects_are_scarce(tmp_path):
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await owner_app(db, tmp_path)
+        text = await app.mode_text(OWNER)
+        assert "Коннектов мало" not in text
+        assert f"у заказа не больше {app.config.auto.max_offers} откликов" in text
+        assert "почти без конкурентов отвечает быстро" in text
+        await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        text = await app.mode_text(OWNER)
+        assert "📉 <b>Коннектов мало — отбор строгий</b>" in text
+        assert f"⭐ от {bot_module.SCARCE_MIN_FIT}/10" in text and "кнопкой «📤»" in text
+        assert_well_formed([text])
+        await app.save_connects(OWNER, Connects(80, 80, in_days(30)))
+        assert "Коннектов мало" not in await app.mode_text(OWNER)
     finally:
         await db.close()
 

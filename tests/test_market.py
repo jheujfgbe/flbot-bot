@@ -20,6 +20,7 @@ from flbot.market.drafts import (
     from_answer,
     kwork_ideas,
     kwork_problems,
+    kwork_twin,
     snap_price,
     unknown_tools,
 )
@@ -439,3 +440,45 @@ async def test_model_is_told_to_make_the_first_kworks_small():
     chain, _engine = chain_with([{"ideas": ["бот записи для барбершопа"]}])
     assert await kwork_ideas(chain, PERSONA, starter=True) == ["бот записи для барбершопа"]
     assert "небольшая работа на пару часов" in chain.engines[0].prompts[0]  # идеи — тоже небольшие
+
+
+def test_two_kworks_are_one_service_when_they_say_the_same_in_different_words():
+    """Партия кворков от 14.12.2026: трижды «адаптивную одностраничную сайт-визитку» — модель меняла
+    глагол, а не услугу. Tilda и WordPress в той же партии — другие услуги."""
+    visitka = KworkDraft(
+        title="Сделаю адаптивную одностраничную сайт-визитку для бизнеса",
+        description="Одна страница под телефон и компьютер: структура, тексты, кнопка, форма.",
+    )
+    same = KworkDraft(
+        title="Создам адаптивную одностраничную сайт-визитку",
+        description="Сайт-визитка на одну страницу: блоки, анимация, адаптив под телефон.",
+    )
+    again = KworkDraft(
+        title="Сделаю адаптивную одностраничную визитку под ваш бизнес",
+        description="Визитка для малого бизнеса: о вас, услуги, контакты, карта.",
+    )
+    tilda = KworkDraft(
+        title="Создам лендинг на Tilda для вашего проекта",
+        description="Соберу лендинг в конструкторе Tilda по вашему тексту: блоки, формы, анимация.",
+    )
+    wordpress = KworkDraft(
+        title="Сделаю одностраничный сайт на WordPress с шаблоном",
+        description="Поставлю WordPress, соберу одну страницу из блоков шаблона, подключу домен.",
+    )
+    placed = [visitka, tilda, wordpress]
+    assert kwork_twin(same, placed) is visitka
+    assert kwork_twin(again, placed) is visitka
+    for own in placed:  # себя не считает близнецом, соседей по партии — тем более
+        assert kwork_twin(own, placed) is None
+    bots = KworkDraft(title="Сделаю Telegram-бота для записи клиентов в салон", description=DESC)
+    advice = KworkDraft(
+        title="Сделаю Telegram-бота для онлайн-консультаций по косметике",
+        description="Бот-консультант: каталог, вопросы к специалисту, запись на приём, оплата.",
+    )
+    assert kwork_twin(bots, [advice]) is None  # названия разные — общая тема не в счёт
+    copied = KworkDraft(title="Всё под ключ", description=visitka.description)  # описание скопировано
+    assert kwork_twin(copied, [visitka]) is visitka
+    assert kwork_twin(KworkDraft(title="", description=""), [KworkDraft(title="", description="")]) is None
+    to_excel = KworkDraft(title="Выгрузка в Excel", description="Данные из таблицы — в файл Excel.")
+    from_1c = KworkDraft(title="Настрою выгрузку из 1С")  # одно общее слово — не одна услуга
+    assert kwork_twin(to_excel, [from_1c]) is None and kwork_twin(from_1c, [to_excel]) is None
