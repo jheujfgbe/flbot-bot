@@ -168,8 +168,19 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
                     text=f"⚡ Молния: {_on_off(auto.lightning)}", callback_data="cfg:lightning"
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔌 Коннекты Kwork: по {_pace(auto.connects_pace)} в день",
+                    callback_data="cfg:pace",
+                )
+            ],
         ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _pace(pace: int) -> str:
+    """«одному» / «два» / «три» — сколько коннектов в день тратит бот."""
+    return {1: "одному", 2: "два", 3: "три"}.get(pace, str(pace))
 
 
 def digest_keyboard(

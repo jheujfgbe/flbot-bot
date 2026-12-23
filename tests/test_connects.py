@@ -1,11 +1,13 @@
 """Коннекты Kwork — месячный запас откликов аккаунта (у новичка 30, каждое предложение стоит один,
 докупить нельзя). Счётчик читается с биржи; серая кнопка «Предложить услугу» узнаётся с первого
-захода; запас тратится по норме на день; заказы Kwork встают в очередь первыми; биржа, куда
-владелец отправить не может, получает не больше десяти писем за сутки."""
+захода; бот тратит запас по личному темпу (по умолчанию два в день, не потраченное не сгорает);
+заказы Kwork встают в очередь первыми; биржа, куда владелец отправить не может, получает не больше
+десяти писем за сутки."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import asyncio
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +25,7 @@ from tests.test_bot_parts import GOOD_PARTS, PERSONA, _order, stub_chain, varied
 from tests.test_equal_exchanges import order
 from tests.test_offer_form import OFFER, FakePage, element
 from tests.test_sessions_transfer import TOKEN, FakeCallback, callbacks, make_app
-from tests.test_speed_lightning import REPLY, best, drained, regular
+from tests.test_speed_lightning import best, drained, regular
 from tests.test_subscription import assert_well_formed
 
 GENITIVE = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
@@ -36,6 +38,19 @@ def in_days(count: int) -> str:
     """Дата пополнения через count дней — как её пишет Kwork: «22 декабря»."""
     day = datetime.now(MSK) + timedelta(days=count)
     return f"{day.day} {GENITIVE[day.month - 1]}"
+
+
+async def refilled(app, left: int = 30) -> dict:
+    """Остаток, прочитанный в день пополнения: темп считается с сегодня."""
+    state = await app.save_connects(app.owner_id, Connects(left, 30, in_days(31)))
+    state["since"] = datetime.now(MSK).date().isoformat()
+    await app.db.kv_set(f"connects:{app.owner_id}", state)
+    return state
+
+
+def texts(markup) -> str:
+    """Все надписи панели одним текстом — чтобы искать их частью строки."""
+    return "\n".join(button.text for row in markup.inline_keyboard for button in row)
 
 
 # --- чтение счётчика ---
@@ -61,33 +76,36 @@ def test_refill_day_becomes_a_real_date_in_the_future():
     assert bot_module.refill_date("скоро", datetime(2026, 12, 16).date()) is None
 
 
-# --- норма на день: месячного запаса хватает до пополнения ---
+# --- темп коннектов: сколько в день бот тратит сам, и не потраченное не сгорает ---
 
 
-def test_daily_norm_divides_the_stock_by_the_days_left():
-    assert bot_module.connects_per_day(30, 30) == 1  # тридцать коннектов — по одному в день
-    assert bot_module.connects_per_day(30, 15) == 2  # половина месяца прошла — по два
-    assert bot_module.connects_per_day(30, 3) == 10
-    assert bot_module.connects_per_day(1, 20) == 1  # минимум один, иначе последний не потратить
-    assert bot_module.connects_per_day(5, 0) == 5  # сегодня пополнение — всё, что осталось
-    assert bot_module.connects_per_day(0, 20) == 0
-
-
-def test_norm_is_counted_from_the_stock_and_resets_next_day():
-    now = datetime(2026, 12, 16, 14, 0, tzinfo=MSK)
-    assert bot_module.connects_left_today(None, now) is None  # остаток неизвестен — нормы нет
-    stock = {"left": 30, "total": 30, "date": "2027-01-15", "day": "20261216", "used": 0}
-    assert bot_module.connects_left_today(stock, now) == 1
-    stock["used"] = 1
-    assert bot_module.connects_left_today(stock, now) == 0  # на сегодня потратили
-    tomorrow = datetime(2026, 12, 17, 9, 0, tzinfo=MSK)
-    stock["left"] = 29  # коннект ушёл с остатка
-    assert bot_module.connects_left_today(stock, tomorrow) == 1  # завтра норма новая, остаток тот же
-    assert bot_module.connects_left_today(stock | {"used": 0, "left": 30}, tomorrow) == 2  # вчера не тратили
-    older = {"left": 30, "total": 30, "date": "2026-12-31"}  # до пополнения 15 дней
-    assert bot_module.connects_left_today(older, now) == 2
-    assert bot_module.connects_left_today({"left": 0, "total": 30}, now) == 0
-    assert bot_module.connects_left_today({"left": 30}, now) == 1  # даты нет — считаем на месяц
+def test_pace_counts_from_the_refill_day_and_the_quiet_days_carry_over():
+    now = datetime(2026, 12, 23, 14, 0, tzinfo=MSK)
+    assert bot_module.connects_left_today(None, now, 2) is None  # остаток неизвестен — ограничения нет
+    stock = {"left": 30, "total": 30, "date": "2027-01-22", "auto_spent": 0}
+    # в старой записи нет дня начала темпа: берём ту же дату месяцем раньше пополнения — 22 декабря
+    assert bot_module.connects_since(stock, now.date()).isoformat() == "2026-12-22"
+    assert bot_module.connects_since(stock | {"date": "2027-03-31"}, now.date()).isoformat() == "2027-02-28"
+    # второй день: накопилось четыре, но за один день уходит не больше темпа плюс один
+    assert bot_module.connects_left_today(stock, now, 2) == 3
+    stock["auto_spent"] = 2
+    assert bot_module.connects_left_today(stock, now, 2) == 2  # два потратил — осталось два
+    stock["auto_spent"] = 4
+    assert bot_module.connects_left_today(stock, now, 2) == 0  # норма на сегодня выбрана
+    tomorrow = datetime(2026, 12, 24, 9, 0, tzinfo=MSK)
+    assert bot_module.connects_left_today(stock, tomorrow, 2) == 2  # завтра — ещё два
+    # тихие дни не сгорают: с начала цикла ничего не тратил — назавтра можно на один больше темпа
+    quiet = stock | {"since": "2026-12-23", "auto_spent": 0}
+    assert bot_module.connects_left_today(quiet, datetime(2026, 12, 25, 12, tzinfo=MSK), 2) == 3
+    assert bot_module.connects_left_today(stock | {"left": 1, "auto_spent": 2}, now, 2) == 1  # больше остатка
+    assert bot_module.connects_left_today(stock | {"left": 0}, now, 2) == 0
+    assert bot_module.connects_left_today({"left": 30}, now, 2) == 2  # дат нет — темп с сегодня
+    # по одному в день: сегодня один и вчерашний
+    assert bot_module.connects_left_today(stock | {"auto_spent": 0}, now, 1) == 2
+    assert bot_module.connects_until(stock, now, 2) == date(2027, 1, 7)  # тридцать по два — до 7 января
+    assert bot_module.connects_until(stock | {"left": 29}, now, 2) == date(2027, 1, 6)
+    assert bot_module.connects_until({"left": 0}, now, 2) is None
+    assert bot_module.connects_until(None, now, 2) is None
 
 
 # --- серая кнопка на странице заказа ---
@@ -166,7 +184,7 @@ async def test_refresh_reads_the_counter_once_in_a_while_and_tells_once(tmp_path
         assert state["told"] and len(app.bot.sent) == 1
         assert "На Kwork кончились коннекты" in app.bot.sent[0] and "0 из 30" in app.bot.sent[0]
         assert "твоя месячная норма — 30" in app.bot.sent[0]
-        assert "Пополнение — 22 декабря" in app.bot.sent[0] and "не больше 1 в день" in app.bot.sent[0]
+        assert "Пополнение — 22 декабря" in app.bot.sent[0] and "по два в день" in app.bot.sent[0]
         assert_well_formed(app.bot.sent)
 
         assert await app.refresh_connects(OWNER) == state  # свежий остаток перечитывать не нужно
@@ -176,8 +194,11 @@ async def test_refresh_reads_the_counter_once_in_a_while_and_tells_once(tmp_path
 
         back = await app.refresh_connects(OWNER, force=True)  # прошло пополнение
         assert back["left"] == 30 and not back["told"]
+        assert back["since"] == datetime.now(MSK).date().isoformat()  # новый цикл — с сегодня
+        assert back["auto_spent"] == 0
         assert len(app.bot.sent) == 2 and "Коннекты Kwork восстановились" in app.bot.sent[1]
-        assert "30 из 30" in app.bot.sent[1] and "до 1 января" in app.bot.sent[1]
+        assert "30 из 30" in app.bot.sent[1] and "пополнение — 1 января" in app.bot.sent[1]
+        assert "по два в день" in app.bot.sent[1] and "только на безупречные заказы" in app.bot.sent[1]
         assert_well_formed(app.bot.sent)
         assert await app.refresh_connects(OWNER) == back  # только что читали — не читаем
     finally:
@@ -247,33 +268,45 @@ async def test_exhausted_connects_are_an_account_state_not_a_failure(tmp_path, m
         await db.close()
 
 
-async def test_auto_replies_spend_the_monthly_stock_by_the_daily_norm(tmp_path, monkeypatch):
+async def test_auto_replies_spend_the_stock_by_the_daily_pace(tmp_path, monkeypatch):
+    """По умолчанию бот тратит два коннекта в день: два безупречных заказа уходили бы — уходят два,
+    третий приходит карточкой. Отклик человека кнопкой остаток уменьшает, а темп бота не трогает."""
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
         app.registry = exchange()
-        state = await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
-        assert state["refill"] == in_days(30)
-        assert await app.connects_allow(OWNER)
-        assert bot_module.connects_left_today(state, datetime.now(MSK)) == 1
+        monkeypatch.setattr(bot_module, "AUTO_GAP", 0)  # проверяем темп, а не паузу между отправками
+        monkeypatch.setattr(bot_module, "AUTO_JITTER", 0)
+        state = await refilled(app)
+        assert state["refill"] == in_days(31) and await app.connects_allow(OWNER)
+        assert bot_module.connects_left_today(state, datetime.now(MSK), 2) == 2  # день пополнения
         sent = stub_sending(app, monkeypatch)
-        await kept(db, best())  # безупречный заказ: коннект в день уходит только на такой
+        await kept(db, best())  # безупречные заказы: при неспешном темпе коннект уходит только на такой
         await kept(db, best("2"))
+        await kept(db, best("3"))
         app.spawn(app.sender_loop())
         assert await app.auto_act(OWNER, best()) == "auto_replies"
-        await drained(app)
-        assert sent == [(OWNER, "1", REPLY)]
+        assert await app.auto_act(OWNER, best("2")) == "auto_replies"  # по два в день
+        for _ in range(300):
+            if len(sent) == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert [key for _, key, _ in sent] == ["1", "2"]
+        assert await app.auto_act(OWNER, best("3")) is None  # третий — карточкой человеку
         after = await app.connects_of(OWNER)
-        assert after["left"] == 29 and after["used"] == 1  # один коннект ушёл с остатка
+        assert after["left"] == 28 and after["auto_spent"] == 2  # два коннекта ушли с остатка
         assert not await app.connects_allow(OWNER)  # норма на сегодня выбрана
-        assert await app.auto_act(OWNER, best("2")) is None  # второй — карточкой человеку
         assert await app.auto_line(OWNER) == (
-            f"⚡ Авто-отклики: работает · сегодня отправлено 1 из {app.config.auto.max_daily_replies}"
-            " · коннекты 29 из 30, норма на сегодня выбрана"
+            f"⚡ Авто-отклики: работает · сегодня отправлено 2 из {app.config.auto.max_daily_replies}"
+            " · коннекты 28 из 30, норма на сегодня выбрана"
         )
         assert "норма на сегодня выбрана" in await app.connects_note(OWNER)
         tomorrow = datetime.now(MSK) + timedelta(days=1)
-        assert bot_module.connects_left_today(after, tomorrow) == 1  # завтра — снова можно
+        assert bot_module.connects_left_today(after, tomorrow, 2) == 2  # завтра — снова два
+
+        await app.mark_replied(OWNER, "kwork", "77", auto=False)  # человек ответил сам, кнопкой
+        manual = await app.connects_of(OWNER)
+        assert manual["left"] == 27 and manual["auto_spent"] == 2  # свой коннект потратил он, а не бот
     finally:
         await db.close()
 
@@ -284,8 +317,8 @@ async def test_norm_used_up_while_the_order_waited_leaves_it_to_the_person(tmp_p
         app = await owner_app(db, tmp_path)
         item = regular()
         await kept(db, item)
-        state = await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
-        state.update(day=datetime.now(MSK).strftime("%Y%m%d"), used=1)
+        state = await refilled(app)
+        state["auto_spent"] = 2  # оба сегодняшних коннекта бот уже потратил
         await db.kv_set(f"connects:{OWNER}", state)
         await app.auto_send(OWNER, item, "auto_replies")
         assert "норма коннектов на сегодня выбрана" in app.bot.sent[0] and "Откликни сам" in app.bot.sent[0]
@@ -354,8 +387,8 @@ async def test_a_crowded_order_is_not_worth_a_connect(tmp_path):
 
 
 async def test_scarce_connects_go_only_to_an_impeccable_order(tmp_path):
-    """Норма — коннект в день, как у новичка после пополнения: сам уходит только отклик на точное
-    совпадение без толпы конкурентов и с заказчиком, который нанимает. «Молния» — не исключение."""
+    """При неспешном темпе (до двух в день) сам уходит только отклик на точное совпадение без толпы
+    конкурентов и с заказчиком, который нанимает. «Молния» — не исключение; быстрый темп — обычный отбор."""
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path, switches=("auto_replies", "lightning"))
@@ -363,7 +396,7 @@ async def test_scarce_connects_go_only_to_an_impeccable_order(tmp_path):
         assert not await app.connects_tight(OWNER)  # остаток неизвестен — строгого отбора нет
         assert await app.auto_act(OWNER, regular()) == "auto_replies"
         app._queued.clear()
-        await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        await refilled(app)
         assert await app.connects_tight(OWNER)
         module = bot_module
         fit, offers, hired = module.SCARCE_MIN_FIT, module.SCARCE_MAX_OFFERS, module.SCARCE_MIN_HIRED
@@ -389,28 +422,50 @@ async def test_scarce_connects_go_only_to_an_impeccable_order(tmp_path):
         app._queued.clear()
         assert await app.auto_act(OWNER, exact) == "auto_replies"
         app._queued.clear()
-        await app.save_connects(OWNER, Connects(80, 80, in_days(30)))  # норма три в день — отбор обычный
+        app.config.auto.connects_pace = 3  # по три в день — отбор обычный
         assert not await app.connects_tight(OWNER)
         assert await app.auto_act(OWNER, regular("3")) == "auto_replies"
     finally:
         await db.close()
 
 
-async def test_mode_text_explains_the_strict_selection_while_connects_are_scarce(tmp_path):
+async def test_mode_text_explains_the_pace_and_the_strict_selection(tmp_path):
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = await owner_app(db, tmp_path)
+        panel = await app.mode_panel(OWNER)
+        assert "cfg:pace" in callbacks(panel) and "по два в день" in texts(panel)
         text = await app.mode_text(OWNER)
-        assert "Коннектов мало" not in text
+        assert "Отбор строгий" not in text and "Коннекты Kwork" not in text  # остаток ещё не читали
         assert f"у заказа не больше {app.config.auto.max_offers} откликов" in text
         assert "почти без конкурентов отвечает быстро" in text
-        await app.save_connects(OWNER, Connects(30, 30, in_days(30)))
+        state = await refilled(app)
+        until = bot_module.connects_until(state, datetime.now(MSK), 2)
         text = await app.mode_text(OWNER)
-        assert "📉 <b>Коннектов мало — отбор строгий</b>" in text
+        assert "🔌 <b>Коннекты Kwork</b> — 30 из 30" in text and "по два в день" in text
+        assert f"хватит примерно до {until.day}" in text and "Темп меняется кнопкой ниже" in text
+        assert "📉 <b>Отбор строгий</b> (темп не выше 2 в день)" in text
         assert f"⭐ от {bot_module.SCARCE_MIN_FIT}/10" in text and "кнопкой «📤»" in text
         assert_well_formed([text])
-        await app.save_connects(OWNER, Connects(80, 80, in_days(30)))
-        assert "Коннектов мало" not in await app.mode_text(OWNER)
+
+        click = FakeCallback(OWNER, "cfg:pace")  # по кругу: 2 → 3 → 1 → 2
+        await app.cb_auto(click)
+        assert app.config.auto.connects_pace == 3 and "по три в день" in click.answers[0]
+        assert "запаса хватит" in click.answers[0] and "строже" not in click.answers[0]
+        assert not await app.connects_tight(OWNER) and "Отбор строгий" not in await app.mode_text(OWNER)
+        await app.cb_auto(FakeCallback(OWNER, "cfg:pace"))
+        assert app.config.auto.connects_pace == 1 and await app.connects_tight(OWNER)
+        panel = await app.mode_panel(OWNER)
+        assert "по одному в день" in texts(panel)
+        await app.cb_auto(FakeCallback(OWNER, "cfg:pace"))
+        assert app.config.auto.connects_pace == 2
+
+        await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))  # пусто — строгий отбор ни при чём
+        text = await app.mode_text(OWNER)
+        assert "Коннекты Kwork</b> — 0 из 30" in text and "Отбор строгий" not in text
+        click = FakeCallback(OWNER, "cfg:pace")
+        await app.cb_auto(click)
+        assert "запаса хватит" not in click.answers[0] and "по три в день" in click.answers[0]
         await app.save_connects(OWNER, Connects(0, 30, "22 декабря"))  # пусто — строгий отбор ни при чём
         assert "Коннекты Kwork</b> — 0 из 30" in await app.mode_text(OWNER)
         assert "Коннектов мало" not in await app.mode_text(OWNER)

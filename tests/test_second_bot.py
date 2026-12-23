@@ -211,6 +211,7 @@ async def test_paid_bot_gives_users_the_same_automation_and_the_owner_none(tmp_p
             "cfg:auto_jobs",
             "cfg:auto_delivery",
             "cfg:lightning",
+            "cfg:pace",
         ]
         auto = await app.person_auto(5)
         assert not any(getattr(auto, name) for name in bot_module.AUTO_SWITCHES)
@@ -218,11 +219,13 @@ async def test_paid_bot_gives_users_the_same_automation_and_the_owner_none(tmp_p
         await app.cb_mode(FakeCallback(5, "mode:auto"))
         await app.cb_auto(FakeCallback(5, "cfg:auto_replies"))
         await app.cb_auto(FakeCallback(5, "cfg:auto_jobs"))
+        await app.cb_auto(FakeCallback(5, "cfg:pace"))  # темп коннектов — его собственный
         assert await db.kv_get(f"{bot_module.AUTO_KV}:5") == {
             "auto_replies": True,
             "auto_jobs": True,
             "auto_delivery": False,
             "lightning": False,
+            "connects_pace": 3,
         }
         assert app.config.mode == "manual"  # режим всего бота — по-прежнему владельца
         board = main_menu(is_owner=False, paused=False, persona_filled=True, subscription=True)

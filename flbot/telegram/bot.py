@@ -312,11 +312,15 @@ AUTO_NIGHT_HOURLY = 1  # ночью — один в час
 # Отбор под коннекты (просьба владельца 2026-12-21: «оптимальный подбор заказов, чтобы отклики
 # брали»). Аудит 29 откликов декабря: бот отвечал через 3 минуты после публикации, но заказы были
 # из тех, где к вечеру по 76 откликов; открыли 10 писем, заказали ни одного. Без отзывов
-# заказчик достаётся на свежих и немноголюдных заказах, а коннект — один в день — не на любой.
-SCARCE_PER_DAY = 2  # суточная норма коннектов не выше — авто-отклик берёт только безупречные заказы
+# заказчик достаётся на свежих и немноголюдных заказах, а коннект — не на любой заказ.
+# 23.12 владелец спросил, почему не отправляются отклики: при норме «1 в день» из 8–9 годных
+# заказов дня уходил один, а единственный заказ утра 23.12 отсекла ставка найма 48% при пороге 50.
+CONNECTS_PACES = (1, 2, 3)  # темп, который человек выбирает кнопкой: столько коннектов в день тратит бот
+CONNECTS_CARRY = 1  # …а за один день — не больше темпа плюс столько (не потраченное не сгорает)
+SCARCE_PER_DAY = 2  # темп не выше — авто-отклик берёт только безупречные заказы
 SCARCE_MIN_FIT = 8  # …соответствие анкете не ниже
 SCARCE_MAX_OFFERS = 5  # …у заказа ещё столько откликов или меньше
-SCARCE_MIN_HIRED = 50  # …заказчик с опытом нанимает минимум в половине случаев; новичок на бирже — не помеха
+SCARCE_MIN_HIRED = 30  # …заказчик с опытом нанимает минимум в трети случаев; новичок биржи — не помеха
 FAST_OFFERS = 5  # у заказа не больше откликов — авто-отклик не тянет, а уходит быстро, как «Молния»
 # Неудача авто-отправки чаще всего временная — биржа не открылась с сервера с первого раза. 10 декабря
 # 2026 года две такие подряд выключили авто-отклики владельца на три дня: он о выключении не
@@ -686,38 +690,45 @@ def refill_date(text: str, today: date) -> date | None:
     return candidate if candidate >= today else candidate.replace(year=today.year + 1)
 
 
-def connects_per_day(left: int, days: int) -> int:
-    """Норма авто-откликов на день: остаток коннектов, делённый на дни до пополнения, — минимум
-    один и не больше остатка. Нулевой остаток — нулевая норма."""
-    return min(left, max(1, -(-left // max(1, days)))) if left > 0 else 0
-
-
-def connects_norm(state: dict | None, now: datetime) -> int | None:
-    """Суточная норма коннектов этого человека — без вычета потраченного; None — остаток неизвестен
-    (счётчик ещё не читали), и нормы нет."""
-    if not state:
-        return None
+def connects_since(state: dict, today: date) -> date:
+    """С какого дня считается темп коннектов — день пополнения. В сохранённом остатке его нет
+    (запись старая или счётчик прочитан впервые) — берём тот же день месяцем раньше даты пополнения:
+    Kwork пополняет 22 декабря → 22 января. Даты нет — сегодня."""
+    try:
+        return date.fromisoformat(state.get("since") or "")
+    except ValueError:
+        pass
     try:
         refill = date.fromisoformat(state.get("date") or "")
     except ValueError:
-        refill = None
-    days = max(0, (refill - now.date()).days) if refill else 30
-    return connects_per_day(int(state.get("left", 0)), days)
+        return today
+    previous = refill.replace(day=1) - timedelta(days=1)  # последний день месяца до пополнения
+    try:
+        return previous.replace(day=refill.day)
+    except ValueError:
+        return previous
 
 
-def connects_left_today(state: dict | None, now: datetime) -> int | None:
+def connects_until(state: dict, now: datetime, pace: int) -> date | None:
+    """До какой примерно даты хватит остатка при таком темпе; None — остаток неизвестен или пуст."""
+    left = int(state.get("left", 0)) if state else 0
+    return now.date() + timedelta(days=left // pace) if left > 0 and pace > 0 else None
+
+
+def connects_left_today(state: dict | None, now: datetime, pace: int) -> int | None:
     """Сколько коннектов бот может потратить на авто-отклики этого человека сегодня; None — остаток
-    неизвестен (счётчик ещё не читали), и нормы нет.
+    неизвестен (счётчик ещё не читали), и ограничения нет.
 
-    Норма — остаток, делённый на дни до пополнения: тридцать коннектов новичка иначе улетают за
-    три дня, и остаток месяца аккаунт молчит. Не потраченное сегодня не сгорает — завтра норма
-    считается от того же остатка.
+    Темп — pace коннектов в день от дня пополнения, и не потраченное не сгорает: сколько дней
+    прошло, столько дневных порций накопилось, минус потраченное ботом за это время. За один день
+    уходит не больше темпа плюс CONNECTS_CARRY — иначе тихая неделя улетела бы за час.
+    Отклики человека кнопкой в темпе не считаются: он потратил свой коннект, а не бот.
     """
-    norm = connects_norm(state, now)
-    if norm is None:
+    if not state:
         return None
-    used = int(state.get("used", 0)) if state.get("day") == now.strftime("%Y%m%d") else 0
-    return max(0, norm - used)
+    elapsed = max(0, (now.date() - connects_since(state, now.date())).days)
+    spent = int(state.get("auto_spent", 0))
+    return max(0, min(pace * (elapsed + 1) - spent, pace + CONNECTS_CARRY, int(state.get("left", 0))))
 
 
 class BotApp(CabinetMixin):
@@ -1377,12 +1388,15 @@ class BotApp(CabinetMixin):
         return await self.db.kv_get(f"{MODE_KV}:{chat_id}", "manual")
 
     async def person_auto(self, chat_id: int) -> AutoConfig:
-        """Переключатели автоматики этого человека. Пороги и лимиты — общие, из настроек."""
+        """Переключатели автоматики и темп коннектов этого человека. Пороги и лимиты — общие."""
         if self.is_owner(chat_id):
             return self.config.auto
         saved = await self.db.kv_get(f"{AUTO_KV}:{chat_id}", {})
-        switches = {name: bool(saved.get(name)) for name in AUTO_SWITCHES} if isinstance(saved, dict) else {}
-        return self.config.auto.model_validate({**self.config.auto.model_dump(), **switches})
+        saved = saved if isinstance(saved, dict) else {}
+        personal = {name: bool(saved.get(name)) for name in AUTO_SWITCHES}
+        if saved.get("connects_pace") in CONNECTS_PACES:
+            personal["connects_pace"] = saved["connects_pace"]
+        return self.config.auto.model_validate({**self.config.auto.model_dump(), **personal})
 
     async def automation_on(self, chat_id: int) -> bool:
         """Включён ли у этого человека хоть один переключатель автоматики."""
@@ -1395,7 +1409,12 @@ class BotApp(CabinetMixin):
             await self.db.kv_set(AUTO_KV, auto.model_dump())
         else:
             switches = {name: getattr(auto, name) for name in AUTO_SWITCHES}
+            switches["connects_pace"] = auto.connects_pace
             await self.db.kv_set(f"{AUTO_KV}:{chat_id}", switches)
+
+    async def connects_pace(self, chat_id: int) -> int:
+        """Сколькими коннектами в день бот распоряжается сам за этого человека."""
+        return (await self.person_auto(chat_id)).connects_pace
 
     async def auto_sender_on(self, chat_id: int) -> bool:
         """Хочет ли этот человек, чтобы отклики за него отправлял бот («Молния» или «Авто-отклики»)."""
@@ -1447,22 +1466,48 @@ class BotApp(CabinetMixin):
         connects = await self.connects_of(chat_id)
         if connects:
             refill = f", пополнение {connects['refill']}" if connects.get("refill") else ""
+            until = connects_until(connects, datetime.now(MSK), auto.connects_pace)
+            enough = (
+                f" — при таком темпе хватит примерно до {until.day} {MONTHS[until.month - 1]}"
+                if until
+                else ""
+            )
             text += (
                 f"\n\n🔌 <b>Коннекты Kwork</b> — {self.connects_line(connects)}{refill}. Каждое "
-                "предложение стоит один коннект, докупить их нельзя, поэтому бот тратит их по норме: "
-                "остаток, делённый на дни до пополнения, — чтобы хватило на месяц."
+                "предложение стоит один коннект, докупить их нельзя. Бот тратит их сам по "
+                f"{self.pace_words(auto.connects_pace)} в день{enough}. Не потраченное за день не "
+                "сгорает: назавтра можно на один больше. Темп меняется кнопкой ниже."
             )
         # «Мало» — только когда коннекты ещё есть; при пустом остатке выше уже сказано, что отклик не уйдёт
         if connects and int(connects.get("left", 0)) > 0 and await self.connects_tight(chat_id):
             text += (
-                f"\n📉 <b>Коннектов мало — отбор строгий</b>: сам уходит только отклик на безупречный "
-                f"заказ — точное совпадение с анкетой (⭐ от {SCARCE_MIN_FIT}/10), не больше "
-                f"{SCARCE_MAX_OFFERS} предложений у заказа, заказчик с опытом нанимает не реже, чем в "
-                f"половине случаев. Остальные приходят карточками — реши сам кнопкой «📤»."
+                f"\n📉 <b>Отбор строгий</b> (темп не выше {SCARCE_PER_DAY} в день): сам уходит только "
+                f"отклик на безупречный заказ — точное совпадение с анкетой (⭐ от {SCARCE_MIN_FIT}/10), "
+                f"не больше {SCARCE_MAX_OFFERS} предложений у заказа, заказчик с опытом нанимает не "
+                f"реже, чем в трети случаев. Остальные приходят карточками — реши сам кнопкой «📤»."
             )
         if await self.automation_on(chat_id) and not await self.can_send("kwork", chat_id):
             text += "\n\n🌐 Входа на Kwork нет — автоматике неоткуда отправлять: панель «🌐 Биржи»."
         return text
+
+    @staticmethod
+    def pace_words(pace: int) -> str:
+        """«одному» / «два» / «три» — про коннекты в день."""
+        return {1: "одному", 2: "два", 3: "три"}.get(pace, str(pace))
+
+    async def pace_note(self, state: dict | None, chat_id: int) -> str:
+        """Что смена темпа значит для запаса коннектов — одной строкой под кнопкой."""
+        pace = await self.connects_pace(chat_id)
+        if not state or int(state.get("left", 0)) <= 0:
+            return ""
+        until = connects_until(state, datetime.now(MSK), pace)
+        if until is None:
+            return ""
+        days = (until - datetime.now(MSK).date()).days
+        return (
+            f" При темпе {self.pace_words(pace)} в день запаса хватит примерно до "
+            f"{until.day} {MONTHS[until.month - 1]} ({days} дн.)."
+        )
 
     async def cmd_mode(self, message: Message) -> None:
         chat_id = message.chat.id
@@ -1519,6 +1564,9 @@ class BotApp(CabinetMixin):
 
     async def cb_auto(self, callback: CallbackQuery) -> None:
         field = (callback.data or "").split(":", 1)[1]
+        if field == "pace":
+            await self.cb_pace(callback)
+            return
         if field not in AUTO_SWITCHES:
             await callback.answer()
             return
@@ -1551,6 +1599,25 @@ class BotApp(CabinetMixin):
         else:
             text = f"{AUTO_SWITCHES[field]}: выключено"
         await callback.answer(text, show_alert=value)
+
+    async def cb_pace(self, callback: CallbackQuery) -> None:
+        """«🔌 Темп коннектов»: по кругу 1 → 2 → 3 → 1. Сказано, до какой даты хватит запаса и что
+        при медленном темпе отбор строже."""
+        chat_id = callback.from_user.id
+        if not await self.automation_for(chat_id):
+            await callback.answer(NO_AUTOMATION, show_alert=True)
+            return
+        auto = await self.person_auto(chat_id)
+        steps = CONNECTS_PACES
+        auto.connects_pace = steps[(steps.index(auto.connects_pace) + 1) % len(steps)]
+        await self.save_person_auto(chat_id, auto)
+        await self._rerender_mode(callback)
+        pace = auto.connects_pace
+        text = f"Темп коннектов: бот тратит по {self.pace_words(pace)} в день."
+        text += await self.pace_note(await self.connects_of(chat_id), chat_id)
+        if pace <= SCARCE_PER_DAY:
+            text += " При таком темпе бот разбирает заказы строже — берёт только безупречные."
+        await callback.answer(text, show_alert=True)
 
     async def cmd_pause(self, message: Message) -> None:
         chat_id = message.chat.id
@@ -2492,20 +2559,34 @@ class BotApp(CabinetMixin):
     async def connects_allow(self, chat_id: int, now: datetime | None = None) -> bool:
         """Можно ли потратить один коннект этого человека на авто-отклик прямо сейчас.
 
-        Неизвестный остаток не мешает: норма появится, как только бот прочитает счётчик.
+        Неизвестный остаток не мешает: темп заработает, как только бот прочитает счётчик.
         """
-        left = connects_left_today(await self.connects_of(chat_id), now or datetime.now(MSK))
+        state = await self.connects_of(chat_id)
+        left = connects_left_today(state, now or datetime.now(MSK), await self.connects_pace(chat_id))
         return left is None or left > 0
 
     async def connects_tight(self, chat_id: int, now: datetime | None = None) -> bool:
-        """Коннектов у человека в обрез — суточная норма не выше SCARCE_PER_DAY, и она известна.
-        Тогда авто-отклик уходит только на безупречный заказ (scarce_ok); так же в «Молнии»."""
-        norm = connects_norm(await self.connects_of(chat_id), now or datetime.now(MSK))
-        return norm is not None and norm <= SCARCE_PER_DAY
+        """Коннекты в обрез: темп человека не выше SCARCE_PER_DAY, и остаток уже известен. Тогда
+        авто-отклик уходит только на безупречный заказ (scarce_ok); так же в «Молнии»."""
+        pace = await self.connects_pace(chat_id)
+        return pace <= SCARCE_PER_DAY and (await self.connects_of(chat_id)) is not None
 
-    async def save_connects(self, chat_id: int, info: Connects, *, told: bool = False) -> dict:
+    async def save_connects(
+        self, chat_id: int, info: Connects, *, told: bool = False, known: dict | None = None
+    ) -> dict:
+        """Остаток, прочитанный с биржи. known — что знали раньше: счёт потраченного ботом и день
+        начала темпа переносятся, а если остаток вырос — это пополнение, и отсчёт с сегодня."""
         now = datetime.now(MSK)
         refill = refill_date(info.refill, now.date())
+        state_refill = refill.isoformat() if refill else ""
+        since, auto_spent = "", 0
+        if known:
+            # Запас вырос минимум на два — это пополнение; на один счётчик может отставать от только
+            # что ушедшего отклика
+            if info.left >= int(known.get("left", info.left)) + 2:
+                since = now.date().isoformat()  # пополнение: новый цикл
+            else:
+                since, auto_spent = known.get("since") or "", int(known.get("auto_spent", 0))
         state = {
             "left": info.left,
             "total": info.total,
@@ -2513,6 +2594,9 @@ class BotApp(CabinetMixin):
             "date": refill.isoformat() if refill else "",
             "checked": now.isoformat(timespec="seconds"),
             "told": told,  # человек уже знает, что коннекты кончились
+            # день начала темпа: пополнение, а если его не видели — та же дата месяцем раньше
+            "since": since or connects_since({"date": state_refill}, now.date()).isoformat(),
+            "auto_spent": auto_spent,  # сколько потратил бот с начала цикла
         }
         await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
         return state
@@ -2541,11 +2625,9 @@ class BotApp(CabinetMixin):
                 info.total,
                 info.refill or "—",
             )
-            state = await self.save_connects(chat_id, info, told=bool(known and known.get("told")))
-            today = datetime.now(MSK).strftime("%Y%m%d")
-            if known and known.get("day") == today and info.left <= int(known.get("left", info.left)):
-                state["day"], state["used"] = known["day"], int(known.get("used", 0))  # норма та же
-                await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
+            state = await self.save_connects(
+                chat_id, info, told=bool(known and known.get("told")), known=known
+            )
             await self.tell_connects(chat_id, known, state)
             return state
 
@@ -2569,6 +2651,7 @@ class BotApp(CabinetMixin):
     async def tell_connects(self, chat_id: int, before: dict | None, after: dict) -> None:
         """О переменах с коннектами — по одному разу: кончились, вернулись."""
         empty = int(after.get("left", 1)) <= 0
+        pace = await self.connects_pace(chat_id)
         if empty:
             if after.get("told"):
                 return
@@ -2583,9 +2666,9 @@ class BotApp(CabinetMixin):
                 "отклик с твоего аккаунта не уйдёт ни сам, ни кнопкой — это не сбой, авто-отклики не "
                 "выключаются."
                 + (
-                    f"\n\nПополнение —{refill}: с этого дня бот снова отправляет сам и тратит не больше "
-                    f"{connects_per_day(int(after.get('total', 30)), 30)} в день, чтобы запаса хватило "
-                    "до следующего пополнения."
+                    f"\n\nПополнение —{refill}: с этого дня бот снова отправляет сам — по "
+                    f"{self.pace_words(pace)} в день. Хочется быстрее или медленнее — «🎛 Режим», "
+                    "кнопка темпа."
                     if refill
                     else ""
                 ),
@@ -2593,31 +2676,33 @@ class BotApp(CabinetMixin):
         elif before is not None and int(before.get("left", 1)) <= 0:
             after["told"] = False
             await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", after)
-            refill = f" до {after['refill']}" if after.get("refill") else ""
-            norm = connects_norm(after, datetime.now(MSK))
             strict = (
-                "\n\n📉 Коннектов мало, поэтому бот отвечает сам только на безупречные заказы — точное "
+                "\n\n📉 При таком темпе бот отвечает сам только на безупречные заказы — точное "
                 "совпадение с анкетой, почти без конкурентов, заказчик действительно нанимает. Остальные "
                 "приходят карточками."
-                if norm is not None and norm <= SCARCE_PER_DAY
+                if pace <= SCARCE_PER_DAY
                 else ""
             )
+            enough = await self.pace_note(after, chat_id)
+            following = f"\n\nСледующее пополнение — {after['refill']}." if after.get("refill") else ""
             await self.say(
                 chat_id,
                 "🔌 <b>Коннекты Kwork восстановились</b> — "
-                f"{self.connects_line(after)}. Авто-отклики снова уходят сами: не больше "
-                f"{connects_per_day(int(after.get('left', 30)), 30)} в день, чтобы запаса хватило"
-                f"{refill}." + strict,
+                f"{self.connects_line(after)}. Авто-отклики снова уходят сами: по "
+                f"{self.pace_words(pace)} в день, не потраченное за день не сгорает.{enough}"
+                + strict
+                + following,
             )
 
-    async def spend_connect(self, chat_id: int) -> None:
-        """Отклик с аккаунта ушёл — один коннект потрачен: остаток и сегодняшняя норма уменьшаются."""
+    async def spend_connect(self, chat_id: int, *, auto: bool = False) -> None:
+        """Отклик с аккаунта ушёл — один коннект потрачен. Авто-отклик к тому же расходует темп
+        бота на этот цикл; отклик человека кнопкой — нет: он потратил свой коннект, а не бот."""
         state = await self.connects_of(chat_id)
         if not state:
             return
-        today = datetime.now(MSK).strftime("%Y%m%d")
-        used = int(state.get("used", 0)) if state.get("day") == today else 0
-        state.update(day=today, used=used + 1, left=max(0, int(state.get("left", 0)) - 1))
+        state["left"] = max(0, int(state.get("left", 0)) - 1)
+        if auto:
+            state["auto_spent"] = int(state.get("auto_spent", 0)) + 1
         await self.db.kv_set(f"{CONNECTS_KV}:{chat_id}", state)
 
     async def connects_ran_out(self, chat_id: int, item: Processed, sender: str) -> None:
@@ -2657,7 +2742,7 @@ class BotApp(CabinetMixin):
                 f"🔌 Kwork: коннекты исчерпаны ({self.connects_line(state)}{refill}) — отклик с твоего "
                 "аккаунта до пополнения не уйдёт."
             )
-        left = connects_left_today(state, datetime.now(MSK))
+        left = connects_left_today(state, datetime.now(MSK), await self.connects_pace(chat_id))
         if left == 0:
             return (
                 f"🔌 Kwork: коннекты {self.connects_line(state)} · норма на сегодня выбрана — следующий "
@@ -2997,7 +3082,7 @@ class BotApp(CabinetMixin):
                 refill = f", пополнение {connects['refill']}" if connects.get("refill") else ""
                 line = f"⚡ {joined}: ждут коннекты Kwork ({self.connects_line(connects)}{refill})"
             else:
-                left = connects_left_today(connects, datetime.now(MSK))
+                left = connects_left_today(connects, datetime.now(MSK), await self.connects_pace(chat_id))
                 norm = f"сегодня ещё {left}" if left else "норма на сегодня выбрана"
                 line += f" · {stock}, {norm}"
         return line
@@ -4568,7 +4653,7 @@ class BotApp(CabinetMixin):
         await self.db.kv_set(f"{SEND_OK_KV}:{chat_id}", True)  # настоящая отправка с этого аккаунта проверена
         await self.stats.bump("auto" if auto else "sent")
         if platform == "kwork":
-            await self.spend_connect(chat_id)  # каждое предложение с аккаунта стоило один коннект
+            await self.spend_connect(chat_id, auto=auto)  # каждое предложение с аккаунта стоило коннект
 
     async def report_send(self, chat_id: int, order, result: SendResult) -> None:
         """Итог отправки в чат. Биржа не подтвердила — спрашивает человека: у него виднее."""
