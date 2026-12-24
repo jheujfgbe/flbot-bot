@@ -394,6 +394,12 @@ class CabinetMixin:
                 )
             else:
                 text += "\n\nНажми «🛠 Выполнить ТЗ» на карточке ниже."
+            # Как работа дойдёт до денег, человек должен узнать в момент заказа, а не когда работа
+            # уже лежит архивом (24 декабря 2026: «нет пояснения, как сдавать заказ»).
+            text += (
+                "\n\nКак готовая работа дойдёт до оплаты — по шагам: «📦 Как сдать заказ», кнопка под "
+                "работой и в «🎓 Новичку»."
+            )
             await self.say(chat_id, text)
             if order is not None and not started:
                 await self.send_card(chat_id, "kwork", order.external_id, note="Карточка заказа:")
@@ -669,6 +675,7 @@ class CabinetMixin:
         if action == "own":
             self._chat_own[chat_id] = (login, time.time())
             self._tz_mode.pop(chat_id, None)  # дальше текст идёт заказчику, а не в ТЗ
+            self._rework.pop(chat_id, None)  # …и не в правки готовой работы
             self.wizard.pop(chat_id, None)
             await callback.answer()
             await self.say(
@@ -925,8 +932,16 @@ class CabinetMixin:
             chat_id,
             "📦 <b>Работа ушла заказчику в чат Kwork.</b>\n"
             "Чтобы заказ считался сданным, нажми «Сдать работу» в самом заказе на Kwork: деньги "
-            "приходят после приёмки работы заказчиком.",
+            "приходят после приёмки работы заказчиком.\n"
+            "Что дальше — по шагам: «📦 Как сдать заказ» под работой или в «🛠 Работы».",
         )
+
+    async def undeliver(self, chat_id: int, key: str) -> None:
+        """Работу правят («🔧 Доработать»): правленую версию можно снова отправить заказчику кнопкой."""
+        done = await self.delivered_keys(chat_id)
+        if key in done:
+            done.pop(key)
+            await self.db.kv_set(f"{DELIVERED_KV}:{chat_id}", done)
 
     async def maybe_deliver_auto(self, chat_id: int, order: Order, job: dict, folder: Path) -> bool:
         """«Авто-сдача»: работу, принятую проверяющим, отдать заказчику без кнопки — только в «Авто»

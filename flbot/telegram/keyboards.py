@@ -328,14 +328,20 @@ def story_keyboard() -> InlineKeyboardMarkup:
 
 
 def case_keyboard(key: str) -> InlineKeyboardMarkup:
-    """Работа сдана заказчику: записать её в анкету как реальную работу."""
+    """Работа сдана заказчику: записать её в анкету как реальную работу; заказчик попросил
+    правки — доработать; объяснение сдачи — под тем же сообщением."""
+    work = fit_key("deliver:", key)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="➕ В анкету как работу", callback_data=f"pers:add:{fit_key('pers:add:', key)}"
                 )
-            ]
+            ],
+            [
+                InlineKeyboardButton(text="🔧 Доработать", callback_data=f"fix:{work}"),
+                InlineKeyboardButton(text="📦 Как сдать заказ", callback_data=f"how:{work}"),
+            ],
         ]
     )
 
@@ -410,6 +416,7 @@ def start_keyboard(logged: set[str] = frozenset()) -> InlineKeyboardMarkup:
     if line:
         rows.append(line)
     rows.append([InlineKeyboardButton(text="🎓 Другие биржи — куда ещё идти", callback_data="nb:others")])
+    rows.append([InlineKeyboardButton(text="📦 Как сдать заказ — по шагам", callback_data="nb:hand")])
     rows.append(
         [
             InlineKeyboardButton(text="🌐 Вход в боте", callback_data="nb:login"),
@@ -799,10 +806,16 @@ def placed_answer_keyboard(prefix: str, item_id: str) -> InlineKeyboardMarkup:
 
 
 def job_keyboard(key: str, *, finished: bool, deliver: bool = False) -> InlineKeyboardMarkup:
-    """Работа и её файлы. deliver — заказчику известен чат на Kwork: работу можно отправить ему."""
+    """Работа и её файлы. deliver — заказчику известен чат на Kwork: работу можно отправить ему.
+
+    Доработка остаётся и после «Сдано заказчику»: заказчик вправе попросить правки уже после
+    сдачи. «Как сдать заказ» — пояснение по шагам, кнопками шагов можно воспользоваться тут же.
+    """
     key = fit_key("deliver:", key)
     rows = []
-    if not finished:
+    if finished:
+        rows.append([InlineKeyboardButton(text="🔧 Доработать", callback_data=f"fix:{key}")])
+    else:
         rows.append(
             [
                 InlineKeyboardButton(text="🔧 Доработать", callback_data=f"fix:{key}"),
@@ -817,7 +830,31 @@ def job_keyboard(key: str, *, finished: bool, deliver: bool = False) -> InlineKe
                     )
                 ]
             )
-    rows.append([InlineKeyboardButton(text="📁 Архив работы", callback_data=f"zip:{key}")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="📦 Как сдать заказ", callback_data=f"how:{key}"),
+            InlineKeyboardButton(text="📁 Архив работы", callback_data=f"zip:{key}"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rework_keyboard(key: str, *, noted: bool = False) -> InlineKeyboardMarkup:
+    """Панель правок к готовой работе: запустить доработку, очистить список, закрыть."""
+    key = fit_key("fixclear:", key)
+    rows = [[InlineKeyboardButton(text="▶️ Доработать", callback_data=f"fixgo:{key}")]]
+    if noted:
+        rows.append([InlineKeyboardButton(text="🗑 Очистить правки", callback_data=f"fixclear:{key}")])
+    rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data=f"fixcancel:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def handover_keyboard(*, logged: bool) -> InlineKeyboardMarkup:
+    """Экран «📦 Как сдать заказ» у новичка: порядок общий, кнопки шагов — под самой работой."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if not logged:
+        rows.append([InlineKeyboardButton(text="🌐 Вход на Kwork", callback_data="nb:login")])
+    rows.append([InlineKeyboardButton(text="◀️ К новичку", callback_data="nb:start")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

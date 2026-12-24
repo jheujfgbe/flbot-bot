@@ -16,6 +16,7 @@ import uuid
 import zipfile
 from collections import deque
 from dataclasses import dataclass
+from dataclasses import field as list_field  # имя field занято переменными циклов
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +57,7 @@ from flbot.core.assistant import (
 )
 from flbot.core.assistant import Verdict as NicheVerdict
 from flbot.core.filters import FilterEngine, FilterRules, Verdict
+from flbot.core.handover import HandoverFacts, handover_text
 from flbot.core.persona import (
     QUESTIONS,
     Persona,
@@ -217,6 +219,7 @@ from flbot.telegram.keyboards import (
     digest_keyboard,
     filters_keyboard,
     guide_keyboard,
+    handover_keyboard,
     home_keyboard,
     job_keyboard,
     kwork_keyboard,
@@ -234,6 +237,7 @@ from flbot.telegram.keyboards import (
     phone_keyboard,
     placed_answer_keyboard,
     request_access_keyboard,
+    rework_keyboard,
     sample_keyboard,
     sent_answer_keyboard,
     sessions_keyboard,
@@ -588,6 +592,9 @@ JOB_STATE = {
 }
 JOB_RETRY_STEPS = (120, 300, 600, 900, 900)  # паузы перед автоповторами работы, сек
 JOB_RESUME_DELAY = 45  # после перезапуска бота ждущие работы продолжаются через столько секунд
+REWORK_MAX_ITEMS = 15  # правок своими словами в одном списке — дальше человек жмёт «▶️ Доработать»
+REWORK_NOTE_MAX = 2000  # знаков на одну правку: пересланное ТЗ целиком — это уже не правка
+REWORK_MAX_CHARS = TEXT_MAX  # весь список правок: столько же, сколько исполнитель читает из описания
 DOWNLOAD_TIMEOUT = 120  # секунд на скачивание одного файла из Telegram (до 20 МБ)
 INPUT_DIR = "input"  # в папке работы: файлы заказчика, присланные в диалоге
 MEDIA_NAMES = {"фото": "фото.jpg", "видео": "видео.mp4", "аудио": "аудио.mp3", "голосовое": "голосовое.ogg"}
@@ -633,6 +640,17 @@ def media_file(message: Message) -> tuple[str, str, str] | None:
 
 def job_wait_key(key: str) -> str:
     return f"{JOBWAIT_KV}:{key}"
+
+
+@dataclass
+class Rework:
+    """Открытая панель правок: какую готовую работу человек правит своими словами."""
+
+    platform: str
+    external_id: str
+    stamp: float
+    notes: list[str] = list_field(default_factory=list)  # правки своими словами — по одному сообщению
+    files: list[str] = list_field(default_factory=list)  # файлы, присланные с правками (лягут в input/)
 
 
 def esc(text: object) -> str:
@@ -790,6 +808,7 @@ class BotApp(CabinetMixin):
         self._alerted: dict[str, str] = {}  # биржа -> ошибка, о которой владельцу уже рассказали
         # чат → (биржа, id заказа, когда вошёл): чьё ТЗ человек правит, пока не нажал «Готово»
         self._tz_mode: dict[int, tuple[str, str, float]] = {}
+        self._rework: dict[int, Rework] = {}  # чат → панель правок готовой работы, пока не нажал «▶️»
         self._last_order: dict[int, tuple[str, str]] = {}  # чат → заказ, чью карточку открыли последней
         self._story: dict[int, float] = {}  # чат → когда начал рассказ о себе одним сообщением
         self._story_draft: dict[int, Persona] = {}  # чат → анкета из рассказа, ждёт «✅ Всё верно»
@@ -965,7 +984,8 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith("tz:"))(self.cb_tz)
         dp.callback_query(F.data.startswith(("tzdone:", "tzreset:")))(self.cb_tz_done)
         dp.callback_query(F.data == "att")(self.cb_attach)
-        dp.callback_query(F.data.startswith(("fix:", "done:", "zip:")))(self.cb_job)
+        dp.callback_query(F.data.startswith(("fix:", "done:", "zip:", "how:")))(self.cb_job)
+        dp.callback_query(F.data.startswith(("fixgo:", "fixclear:", "fixcancel:")))(self.cb_rework)
         dp.callback_query(F.data.startswith("deliver:"))(self.cb_deliver)
         dp.callback_query(F.data.startswith("chat:"))(self.cb_chat)
         dp.callback_query(F.data.startswith("files:"))(self.cb_files)
@@ -1115,9 +1135,10 @@ class BotApp(CabinetMixin):
             "📝 <b>Анкета</b> — кто ты и что умеешь. Расскажи о себе одним сообщением своими "
             "словами — бот сам разложит рассказ по анкете. Отклики пишутся только по анкете, "
             "без выдуманного опыта.\n"
-            "🛠 <b>Работы</b> — выполнение ТЗ: бот берёт заказ, делает файлы в папке, "
-            "присылает архив. Ты проверяешь — и отправляешь заказчику прямо в чат Kwork кнопкой "
-            "«📤 Отправить заказчику».\n"
+            "🛠 <b>Работы</b> — выполнение ТЗ: бот делает заказ и присылает архив. Что-то не так — "
+            "«🔧 Доработать»: напиши правки своими словами, бот поправит готовое. Как отдать заказ "
+            "заказчику и получить оплату — по шагам: «📦 Как сдать заказ» под работой и в "
+            "«🎓 Новичку».\n"
             "💬 <b>Чаты Kwork</b> — заказчик написал в чате или оформил заказ из твоего отклика — "
             "сообщение приходит сюда с готовым ответом: «📤 Отправить ответ» уносит его в чат на "
             "Kwork (самый первый — со снимком). Свои слова — «✏️ Своими словами».\n"
@@ -1254,6 +1275,9 @@ class BotApp(CabinetMixin):
             return
         if action == "others":
             await self.show_guide(callback, None, others=True)
+            return
+        if action == "hand":  # «📦 Как сдать заказ»: общий порядок от готовой работы до оплаты
+            await self.show_handover_guide(callback)
             return
         if action == "login":  # панель бирж: войти на любую из них
             await callback.answer()
@@ -2183,6 +2207,10 @@ class BotApp(CabinetMixin):
             return
         if self.chat_own_active(chat_id) is not None:  # ждём ответ заказчику в чате Kwork
             await self.take_chat_own(message)
+            return
+        rework = self.rework_active(chat_id)
+        if rework is not None:  # ждём правки к готовой работе своими словами
+            await self.take_rework_text(message, rework)
             return
         entry = self.wizard.get(chat_id)
         if entry is None and self.tz_active(chat_id) is not None:
@@ -3851,6 +3879,7 @@ class BotApp(CabinetMixin):
             await callback.answer("Заказ уже не найден", show_alert=True)
             return
         self.wizard.pop(chat_id, None)  # текст дальше идёт в ТЗ, а не в анкету
+        self._rework.pop(chat_id, None)  # …и не в правки готовой работы
         if self._filter_edit and self._filter_edit[0] == chat_id:
             self._filter_edit = None  # …и не в фильтры: вопрос о фильтре отменается без сохранения
         self._tz_mode[chat_id] = (platform, external_id, time.time())
@@ -3977,6 +4006,9 @@ class BotApp(CabinetMixin):
             if unreadable
             else ""
         )
+        rework = self.rework_active(chat_id)
+        if rework is not None and await self.keep_rework_file(message, rework, name, data, warning):
+            return  # файл прислан в панели правок: он уйдёт исполнителю вместе с правками
         active = self.tz_active(chat_id)
         if active is not None:
             platform, external_id = active
@@ -5868,10 +5900,37 @@ class BotApp(CabinetMixin):
     def _clip(text: str) -> str:
         return text if len(text) <= LOG_MAX_CHARS else "…\n" + text[-LOG_MAX_CHARS:]
 
+    @staticmethod
+    def _short_list(items: list[str], *, per: int, total: int) -> tuple[list[str], int]:
+        """Список строк для одного сообщения Telegram: каждая обрезана до per знаков, все вместе
+        не длиннее total — иначе сообщение не уйдёт, и человек не узнает о готовой работе.
+        Первая строка показывается всегда, пусть и обрезанной. Возвращает показанные строки
+        и сколько осталось за кадром."""
+        shown: list[str] = []
+        spent = 0
+        for item in items:
+            line = item[:per] + ("…" if len(item) > per else "")
+            line = line[:total] + ("…" if len(line) > total else "")
+            if shown and spent + len(line) > total:
+                break
+            shown.append(line)
+            spent += len(line)
+        return shown, len(items) - len(shown)
+
     async def noop_callback(self, callback: CallbackQuery) -> None:
         await callback.answer("Уже отправлено ✅")
 
-    async def _run_job(self, order, folder: Path, requester: int, issues: list[str], auto: bool) -> None:
+    async def _run_job(
+        self,
+        order,
+        folder: Path,
+        requester: int,
+        issues: list[str],
+        auto: bool,
+        notes: list[str] | None = None,
+    ) -> None:
+        """notes — правки своими словами: готовую работу вернул человек («🔧 Доработать»); None —
+        работа по этому заказу идёт впервые."""
         key = f"{order.platform}:{order.external_id}"
         persona = await self.persona(requester)
         started = time.monotonic()
@@ -5880,9 +5939,9 @@ class BotApp(CabinetMixin):
             order, names = await self.prepare_job(order, folder, requester)
             notify = self._job_wait_notifier(order, requester, auto)
             runner = JobRunner(self.pipeline.chain, order, folder, persona.as_text(), notify, files=names)
-            report, review = await runner.execute(issues)
+            report, review = await runner.execute(issues, notes=notes)
         except EngineBusy as exc:
-            await self.job_waits_for_model(order, requester, issues, auto, exc)
+            await self.job_waits_for_model(order, requester, issues, auto, exc, notes=notes)
             return
         except EngineError as exc:
             await self.db.job_upsert(order.platform, order.external_id, status="failed")
@@ -5926,14 +5985,22 @@ class BotApp(CabinetMixin):
             verdict = "сделана без проверки"
         else:
             verdict = "с замечаниями проверяющего"
+        head = f"Работа {verdict}" if notes is None else f"Доработал — работа {verdict}"
         text = (
-            f"{'✅' if accepted else '⚠️'} <b>Работа {verdict}</b> — «{esc(order.title[:70])}»\n"
+            f"{'✅' if accepted else '⚠️'} <b>{head}</b> — «{esc(order.title[:70])}»\n"
             f"⏱ {spent} · кругов {runner.rounds} · действий {runner.steps}\n"
-            f"📋 {esc(review['summary'] or report[:300])}\n\n"
+            + (f"🔧 Правок в списке: {len(notes)}\n" if notes else "")
+            + f"📋 {esc(review['summary'] or report[:300])}\n\n"
             f"🗣 <b>Отчёт исполнителя</b>\n<blockquote>{esc(report[:1200])}</blockquote>"
         )
         if review["issues"]:
-            text += "\n⚠️ <b>Замечания</b>\n" + "\n".join(f"— {esc(issue)}" for issue in review["issues"])
+            # бюджет — по строке после экранирования: сообщение длиннее предела Telegram не уйдёт
+            shown, hidden = self._short_list(
+                [esc(str(issue)) for issue in review["issues"]], per=1200, total=900
+            )
+            text += "\n⚠️ <b>Замечания</b>\n" + "\n".join(f"— {issue}" for issue in shown)
+            if hidden:
+                text += f"\n… и ещё {hidden}."
         # «Авто-сдача»: работу, взятую самой после оформленного заказа, бот может отдать и сама.
         delivered = (
             accepted
@@ -5968,10 +6035,19 @@ class BotApp(CabinetMixin):
 
         return notify
 
-    async def job_waits_for_model(self, order, requester: int, issues: list[str], auto: bool, exc) -> None:
+    async def job_waits_for_model(
+        self,
+        order,
+        requester: int,
+        issues: list[str],
+        auto: bool,
+        exc,
+        notes: list[str] | None = None,
+    ) -> None:
         """Модель молчит дольше, чем работа ждала: работа встаёт в очередь и продолжится сама.
 
-        Запись в kv переживает перезапуск бота: после него ждущие работы поднимаются снова.
+        Запись в kv переживает перезапуск бота: после него ждущие работы поднимаются снова —
+        вместе с правками человека (notes), если это была доработка.
         """
         key = f"{order.platform}:{order.external_id}"
         record = await self.db.kv_get(job_wait_key(key), {})
@@ -5998,6 +6074,7 @@ class BotApp(CabinetMixin):
                 "requester": requester,
                 "auto": auto,
                 "issues": issues,
+                "notes": notes,
                 "tries": tries + 1,
                 "at": time.time() + delay,
             },
@@ -6037,11 +6114,12 @@ class BotApp(CabinetMixin):
             return
         auto = bool(record.get("auto", False))
         issues = record.get("issues", job["review"].get("issues") or [])
+        notes = record.get("notes")  # доработка с правками человека переживает и ожидание, и перезапуск
         await self.db.job_upsert(platform, external_id, status="running")
         if announce:
             for chat_id in await self.job_audience(requester, auto):
                 await self.say(chat_id, "▶️ Продолжаю работу: «" + esc(order.title[:70]) + "»")
-        self.spawn(self._run_job(order, Path(job["folder"]), requester, issues, auto))
+        self.spawn(self._run_job(order, Path(job["folder"]), requester, issues, auto, notes=notes))
 
     async def resume_waiting_jobs(self) -> None:
         """После перезапуска вернуть в очередь работы, которые ждали модель, — и работы, прерванные
@@ -6072,20 +6150,25 @@ class BotApp(CabinetMixin):
             self.spawn(self._retry_job_later(key, JOB_RESUME_DELAY))
 
     async def job_footer(self, chat_id: int, key: str, *, delivered: bool) -> str:
-        """Чем заканчивается сообщение о готовой работе: что делать с файлами."""
+        """Чем заканчивается сообщение о готовой работе: что делать с файлами и куда идти дальше.
+
+        Коротко — здесь, по шагам — «📦 Как сдать заказ» кнопкой под этим же сообщением.
+        """
+        fix = "Что-то не так — «🔧 Доработать»: напишешь правки своими словами."
         if delivered:
             return (
                 "\n\n📦 Работа уже ушла заказчику в чат Kwork. Чтобы заказ считался сданным, нажми "
-                "«Сдать работу» в самом заказе на Kwork."
+                f"«Сдать работу» в самом заказе на Kwork. {fix}"
             )
         if await self.deliverable(chat_id, key):
             return (
                 "\n\n📁 Файлы — в архиве ниже. Проверь их и отправь заказчику кнопкой «📤 Отправить "
-                "заказчику в чат Kwork» — или сдай через заказ на Kwork и нажми «✅ Сдано заказчику»."
+                "заказчику в чат Kwork» — или сдай через заказ на Kwork и нажми «✅ Сдано заказчику». "
+                f"{fix}"
             )
         return (
             "\n\n📁 Файлы — в архиве ниже. Проверь их, затем отправь заказчику на бирже и нажми "
-            "«✅ Сдано заказчику»."
+            f"«✅ Сдано заказчику». {fix}"
         )
 
     async def announce_job(
@@ -6167,19 +6250,289 @@ class BotApp(CabinetMixin):
                     log.warning("не обновилось сообщение о сдаче", exc_info=True)
             await callback.answer("Отмечено сданным")
             return
-        # fix: ещё круг агента с замечаниями проверяющего
+        if action == "how":
+            await callback.answer()
+            await self.show_handover(chat_id, f"{platform}:{external_id}")
+            return
+        # fix: панель правок своими словами — работа запустится кнопкой «▶️ Доработать»
         if job["status"] == "running":
+            await callback.answer("Этот заказ уже в работе", show_alert=True)
+            return
+        if job["status"] == "waiting":
+            await callback.answer(
+                "Эта работа ещё делается — дождись результата, потом доработаю", show_alert=True
+            )
+            return
+        if folder is None:
+            await callback.answer("Папка работы не найдена", show_alert=True)
+            return
+        await self.open_rework(callback, job, order)
+
+    # --- доработка готовой работы: правки своими словами ---
+
+    def rework_active(self, chat_id: int) -> Rework | None:
+        """Работа, чью панель правок человек держит открытой; None — панели нет или она погасла."""
+        entry = self._rework.get(chat_id)
+        if entry is None:
+            return None
+        if time.time() - entry.stamp > EDIT_TTL_SEC:
+            self._rework.pop(chat_id, None)
+            return None
+        return entry
+
+    async def open_rework(self, callback: CallbackQuery, job: dict, order) -> None:
+        """«🔧 Доработать»: панель правок — что изменить, своими словами и файлами. Работа не
+        запускается, пока человек не нажмёт «▶️ Доработать»; до этого модель не тратится."""
+        chat_id = callback.from_user.id
+        key = (order.platform, order.external_id)
+        self.wizard.pop(chat_id, None)  # текст дальше идёт в правки, а не в анкету
+        self._tz_mode.pop(chat_id, None)  # …и не в ТЗ
+        self._chat_own.pop(chat_id, None)  # …и не заказчику в чат
+        self._naming.pop(chat_id, None)
+        if self._filter_edit and self._filter_edit[0] == chat_id:
+            self._filter_edit = None  # …и не в фильтры: вопрос о фильтре отменяется без сохранения
+        entry = Rework(*key, time.time())
+        self._rework[chat_id] = entry
+        self._last_order[chat_id] = key
+        added, failed = await self.attach_held(chat_id, order)
+        entry.files.extend(added)  # файлы, присланные заранее, — уйдут исполнителю с правками
+        extra = ""
+        if added:
+            extra += "\n\n📎 Файлы из ожидания добавил к правкам: " + esc(", ".join(added[:8]))
+        if failed:
+            extra += "\n" + "\n".join(f"❌ {esc(failure)}" for failure in failed)
+        await callback.answer()
+        await self.answer_to(chat_id, callback.message)(
+            await self.rework_panel(entry, chat_id) + extra,
+            reply_markup=rework_keyboard(f"{order.platform}:{order.external_id}", noted=False),
+        )
+
+    async def rework_panel(self, entry: Rework, chat_id: int) -> str:
+        """Панель правок: состояние работы, замечания проверяющего и что человек уже прислал."""
+        job = await self.db.job_get(entry.platform, entry.external_id)
+        order = await self.db.get_order(entry.platform, entry.external_id)
+        title = order.title if order else entry.external_id
+        # бюджеты — по строкам после экранирования: панель должна остаться в пределах одного сообщения
+        issues, hidden_issues = self._short_list(
+            [
+                esc(str(issue)[:240]) + ("…" if len(str(issue)) > 240 else "")
+                for issue in ((job or {}).get("review") or {}).get("issues") or []
+            ],
+            per=1500,
+            total=700,
+        )
+        shown, hidden = self._short_list(
+            [esc(note[:300]) + ("…" if len(note) > 300 else "") for note in entry.notes],
+            per=1801,
+            total=2000,
+        )
+        lines = [f"🔧 <b>Доработка</b> — «{esc(title[:70])}»"]
+        if job:
+            lines.append(f"Работа: {JOB_STATE.get(job['status'], job['status'])}.")
+        if issues:
+            lines += [
+                "",
+                "⚠️ <b>Замечания проверяющего</b> — исправлю вместе с твоими правками:",
+                *[f"— {issue}" for issue in issues],
+                *(["… и ещё замечания дальше — все уйдут исполнителю."] if hidden_issues else []),
+            ]
+        lines += [
+            "",
+            (
+                f"📝 <b>Твои правки</b> — {len(entry.notes)}:"
+                if entry.notes
+                else "📝 <b>Твои правки</b> — пока пусто."
+            ),
+            *[f"{number}. {note}" for number, note in enumerate(shown, start=1)],
+            *(
+                [f"… и ещё {hidden}: все уйдут исполнителю целиком — «▶️ Доработать»."]
+                if hidden
+                else []
+            ),
+        ]
+        if entry.files:
+            lines.append("📎 Файлы с правками: " + esc(", ".join(name[:40] for name in entry.files)))
+        lines += [
+            "",
+            "Напиши, что изменить, — своими словами. Можно несколькими сообщениями: каждое добавится "
+            "в список. Правки заказчика — перешли его сообщение сюда. Файлы (исходники, макет, новый "
+            "текст) — тоже сюда.",
+            "Когда всё собрал — «▶️ Доработать». Бот поправит готовую работу в той же папке, не начиная "
+            "с нуля; прежняя версия останется у тебя в чате архивом.",
+        ]
+        if not entry.notes:
+            lines.append(
+                "Можно ничего не писать — тогда исправлю только замечания проверяющего."
+                if issues
+                else "Можно ничего не писать — тогда пройдусь по ТЗ ещё раз и усилю слабые места."
+            )
+        return "\n".join(lines)
+
+    async def keep_rework_file(
+        self, message: Message, entry: Rework, name: str, data: bytes, warning: str
+    ) -> bool:
+        """Файл, присланный в панели правок: к заказу этого человека, исполнителю уйдёт в input/.
+
+        False — заказ уже не найден (панель закрыта): файл пойдёт в ожидание, как любой другой.
+        """
+        chat_id = message.from_user.id
+        if await self.db.get_order(entry.platform, entry.external_id) is None:
+            self._rework.pop(chat_id, None)
+            return False
+        try:
+            saved = await self.tz.add_file(chat_id, entry.platform, entry.external_id, name, data)
+        except TzFull as exc:
+            await message.answer(f"❌ {esc(exc)}")
+            return True
+        entry.files.append(saved)
+        entry.stamp = time.time()
+        await message.answer(
+            await self.rework_panel(entry, chat_id) + warning,
+            reply_markup=rework_keyboard(f"{entry.platform}:{entry.external_id}", noted=bool(entry.notes)),
+        )
+        return True
+
+    async def take_rework_text(self, message: Message, entry: Rework) -> None:
+        """Сообщение в панели правок — ещё одна правка к готовой работе."""
+        chat_id = message.chat.id
+        text = (message.text or "").strip()
+        if text == "/cancel" or text.lower() == BTN_CANCEL:
+            self._rework.pop(chat_id, None)
+            await message.answer(
+                "Панель правок закрыл — ничего не запускал.", reply_markup=self.menu(chat_id)
+            )
+            return
+        text = text[:REWORK_NOTE_MAX]
+        if not text:
+            await message.answer("Правка пустая — напиши, что изменить, или нажми «▶️ Доработать».")
+            return
+        if (
+            len(entry.notes) >= REWORK_MAX_ITEMS
+            or sum(len(note) for note in entry.notes) + len(text) > REWORK_MAX_CHARS
+        ):
+            await message.answer(
+                "Правок уже много — нажми «▶️ Доработать», остальное пришлёшь следующим кругом.\n"
+                "Начать список заново — «🗑 Очистить правки»."
+            )
+            return
+        entry.notes.append(text)
+        entry.stamp = time.time()
+        await message.answer(
+            await self.rework_panel(entry, chat_id),
+            reply_markup=rework_keyboard(f"{entry.platform}:{entry.external_id}", noted=True),
+        )
+
+    async def cb_rework(self, callback: CallbackQuery) -> None:
+        """Кнопки панели правок: «▶️ Доработать» — запустить, «🗑» — очистить список, «❌» — закрыть."""
+        action, platform, external_id = (callback.data or "").split(":", 2)
+        chat_id = callback.from_user.id
+        entry = self._rework.get(chat_id)
+        if entry is None or (entry.platform, entry.external_id) != (platform, external_id):
+            await callback.answer(
+                "Панель правок уже закрыта — нажми «🔧 Доработать» ещё раз", show_alert=True
+            )
+            return
+        entry.stamp = time.time()
+        answer = self.answer_to(chat_id, callback.message)
+        if action == "fixcancel":
+            self._rework.pop(chat_id, None)
+            await callback.answer("Закрыл — ничего не запускал")
+            await answer("Закрыл панель правок — работа не запускалась.", reply_markup=self.menu(chat_id))
+            return
+        job = await self.db.job_get(platform, external_id)
+        order = await self.db.get_order(platform, external_id)
+        if job is None or order is None:
+            self._rework.pop(chat_id, None)
+            await callback.answer("Работа не найдена", show_alert=True)
+            return
+        key = f"{platform}:{external_id}"
+        if action == "fixclear":
+            entry.notes.clear()
+            await callback.answer("Список правок очистил")
+            await answer(
+                await self.rework_panel(entry, chat_id),
+                reply_markup=rework_keyboard(key, noted=False),
+            )
+            return
+        if job["status"] in {"running", "waiting"}:
             await callback.answer("Этот заказ уже в работе", show_alert=True)
             return
         if await self.db.job_count("running") >= self.config.auto.max_jobs:
             await callback.answer("Слоты работ заняты — подожди", show_alert=True)
             return
-        if folder is None:
+        if not job["folder"]:
             await callback.answer("Папка работы не найдена", show_alert=True)
             return
+        notes = list(entry.notes)
+        if entry.files:
+            notes.append(
+                "Вместе с правками прислали файлы — они лежат в input/, используй их: "
+                + ", ".join(entry.files)
+            )
+        issues = [str(issue) for issue in job["review"].get("issues") or []]
+        self._rework.pop(chat_id, None)
+        for whom in await self.job_audience(chat_id, False):
+            await self.undeliver(whom, key)  # правленую версию можно снова отправить заказчику
         await self.db.job_upsert(platform, external_id, status="running")
         await callback.answer("Дорабатываю…")
-        self.spawn(self._run_job(order, folder, chat_id, job["review"].get("issues") or [], auto=False))
+        await answer(
+            f"🔧 Доработываю: «{esc(order.title[:70])}» · правок: {len(entry.notes)}"
+            + (" · и замечания проверяющего" if issues else "")
+            + "\n⏳ Обычно несколько минут — правленая версия придёт архивом. Прежняя останется у тебя "
+            "в чате выше."
+        )
+        self.spawn(
+            self._run_job(order, Path(job["folder"]), chat_id, issues, auto=False, notes=notes)
+        )
+
+    # --- как сдать заказ: пояснение по шагам ---
+
+    async def handover_facts(self, chat_id: int, key: str) -> HandoverFacts:
+        """Где стоит эта работа и что этому человеку доступно — для пояснения по шагам."""
+        job = await self.db.job_get(*key.split(":", 1))
+        login = await self.can_send("kwork", chat_id)
+        return HandoverFacts(
+            status=job["status"] if job else "",
+            login=login,
+            # кнопка отправки зовёт на панель входа, если входа нет: в пояснении — сразу честно
+            can_deliver=login and await self.deliverable(chat_id, key),
+            delivered=key in await self.delivered_keys(chat_id),
+            automation=await self.automation_for(chat_id),
+        )
+
+    async def show_handover(self, chat_id: int, key: str) -> None:
+        """«📦 Как сдать заказ» к конкретной работе: шаги по её состоянию. Новым сообщением — отчёт
+        о работе, под которым нажата кнопка, остаётся на месте."""
+        job = await self.db.job_get(*key.split(":", 1))
+        order = await self.db.get_order(*key.split(":", 1))
+        facts = await self.handover_facts(chat_id, key)
+        await self.say(
+            chat_id,
+            handover_text(
+                facts,
+                title=order.title if order else "",
+                state=JOB_STATE.get(job["status"], job["status"]) if job else "",
+            ),
+            reply_markup=job_keyboard(key, finished=facts.status == "done", deliver=facts.can_deliver),
+        )
+
+    async def show_handover_guide(self, callback: CallbackQuery) -> None:
+        """«📦 Как сдать заказ» без конкретной работы (у новичка): общий порядок — в то же сообщение."""
+        chat_id = callback.from_user.id
+        facts = await self.newbie_facts(chat_id)
+        text = handover_text(
+            HandoverFacts(login=facts.sendable, automation=await self.automation_for(chat_id))
+        )
+        markup = handover_keyboard(logged=facts.sendable)
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(text, reply_markup=markup)
+                await callback.answer()
+                return
+            except Exception:  # noqa: BLE001 — сообщение могло быть удалено
+                log.warning("не обновился экран «Как сдать заказ»", exc_info=True)
+        await callback.answer()
+        await self.answer_to(chat_id, callback.message)(text, reply_markup=markup)
 
     # --- запуск ---
 

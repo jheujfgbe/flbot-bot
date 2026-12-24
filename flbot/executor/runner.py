@@ -75,14 +75,44 @@ def files_note(files: list[str] | tuple[str, ...]) -> list[str]:
     ]
 
 
-def brief_text(
-    order: Order,
-    persona_text: str = "",
-    issues: list[str] | None = None,
-    files: list[str] | tuple[str, ...] = (),
-) -> str:
-    """Задание агенту: ТЗ заказа, файлы заказчика и, если работу вернули, замечания проверяющего."""
-    parts = [
+# Доработка готовой работы. Живые пробы 24.12.2026 на бесплатной модели показали: прочитав сначала
+# исходное ТЗ, и агент, и проверяющий считали ТЗ главным — агент «исправлял» готовую работу назад к
+# нему, а проверяющий браковал верно доработанную за отступление от ТЗ. Поэтому при доработке правки
+# стоят первыми и в системной инструкции, и в задании, а ТЗ уходит в справку.
+REWORK_HEAD = (
+    "ДОРАБОТКА ГОТОВОЙ РАБОТЫ. Работа по этому заказу уже сделана и лежит в папке. Задача на этот "
+    "раз — внести перечисленные ниже правки в готовые файлы. Сначала посмотри, что уже сделано "
+    "(list_files, read_file), затем правь эти файлы. Чего правки не касаются, оставь как есть: не "
+    "переделывай и не начинай заново."
+)
+NOTES_HEAD = "ПРАВКИ (главнее текста ТЗ: правка противоречит ТЗ — делай по правке):"
+REFERENCE_HEAD = "===== ТЗ ЗАКАЗА — справка: что за работа ====="
+AGENT_REWORK_RULE = (
+    "Это доработка готовой работы: задание на этот раз — правки человека из сообщения. Они главнее "
+    "ТЗ: правка противоречит тексту ТЗ — делай по правке. Готовое не переписывай заново."
+)
+REVIEW_REWORK_RULE = (
+    "Работа дорабатывалась по правкам человека. Правки главнее ТЗ: если правка противоречит ТЗ, "
+    "правильно то, что сделано по правке — такого отступления от ТЗ в issues не выноси."
+)
+REVIEW_REWORK_HEAD = (
+    "ПРОВЕРКА ПОСЛЕ ДОРАБОТКИ. Работу уже делали, и её вернули с правками. Исполнитель внёс правки "
+    "в готовые файлы."
+)
+REVIEW_TASK = (
+    "Что проверить: (1) каждая правка выполнена — не выполненную верни в issues своими словами; "
+    "(2) чего правки не касаются, то не сломано — остальные пункты ТЗ по-прежнему выполнены."
+)
+NOTES_VAGUE = (
+    "Конкретных правок нет: пройди по ТЗ ещё раз, проверь, что всё работает, и усиль слабые места."
+)
+VAGUE_HEAD = "РАБОТУ УЖЕ ДЕЛАЛИ И ЕЁ ВЕРНУЛИ. В папке лежит готовая версия — не начинай с нуля."
+ISSUES_HEAD = "ЗАМЕЧАНИЯ ПРОВЕРЯЮЩЕГО. Исправь и пересдай:"
+
+
+def _task_block(order: Order, files: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """ТЗ заказа и файлы заказчика — как их видит человек, заказавший работу."""
+    return [
         "ТЗ ЗАКАЗА",
         f"Заголовок: {order.title}",
         f"Бюджет: {order.budget_text}",
@@ -93,12 +123,36 @@ def brief_text(
         order.description[:6000] or "(описания нет — работай по заголовку)",
         *files_note(files),
     ]
+
+
+def _notes_block(notes: list[str]) -> list[str]:
+    """Правки — вперёд, а исходное ТЗ за ними остаётся справкой."""
+    return [REWORK_HEAD, "", NOTES_HEAD, *[f"— {note}" for note in notes], "", REFERENCE_HEAD]
+
+
+def brief_text(
+    order: Order,
+    persona_text: str = "",
+    issues: list[str] | None = None,
+    files: list[str] | tuple[str, ...] = (),
+    notes: list[str] | None = None,
+) -> str:
+    """Задание агенту: ТЗ заказа, файлы заказчика и, если работу вернули, замечания проверяющего.
+
+    notes — правки своими словами от человека, который заказывал работу (доработка готового):
+    тогда они стоят первыми, а ТЗ уходит в справку. Пустой список — человек нажал «Доработать»,
+    ничего не написав: тогда агенту уходит NOTES_VAGUE, а ТЗ остаётся заданием.
+    """
+    task = _task_block(order, files)
+    parts = [*_notes_block(notes), *task] if notes else task
     if persona_text and persona_text != "(анкета не заполнена)":
         parts += ["", "От чьего имени выполняется работа:", persona_text[:600]]
+    if notes == []:
+        parts += ["", VAGUE_HEAD, NOTES_VAGUE]
     if issues:
         parts += [
             "",
-            "РАБОТУ ВЕРНУЛИ. Исправь и пересдай:",
+            ISSUES_HEAD,
             *[f"— {issue}" for issue in issues],
         ]
     return "\n".join(parts)
@@ -281,10 +335,13 @@ class JobRunner:
                 waited += nap
                 self.waited += nap
 
-    async def _agent_round(self, issues: list[str] | None = None) -> str:
+    async def _agent_round(self, issues: list[str] | None = None, notes: list[str] | None = None) -> str:
         messages: list[dict] = [
-            {"role": "system", "content": AGENT_SYSTEM},
-            {"role": "user", "content": brief_text(self.order, self.persona_text, issues, self.files)},
+            {"role": "system", "content": AGENT_SYSTEM + (f"\n\n{AGENT_REWORK_RULE}" if notes else "")},
+            {
+                "role": "user",
+                "content": brief_text(self.order, self.persona_text, issues, self.files, notes),
+            },
         ]
         spent = 0.0  # секунд чистой работы: ожидание перегруженной модели не считается
         for _ in range(MAX_STEPS):
@@ -304,24 +361,50 @@ class JobRunner:
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result[:8000]})
         return "ОСТАНОВЛЕН: достигнут лимит шагов, работа не завершена"
 
-    async def review(self, report: str) -> dict:
+    async def review(self, report: str, notes: list[str] | None = None) -> dict:
         listing = self.tools.list_files()
-        ask = (
-            f"{brief_text(self.order, files=self.files)}\n\nФАЙЛЫ В ПАПКЕ:\n{listing}"
-            f"\n\nОТЧЁТ ИСПОЛНИТЕЛЯ:\n{report[:4000]}"
-        )
+        system = REVIEW_SYSTEM
+        ask = brief_text(self.order, files=self.files)
+        if notes:
+            # Проверяющему — те же правки и та же иерархия, что агенту: в системной инструкции и
+            # первыми в вопросе. Одной строкой в конце вопроса он пренебрегал (живая проба 24.12.2026).
+            system += f"\n\n{REVIEW_REWORK_RULE}"
+            ask = "\n".join(
+                [
+                    REVIEW_REWORK_HEAD,
+                    "",
+                    NOTES_HEAD,
+                    *[f"— {note}" for note in notes],
+                    "",
+                    REFERENCE_HEAD,
+                    *_task_block(self.order, self.files),
+                    "",
+                    REVIEW_TASK,
+                ]
+            )
+        ask += f"\n\nФАЙЛЫ В ПАПКЕ:\n{listing}\n\nОТЧЁТ ИСПОЛНИТЕЛЯ:\n{report[:4000]}"
         for attempt in range(REVIEW_TRIES):
-            answer = await self._endure(lambda prompt=ask: self.chain.complete(REVIEW_SYSTEM, prompt))
+            answer = await self._endure(
+                lambda prompt=ask, instructions=system: self.chain.complete(instructions, prompt)
+            )
             try:
                 return parse_review(answer)
             except ValueError:
                 if attempt + 1 >= REVIEW_TRIES:
                     raise ReviewUnparsed(answer[:200]) from None
-                ask += REVIEW_AGAIN  # не по формату — переспросить строже, работа уже сделана
+                ask += REVIEW_AGAIN  # не по формату — переспросить строже, работа уже сделена
         raise ReviewUnparsed  # недостижимо: цикл либо вернул, либо поднял
 
-    async def execute(self, issues: list[str] | None = None, max_rounds: int = 2) -> tuple[str, dict]:
+    async def execute(
+        self,
+        issues: list[str] | None = None,
+        max_rounds: int = 2,
+        notes: list[str] | None = None,
+    ) -> tuple[str, dict]:
         """Работа + проверка; при замечаниях ещё круг. Возвращает отчёт и вердикт.
+
+        notes — правки своими словами: работу уже делали и вернул человек. Правки держатся
+        перед агентом и проверяющим каждый круг — разговор с моделью круг не переживает.
 
         Проверка не состоялась (модель дважды ответила не по формату) — работа не теряется:
         вердикт «не проверено», человек смотрит сам; автоматически такое не отдаётся.
@@ -331,9 +414,9 @@ class JobRunner:
         outstanding = issues or []
         for _ in range(max_rounds):
             self.rounds += 1
-            report = await self._agent_round(outstanding)
+            report = await self._agent_round(outstanding, notes)
             try:
-                review = await self.review(report)
+                review = await self.review(report, notes)
             except ReviewUnparsed:
                 return report, {"ok": False, "summary": REVIEW_UNPARSED, "issues": []}
             if review["ok"] or not review["issues"]:

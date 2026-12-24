@@ -24,7 +24,7 @@ from flbot.platforms.browser import SendResult
 from flbot.telegram import bot as bot_module
 from flbot.telegram import cabinet
 from flbot.telegram.access import APPROVED, USERS_KEY, subscription_end
-from flbot.telegram.keyboards import job_keyboard
+from flbot.telegram.keyboards import case_keyboard, job_keyboard
 from tests.test_bot_parts import PERSONA, _order
 from tests.test_sessions_transfer import FakeCallback, make_app
 from tests.test_user_drafts import MINE, OWNER, USER, approve
@@ -770,6 +770,7 @@ async def test_approved_order_is_announced_with_its_card(tmp_path, monkeypatch):
         assert "🎉 <b>Заказчик оформил заказ</b> из твоего отклика — «Сделать парсер товаров»" in said(app)
         assert "💰 5 000 ₽ · 🕐 3 дн." in said(app) and "📎 Файлов заказчика в заказе: 1" in said(app)
         assert "Нажми «🛠 Выполнить ТЗ»" in said(app) and "Карточка заказа:" in app.bot.sent[-1][1]
+        assert "«📦 Как сдать заказ», кнопка под работой и в «🎓 Новичку»" in said(app)  # что дальше — сразу
         assert "run:kwork:5" in callbacks(app.bot.markups[-1])
         assert (await app.offer_records(OWNER))["5"]["login"] == "customer_one"
         assert await app.customer_login(OWNER, await db.get_order("kwork", "5")) == "customer_one"
@@ -1317,15 +1318,23 @@ async def test_finished_work_message_says_how_to_hand_it_over(tmp_path, monkeypa
         assert "отправь заказчику кнопкой «📤 Отправить заказчику в чат Kwork»" in footer
         assert "уже ушла заказчику в чат Kwork" in await app.job_footer(OWNER, "kwork:1", delivered=True)
         plain = await app.job_footer(USER, "kwork:1", delivered=False)
-        assert plain.endswith("отправь заказчику на бирже и нажми «✅ Сдано заказчику».")  # чужая работа
-        # кнопка «📦» появляется только на законченной и ещё не отданной работе
+        assert "отправь заказчику на бирже и нажми «✅ Сдано заказчику»" in plain  # чужая работа
+        # под каждой законченной работой — как её поправить своими словами
+        for whom, delivered in ((OWNER, False), (OWNER, True), (USER, False)):
+            assert "«🔧 Доработать»: напишешь правки своими словами" in await app.job_footer(
+                whom, "kwork:1", delivered=delivered
+            )
+        # кнопка «📤» появляется только на законченной и ещё не отданной работе
         assert (
             job_keyboard("kwork:1", finished=False, deliver=True).inline_keyboard[1][0].text.startswith("📤")
         )
-        assert (
-            job_keyboard("kwork:1", finished=True, deliver=True).inline_keyboard[0][0].callback_data
-            == "zip:kwork:1"
-        )
+        fresh = job_keyboard("kwork:1", finished=False, deliver=True)
+        assert "how:kwork:1" in callbacks(fresh) and "fix:kwork:1" in callbacks(fresh)
+        # сданная работа: доработка остаётся (заказчик может попросить правки), отправки нет
+        handed = job_keyboard("kwork:1", finished=True, deliver=True)
+        assert "fix:kwork:1" in callbacks(handed) and "how:kwork:1" in callbacks(handed)
+        assert not any(data.startswith("deliver:") or data.startswith("done:") for data in callbacks(handed))
+        assert "fix:kwork:1" in callbacks(case_keyboard("kwork:1"))
     finally:
         await db.close()
 
