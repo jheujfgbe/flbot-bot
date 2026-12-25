@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -287,10 +286,10 @@ async def test_auto_replies_spend_the_stock_by_the_daily_pace(tmp_path, monkeypa
         app.spawn(app.sender_loop())
         assert await app.auto_act(OWNER, best()) == "auto_replies"
         assert await app.auto_act(OWNER, best("2")) == "auto_replies"  # по два в день
-        for _ in range(300):
-            if len(sent) == 2:
-                break
-            await asyncio.sleep(0.02)
+        # Ждать не двух отправок, а пустой очереди: коннект списывается после отправки, и очередь,
+        # брошенная на половине пути, изредка оставляла третий отклик возможным — а закрытая база
+        # под ещё работающим отправителем падала «no active connection» (сбои 25.12.2026).
+        await drained(app)
         assert [key for _, key, _ in sent] == ["1", "2"]
         assert await app.auto_act(OWNER, best("3")) is None  # третий — карточкой человеку
         after = await app.connects_of(OWNER)
