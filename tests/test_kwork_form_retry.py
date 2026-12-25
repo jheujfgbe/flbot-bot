@@ -1,0 +1,240 @@
+"""Форма кворка не дождалась ответа Kwork (25 декабря 2026: с сервера «Форма заполнялась с ошибкой:
+TimeoutError», и одиннадцать кворков владельца остались ждать). Теперь шаг назван по имени, ожидания
+длиннее, а второй заход ставит кворк одним пакетом: кворк на бирже важнее трёх пакетов."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from flbot.market import publisher as pub
+from flbot.market.drafts import KworkDraft
+
+HOW = {"n": 0}
+NO_SESSIONS = SimpleNamespace(remember=lambda *args: None)  # файл сессии в тесте не нужен
+
+
+class Page:
+    """Страница формы: «Готово» на ней есть, после нажатия Kwork уходит со страницы создания."""
+
+    url = "https://kwork.ru/new"
+
+    def __init__(self) -> None:
+        self.shots: list[str] = []
+        page = self
+
+        class Locator:
+            def __init__(self, selector: str) -> None:
+                self.selector = selector
+
+            def count(self) -> int:
+                return 1 if self.selector == pub.DONE_BUTTON else 0
+
+            @property
+            def first(self):
+                return self
+
+            def click(self, timeout=None) -> None:
+                assert timeout == pub.ACTION_TIMEOUT_MS
+                page.url = "https://kwork.ru/sell/kworks"  # Kwork закрыл форму — кворк создан
+
+        self.locator = lambda selector: Locator(selector)
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def evaluate(self, *args):
+        return ""
+
+    def screenshot(self, path=None) -> None:
+        self.shots.append(path)
+
+
+class Browser:
+    """Вместо Playwright: браузер «запускается» и закрывается, ничего не делая."""
+
+    def __init__(self) -> None:
+        self.chromium = SimpleNamespace(launch=lambda headless: SimpleNamespace(close=lambda: None))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+@pytest.fixture
+def form(monkeypatch):
+    """Форма открывается столько раз, сколько сказано; шаги — заглушки, которые знает тест."""
+    HOW["n"] = 0
+    calls: list[tuple[bool]] = []
+    opened: list[int] = []
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: Browser())
+    monkeypatch.setattr(pub.covers, "render_cover", lambda artist, draft, cover: None)
+    for name in ("_fill_basics", "_click_next", "_fill_texts", "_fill_price"):
+        monkeypatch.setattr(pub, name, lambda page, *args: None)
+
+    def open_form(stack, playwright, sessions, chat_id):
+        opened.append(len(opened) + 1)
+        if HOW["n"] and len(opened) <= HOW["n"]:
+            return "Страница создания кворка не открылась: TimeoutError", None, None, None, None
+        return "", "state", object(), Page(), None
+
+    def fill_form(page, draft, cover, packages=True):
+        calls.append((packages,))
+        if packages:
+            raise pub.FormStep(pub.PACKAGES_STEP, TimeoutError("Locator.click: Timeout 45000ms exceeded"))
+        return False
+
+    monkeypatch.setattr(pub, "_open_form", open_form)
+    monkeypatch.setattr(pub, "_fill_form", fill_form)
+    return SimpleNamespace(calls=calls, opened=opened)
+
+
+def test_second_attempt_places_the_kwork_as_one_package_and_says_so(form):
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.ok and result.text.startswith("✅ Кворк поставлен")
+    assert "одним пакетом" in result.text and "«три пакета»" in result.text
+    assert form.calls == [(True,), (False,)] and form.opened == [1, 2]
+
+
+def test_review_form_falls_back_to_one_package_too(form):
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=False)
+    assert result.needs_confirm and not result.ok
+    assert "снимки в чате." in result.text and "одним пакетом" in result.text
+    assert form.calls == [(True,), (False,)]
+
+
+def test_when_both_attempts_time_out_the_message_names_both_steps(monkeypatch, form):
+    def stuck(page, draft, cover, packages=True):
+        raise pub.FormStep("название, рубрика и обложка", TimeoutError("Locator.click: Timeout"))
+
+    monkeypatch.setattr(pub, "_fill_form", stuck)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert not result.ok and "Kwork отвечает медленно" in result.text
+    assert result.text.count("«название, рубрика и обложка»") == 2
+    assert "Locator.click: Timeout" in result.text and "руками в кабинете Kwork" in result.text
+
+
+def test_form_problem_is_returned_at_once_without_a_second_attempt(monkeypatch, form):
+    def changed(page, draft, cover, packages=True):
+        raise pub.FormProblem("Рубрика «Разработка и IT» на Kwork не выбралась — страница изменилась.")
+
+    monkeypatch.setattr(pub, "_fill_form", changed)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert not result.ok and result.text.startswith("Рубрика") and form.opened == [1]
+
+
+def test_page_that_did_not_open_is_tried_again_and_then_explained(form):
+    HOW["n"] = 2  # страница не открылась ни в первый, ни во второй заход
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert not result.ok and form.opened == [1, 2] and form.calls == []
+    assert result.text.count(f"«{pub.OPEN_STEP}»") == 2  # оба захода — ещё на открытии страницы
+    assert "Страница создания кворка не открылась: TimeoutError" in result.text
+
+
+def test_step_names_the_wait_that_broke(monkeypatch):
+    """Шаг формы оборвался таймаутом — в журнале и в исключении имя шага, а не только «TimeoutError»."""
+    def slow(page):
+        raise TimeoutError("Locator.click: Timeout 45000ms exceeded")
+
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    with pytest.raises(pub.FormStep) as caught:
+        pub._step(Page(), "три пакета", slow)
+    assert caught.value.step == "три пакета" and isinstance(caught.value.error, TimeoutError)
+
+    def refused(page):
+        raise pub.FormProblem("Kwork записал описание не полностью.")
+
+    with pytest.raises(pub.FormProblem):  # форма изменилась — это не «не дождались»
+        pub._step(Page(), "описание", refused)
+    assert pub._step(Page(), "цена", lambda page: 7) == 7
+
+
+def test_every_step_of_the_form_has_a_name(monkeypatch):
+    names: list[str] = []
+    monkeypatch.setattr(pub, "_fill_basics", lambda page, *args: names.append("основное"))
+    monkeypatch.setattr(pub, "_click_next", lambda page: names.append("дальше"))
+    monkeypatch.setattr(pub, "_fill_texts", lambda page, draft: names.append("тексты"))
+    monkeypatch.setattr(pub, "_fill_price", lambda page, draft: names.append("цена"))
+    monkeypatch.setattr(pub, "_fill_packages", lambda page, draft: True)
+    page = SimpleNamespace(wait_for_timeout=lambda ms: None)
+    assert pub._fill_form(page, None, None) is True
+    assert names == ["основное", "дальше", "тексты", "дальше", "цена"]
+    assert pub._fill_form(page, None, None, packages=False) is False  # вторым заходом — без пакетов
+
+
+# --- список chosen: клик по варианту не прошёл (журнал прогона #170, 25.12.2026, 19:44 и 19:53 МСК) ---
+
+
+class ListPage:
+    """Страница с открытым списком: клик по варианту в нём не выполняется — как на сервере."""
+
+    def __init__(self, *, stays_open=True) -> None:
+        self.open = stays_open
+        self.log: list[tuple] = []
+
+    def locator(self, selector: str):
+        return ListBox(self, selector)
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def evaluate(self, js: str, arg=None):
+        self.log.append(("evaluate", js[:14], arg))
+        if js == pub.DROP_OPEN_JS:
+            return self.open
+        raise AssertionError(f"не ждали такого скрипта: {js[:40]}")
+
+
+class ListBox:
+    def __init__(self, page: ListPage, selector: str) -> None:
+        self.page, self.selector = page, selector
+
+    @property
+    def first(self):
+        return self
+
+    def filter(self, has_text=None):
+        return self
+
+    def count(self) -> int:
+        return 1
+
+    def click(self, timeout=None) -> None:
+        self.page.log.append(("click", self.selector))
+        if "chosen-results" in self.selector:  # вариант найден, а клик по нему не проходит
+            assert timeout == pub.OPTION_CLICK_MS
+            raise TimeoutError("Locator.click: Timeout 12000ms exceeded.")
+
+    def inner_text(self) -> str:
+        return "2800 ₽"
+
+    def evaluate(self, js: str) -> None:
+        assert js == pub.MOUSEUP_JS
+        self.page.log.append(("mouseup", self.selector))
+
+
+def test_chosen_option_is_chosen_by_event_when_the_click_does_not_go_through():
+    page = ListPage()
+    shown = pub._pick_chosen(page, "#typicalPriceSelect_chosen", r"^\s*2800\D", "Стоимость 1 кворк")
+    assert shown == "2800 ₽"
+    assert ("mouseup", "#typicalPriceSelect_chosen .chosen-results li") in page.log
+    # список оставался открытым — открывать его заново перед событием не нужно
+    assert [entry for entry in page.log if entry[0] == "click"] == [
+        ("click", "#typicalPriceSelect_chosen .chosen-single"),
+        ("click", "#typicalPriceSelect_chosen .chosen-results li"),
+    ]
+
+
+def test_chosen_list_is_reopened_before_the_event_if_it_closed():
+    page = ListPage(stays_open=False)
+    assert pub._pick_chosen(page, "#step2_work_time_chosen", r"^\s*3\D", "Срок выполнения") == "2800 ₽"
+    clicks = [entry[1] for entry in page.log if entry[0] == "click"]
+    assert clicks == [
+        "#step2_work_time_chosen .chosen-single",
+        "#step2_work_time_chosen .chosen-results li",
+        "#step2_work_time_chosen .chosen-single",  # закрылся, пока пытались кликнуть, — открыли снова
+    ]
+    assert page.log[-1][0] == "mouseup"

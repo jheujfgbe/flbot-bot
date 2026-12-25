@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flbot.market import covers
@@ -57,6 +57,20 @@ INSTRUCTION_MARK = "Чтобы выполнить"  # в заглушке ред
 FORM_VIEWPORT = {"width": 1280, "height": 1500}
 STEP_TIMEOUT_MS = 40_000  # «Продолжить» сохраняет черновик — переход небыстрый
 DONE_TIMEOUT_MS = 25_000
+# Ожидание одного действия на форме. 25 декабря 2026 первый настоящий заход с сервера оборвался на
+# «Форма заполнялась с ошибкой: TimeoutError», и одиннадцать кворков владельца остались ждать: с
+# сервера за пределами России Kwork отвечает медленнее, чем с домашнего компьютера, где форма
+# проверялась, — а на шагах стояли ожидания в 5–15 секунд.
+ACTION_TIMEOUT_MS = 45_000
+PAGE_READY_MS = 30_000  # сколько ждать, пока форма появится на странице после перехода
+# Клик по варианту открытого списка chosen: вариант уже найден, ждать долго смысла нет — не вышел,
+# выбираем событием (25 декабря 2026: с сервера «2800 ₽» в списке стоимости не нажался за 10 секунд).
+OPTION_CLICK_MS = 12_000
+DROP_OPEN_JS = "(container) => !!document.querySelector(container)?.classList.contains('chosen-with-drop')"
+MOUSEUP_JS = (
+    "element => element.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true, "
+    "view: window}))"
+)
 # Чем Kwork подтверждает создание кворка. Слово «модерация» на заполненной форме до нажатия не
 # встречается — проверено на живой странице; «успешно» там есть только в скрытых подсказках.
 SUCCESS_TEXT = re.compile(
@@ -211,6 +225,39 @@ class FormProblem(Exception):
         self.screenshot = screenshot
 
 
+class FormStep(Exception):
+    """Шаг формы не дождался ответа Kwork (таймаут, страница ушла): (какой шаг, сама ошибка).
+
+    Отличается от FormProblem: там форма изменилась или биржа не принимает текст — повторять
+    бессмысленно, а здесь повтор с чистой страницы обычно проходит.
+    """
+
+    def __init__(self, step: str, error: BaseException, screenshot: Path | None = None) -> None:
+        super().__init__(step)
+        self.step = step
+        self.error = error
+        self.screenshot = screenshot
+
+
+def _step(page, name: str, action, /, *args):
+    """Один шаг формы — с именем: что именно не дождалось, видно в сообщении и в журнале."""
+    started = time.monotonic()
+    try:
+        return action(page, *args)
+    except FormProblem:
+        raise
+    except Exception as exc:  # noqa: BLE001 — таймаут или страница ушла: повтор с новой страницы
+        log.warning(
+            "форма кворка: шаг «%s» не выполнился за %.0f с: %s",
+            name,
+            time.monotonic() - started,
+            str(exc),  # целиком: Playwright пишет после первой строки, какой элемент ждали и почему не дошёл
+        )
+        raise FormStep(name, exc, _screenshot(page, "kwork-step")) from exc
+    finally:
+        log.info("форма кворка: шаг «%s» — %.0f с", name, time.monotonic() - started)
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
 
@@ -231,7 +278,7 @@ def _click_next(page) -> None:
             "На форме нет кнопки «Продолжить» — страница изменилась.", _screenshot(page, "kwork-new")
         )
     before = page.evaluate(ACTIVE_STEP_JS)
-    button.first.click(timeout=15_000)
+    button.first.click(timeout=ACTION_TIMEOUT_MS)
     deadline = time.monotonic() + STEP_TIMEOUT_MS / 1000
     while time.monotonic() < deadline:
         page.wait_for_timeout(1_500)
@@ -300,7 +347,7 @@ def find_rubric(page, category: str) -> tuple[str, str, str]:
 
 def _fill_basics(page, draft, cover: Path) -> None:
     """Шаг «Основное»: название, рубрика, характеристики, обложка."""
-    page.locator(TITLE_EDITOR).first.click(timeout=15_000)
+    page.locator(TITLE_EDITOR).first.click(timeout=ACTION_TIMEOUT_MS)
     page.keyboard.press("Control+A")
     page.keyboard.press("Delete")
     page.keyboard.type(draft.title, delay=15)
@@ -378,8 +425,15 @@ def _fill_texts(page, draft) -> None:
 
 
 def _pick_chosen(page, container: str, pattern: str, name: str) -> str:
-    """Обычный список chosen: открыть и выбрать вариант, текст которого начинается с pattern."""
-    page.locator(f"{container} .chosen-single").first.click(timeout=10_000)
+    """Обычный список chosen: открыть и выбрать вариант, текст которого начинается с pattern.
+
+    Клик по варианту может не выполниться, хотя список открыт и вариант найден: 25 декабря 2026 с
+    сервера оба захода владельца остановились на «2800 ₽» в списке стоимости — Locator.click не прошёл
+    за 10 секунд. Поэтому клик по варианту ждёт недолго и, не выйдя, заменяется событием mouseup прямо
+    в вариант: chosen выбирает вариант именно по нему. Результат проверяют вызывающие — по тому, что
+    встало в поле списка.
+    """
+    page.locator(f"{container} .chosen-single").first.click(timeout=ACTION_TIMEOUT_MS)
     page.wait_for_timeout(700)
     options = page.locator(f"{container} .chosen-results li")
     wanted = options.filter(has_text=re.compile(pattern))
@@ -387,7 +441,17 @@ def _pick_chosen(page, container: str, pattern: str, name: str) -> str:
         raise FormProblem(
             f"В списке «{name}» нет варианта {pattern!r}.", _screenshot(page, "kwork-new-price")
         )
-    wanted.first.click(timeout=10_000)
+    try:
+        wanted.first.click(timeout=OPTION_CLICK_MS)
+    except Exception as exc:  # noqa: BLE001 — вариант есть, клик не прошёл: выбрать событием
+        # ошибка целиком: Playwright пишет после первой строки, чего именно не дождался клик
+        log.warning("список «%s»: клик по варианту не прошёл — выбираю событием: %s", name, str(exc))
+        page.wait_for_timeout(500)
+        if not page.evaluate(DROP_OPEN_JS, container):  # список мог закрыться, пока клик пытались
+            page.locator(f"{container} .chosen-single").first.click(timeout=ACTION_TIMEOUT_MS)
+            page.wait_for_timeout(700)
+            wanted = page.locator(f"{container} .chosen-results li").filter(has_text=re.compile(pattern))
+        wanted.first.evaluate(MOUSEUP_JS)
     page.wait_for_timeout(1_000)
     return _norm(page.locator(f"{container} .chosen-single").first.inner_text())
 
@@ -400,7 +464,11 @@ def _fill_price(page, draft) -> None:
     shown = _pick_chosen(page, PRICE_CHOSEN, rf"^\s*{draft.seller_price}\D", "Стоимость 1 кворка")
     if shown != seller:
         raise FormProblem(f"Цена встала «{shown}» вместо «{seller}».", _screenshot(page, "kwork-new-price"))
-    _pick_chosen(page, DAYS_CHOSEN, rf"^\s*{draft.days}\D", "Срок выполнения")
+    shown = _pick_chosen(page, DAYS_CHOSEN, rf"^\s*{draft.days}\D", "Срок выполнения")
+    if not re.match(rf"\s*{draft.days}\D", shown):
+        raise FormProblem(
+            f"Срок встал «{shown}» вместо {draft.days} дн.", _screenshot(page, "kwork-new-price")
+        )
 
 
 # Три пакета кворка: «Эконом», «Стандарт», «Бизнес». Ключи и заглавные — как в самой форме: описания и
@@ -460,23 +528,24 @@ def _add_option(page, name: str, hint: str) -> None:
     Биржа проверяет текст опции у себя (плохие слова, опечатки) и при замечании окно не закрывает:
     тогда пробуем без подсказки, не приняла и так — говорим, что именно она пишет."""
     add = page.locator(OPTION_ADD)
-    add.first.scroll_into_view_if_needed(timeout=5_000)
-    add.first.click(timeout=10_000)
+    add.first.scroll_into_view_if_needed(timeout=ACTION_TIMEOUT_MS)
+    add.first.click(timeout=ACTION_TIMEOUT_MS)
     modal = page.locator(OPTION_MODAL)
-    modal.locator(".k-modal-content").first.wait_for(state="visible", timeout=10_000)
-    modal.locator(OPTION_NAME).click(timeout=5_000)
+    modal.locator(".k-modal-content").first.wait_for(state="visible", timeout=ACTION_TIMEOUT_MS)
+    modal.locator(OPTION_NAME).click(timeout=ACTION_TIMEOUT_MS)
     page.keyboard.type(name, delay=25)
     for attempt_hint in (hint, ""):
         field = modal.locator(OPTION_HINT)
-        field.click(timeout=5_000)
+        field.click(timeout=ACTION_TIMEOUT_MS)
         page.keyboard.press("Control+A")
         page.keyboard.press("Delete")
         if attempt_hint:
             page.keyboard.type(attempt_hint, delay=12)
         page.wait_for_timeout(600)
-        modal.locator(OPTION_SAVE).first.click(timeout=10_000)
+        modal.locator(OPTION_SAVE).first.click(timeout=ACTION_TIMEOUT_MS)
         try:
-            modal.locator(".k-modal-content").first.wait_for(state="hidden", timeout=15_000)
+            # биржа проверяет текст опции у себя и только потом закрывает окно — с сервера это долго
+            modal.locator(".k-modal-content").first.wait_for(state="hidden", timeout=ACTION_TIMEOUT_MS)
             page.wait_for_timeout(800)
             return
         except Exception:  # noqa: BLE001 — окно открыто: читаем, что пишет биржа
@@ -484,7 +553,7 @@ def _add_option(page, name: str, hint: str) -> None:
                 break
     try:
         said = _norm(modal.inner_text())[:300]
-        modal.locator(".k-modal-content__header-close").first.click(timeout=5_000)
+        modal.locator(".k-modal-content__header-close").first.click(timeout=ACTION_TIMEOUT_MS)
     except Exception:  # noqa: BLE001
         said = ""
     raise FormProblem(
@@ -551,15 +620,25 @@ def _fill_packages(page, draft) -> bool:
     return True
 
 
-def _fill_form(page, draft, cover: Path) -> bool:
-    """Вся форма до кнопки «Готово»; True — кворк стоит тремя пакетами, False — одним."""
-    _fill_basics(page, draft, cover)
-    _click_next(page)
-    _fill_texts(page, draft)
-    _click_next(page)
+PACKAGES_STEP = "три пакета"
+
+
+def _fill_form(page, draft, cover: Path, packages: bool = True) -> bool:
+    """Вся форма до кнопки «Готово»; True — кворк стоит тремя пакетами, False — одним.
+
+    packages=False — шаг пакетов пропущен: так форму ставят вторым заходом, когда с пакетами Kwork
+    не дождался. Каждый шаг назван по имени — какое ожидание сорвалось, видно в сообщении.
+    Не дождался — FormStep: это повторимо с чистой страницы.
+    """
+    _step(page, "название, рубрика и обложка", _fill_basics, draft, cover)
+    _step(page, "переход к описанию", _click_next)
+    _step(page, "описание", _fill_texts, draft)
+    _step(page, "переход к цене", _click_next)
     page.wait_for_timeout(2_000)
-    _fill_price(page, draft)
-    return _fill_packages(page, draft)
+    _step(page, "объём, цена и срок", _fill_price, draft)
+    if not packages:
+        return False
+    return _step(page, PACKAGES_STEP, _fill_packages, draft)
 
 
 def _open_form(stack: ExitStack, playwright, sessions: Sessions, chat_id: int) -> tuple:
@@ -575,10 +654,16 @@ def _open_form(stack: ExitStack, playwright, sessions: Sessions, chat_id: int) -
             context = stack.enter_context(sessions.open_context(playwright, "kwork", chat_id, source))
             page = context.new_page()
             page.set_viewport_size(FORM_VIEWPORT)
-            page.goto(NEW_URL, wait_until="domcontentloaded", timeout=60_000)
+            page.set_default_timeout(ACTION_TIMEOUT_MS)
+            page.set_default_navigation_timeout(90_000)
+            page.goto(NEW_URL, wait_until="domcontentloaded", timeout=90_000)
             page.wait_for_timeout(6_000)
             if "/login" in page.url or "/register" in page.url:
                 raise SessionError(AUTH_LOST)
+            try:  # форма собирается скриптами после загрузки — с сервера это не секунда
+                page.locator(TITLE_EDITOR).first.wait_for(state="attached", timeout=PAGE_READY_MS)
+            except Exception:  # noqa: BLE001 — так и не появилась: снимок скажет, что там
+                log.warning("форма кворка не появилась на странице за %d с", PAGE_READY_MS // 1000)
             if not page.locator(TITLE_EDITOR).count():
                 raise FormProblem("Страница создания кворка не открылась.", _screenshot(page, "kwork-new"))
             return "", source, context, page, None
@@ -636,10 +721,15 @@ def _kwork_created(page) -> bool:
 def run_kwork_page(
     sessions: Sessions, chat_id: int, draft, submit: bool, cover: Path | None = None
 ) -> PublishResult:
-    """Один заход с входом пользователя: нарисовать обложку, заполнить форму; submit — нажать «Готово»."""
+    """Один заход с входом пользователя: нарисовать обложку, заполнить форму; submit — нажать «Готово».
+
+    Форма не дождалась ответа Kwork — второй заход тем же кворком с чистой страницы и одним пакетом:
+    кворк на бирже важнее трёх пакетов, а шаг с пакетами самый долгий (окна опций ждут, пока биржа
+    проверит текст). Не дождался и он — сказано, на каких шагах остановились оба захода.
+    """
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright, ExitStack() as stack:
+    with sync_playwright() as playwright:
         cover = cover or SCREENSHOTS / f"cover-{chat_id}-{int(time.time())}.png"
         artist = playwright.chromium.launch(headless=True)
         try:
@@ -648,68 +738,132 @@ def run_kwork_page(
             return PublishResult(False, f"Не получилось нарисовать обложку: {exc.__class__.__name__}")
         finally:
             artist.close()
-        failure, source, context, page, shot = _open_form(stack, playwright, sessions, chat_id)
-        if page is None:
-            return PublishResult(False, failure, shot)
-        try:
-            packed = _fill_form(page, draft, cover)
-            shots = _review_shots(page, f"draft-{chat_id}", packed) if not submit else []
-            if not submit:
-                sessions.remember(context, page, "kwork", chat_id, source)
-                return PublishResult(
-                    False,
-                    "Форма на Kwork заполнена — снимки в чате"
-                    + ("; кворк стоит тремя пакетами: «Эконом / Стандарт / Бизнес»." if packed else ".")
-                    + " Kwork уже хранит её в «Черновиках»: нажми «✅ Готово», и кворк уйдёт на биржу.",
-                    shots[0] if shots else None,
-                    tuple(shot for shot in shots[1:] if shot),
-                    needs_confirm=True,
-                )
-            done = page.locator(DONE_BUTTON)
-            if not done.count():
-                return PublishResult(
-                    False, "На форме нет кнопки «Готово» — страница изменилась.", shots[0] if shots else None
-                )
-            done.first.click(timeout=15_000)
-            deadline = time.monotonic() + DONE_TIMEOUT_MS / 1000
-            while time.monotonic() < deadline:
-                page.wait_for_timeout(1_500)
-                if _kwork_created(page) or _form_errors(page):
-                    break
-            sessions.remember(context, page, "kwork", chat_id, source)
-            if _kwork_created(page):
-                return PublishResult(
-                    True,
-                    "✅ Кворк поставлен: теперь он проходит модерацию Kwork.",
-                    _shot_at(page, "kwork-done", None),
-                )
-            problems = _form_errors(page)
-            try:
-                after = re.sub(r"\s+", " ", page.evaluate("() => document.body.innerText"))[:8000]
-            except Exception:  # noqa: BLE001
-                after = ""
-            text = (
-                "Kwork не подтвердил создание кворка — и я ничего не отметил как поставленное. "
-                "Заполненное сохранено в «Черновиках»: загляни в «Мои кворки» на Kwork."
-            )
-            if problems:
-                text += f"\nПодписи биржи: {problems}"
-            return PublishResult(
-                False,
-                text,
-                _shot_at(page, "kwork-after", None),
-                unconfirmed=True,
-                after_text=after,
-            )
-        except FormProblem as exc:
-            return PublishResult(False, exc.args[0], exc.screenshot or _shot_at(page, "kwork-new", None))
-        except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
-            log.warning("форма кворка не заполнилась: %s", str(exc)[:300])
-            return PublishResult(
-                False,
-                f"Форма заполнялась с ошибкой: {exc.__class__.__name__}",
-                _shot_at(page, "kwork-error", None),
-            )
+        first = ""  # на каком шаге остановился первый заход — скажем, если и второй не выйдет
+        for packages in (True, False):
+            with ExitStack() as stack:  # неудачный заход закрывает свою страницу, второй — с новой
+                failure, source, context, page, shot = _open_form(stack, playwright, sessions, chat_id)
+                try:
+                    if page is None:
+                        raise FormStep(OPEN_STEP, RuntimeError(failure), shot)
+                    done = _complete_form(
+                        page, context, source, sessions, chat_id, draft, cover, submit, packages=packages
+                    )
+                    if not first:
+                        return done
+                    return replace(done, text=done.text + ONE_PACKAGE_NOTE.format(step=first))
+                except FormProblem as exc:
+                    shot = exc.screenshot or _shot_at(page, "kwork-new", None)
+                    return PublishResult(False, exc.args[0], shot)
+                except FormStep as stuck:
+                    if not packages:
+                        return PublishResult(
+                            False,
+                            SLOW_FORM.format(
+                                first=first, second=stuck.step, error=_first_line(stuck.error)
+                            ),
+                            stuck.screenshot or shot,
+                        )
+                    first = stuck.step
+                    log.warning(
+                        "форма кворка: с тремя пакетами не дождались (шаг «%s») — захожу заново, одним "
+                        "пакетом: %s",
+                        first,
+                        str(stuck.error),
+                    )
+                except Exception as exc:  # noqa: BLE001 — после заполнения: наверх текстом и снимком
+                    log.warning("форма кворка: после заполнения не получилось: %s", str(exc)[:300])
+                    return PublishResult(
+                        False,
+                        AFTER_FILL.format(error=exc.__class__.__name__),
+                        _shot_at(page, "kwork-error", None),
+                    )
+    raise AssertionError("цикл двух заходов не может кончиться без результата")  # noqa: TRY003, EM101
+
+
+ONE_PACKAGE_NOTE = (
+    " Ставлю одним пакетом: тремя не вышло — Kwork не дождался ответа на шаге «{step}». Пакеты можно "
+    "добавить потом в кабинете Kwork."
+)
+SLOW_FORM = (
+    "Форма не заполнилась: Kwork отвечает медленно. Первый заход остановился на шаге «{first}», "
+    "второй, одним пакетом, — на шаге «{second}» ({error}). Нажми ещё раз через несколько минут — или "
+    "поставь этот кворк руками в кабинете Kwork."
+)
+OPEN_STEP = "открытие страницы"
+
+
+def _first_line(error: BaseException) -> str:
+    """Первая строка ошибки — Playwright пишет после неё длинный журнал вызова."""
+    return (str(error).strip().splitlines() or [error.__class__.__name__])[0][:120]
+AFTER_FILL = (
+    "Форма заполнилась, но последнее действие не удалось ({error}) — Kwork отвечал медленно. "
+    "Заполненное лежит в «Черновиках» на Kwork: загляни в «Мои кворки»."
+)
+
+
+def _complete_form(
+    page,
+    context,
+    source: str,
+    sessions: Sessions,
+    chat_id: int,
+    draft,
+    cover: Path,
+    submit: bool,
+    *,
+    packages: bool,
+) -> PublishResult:
+    """Форма уже открыта: заполнить и показать снимки (submit=False) или нажать «Готово» (submit=True).
+    Не дождался — FormStep: вызывающий заходит заново."""
+    packed = _fill_form(page, draft, cover, packages)
+    shots = _review_shots(page, f"draft-{chat_id}", packed) if not submit else []
+    if not submit:
+        sessions.remember(context, page, "kwork", chat_id, source)
+        return PublishResult(
+            False,
+            "Форма на Kwork заполнена — снимки в чате"
+            + ("; кворк стоит тремя пакетами: «Эконом / Стандарт / Бизнес»." if packed else ".")
+            + " Kwork уже хранит её в «Черновиках»: нажми «✅ Готово», и кворк уйдёт на биржу.",
+            shots[0] if shots else None,
+            tuple(shot for shot in shots[1:] if shot),
+            needs_confirm=True,
+        )
+    done = page.locator(DONE_BUTTON)
+    if not done.count():
+        return PublishResult(
+            False, "На форме нет кнопки «Готово» — страница изменилась.", _shot_at(page, "kwork-form", None)
+        )
+    done.first.click(timeout=ACTION_TIMEOUT_MS)
+    deadline = time.monotonic() + DONE_TIMEOUT_MS / 1000
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(1_500)
+        if _kwork_created(page) or _form_errors(page):
+            break
+    sessions.remember(context, page, "kwork", chat_id, source)
+    if _kwork_created(page):
+        return PublishResult(
+            True,
+            "✅ Кворк поставлен: теперь он проходит модерацию Kwork.",
+            _shot_at(page, "kwork-done", None),
+        )
+    problems = _form_errors(page)
+    try:
+        after = re.sub(r"\s+", " ", page.evaluate("() => document.body.innerText"))[:8000]
+    except Exception:  # noqa: BLE001
+        after = ""
+    text = (
+        "Kwork не подтвердил создание кворка — и я ничего не отметил как поставленное. "
+        "Заполненное сохранено в «Черновиках»: загляни в «Мои кворки» на Kwork."
+    )
+    if problems:
+        text += f"\nПодписи биржи: {problems}"
+    return PublishResult(
+        False,
+        text,
+        _shot_at(page, "kwork-after", None),
+        unconfirmed=True,
+        after_text=after,
+    )
 
 
 async def prepare_kwork(sessions: Sessions, chat_id: int, draft) -> PublishResult:
