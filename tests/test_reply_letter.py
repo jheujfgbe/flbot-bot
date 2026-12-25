@@ -12,8 +12,10 @@ import pytest
 
 from flbot.engine.proposal import (
     EXAMPLES,
+    GATHERING_NOTE,
     NO_ABOUT,
     NO_PERSONA,
+    NO_STEP_NOTE,
     SYSTEM,
     _days_named,
     _greeting_key,
@@ -118,13 +120,30 @@ def test_days_named_in_the_letter():
     assert _days_named("Добрый день! Сделаю.") == set()
 
 
-def test_letter_needs_a_question_and_the_named_deadline():
-    no_question = GOOD_REPLY.replace("или только выбранные?", "или только выбранные.")
-    assert letter_problems(no_question, 2) == [
-        "в письме нет вопроса заказчику — последней строкой задай один короткий вопрос"
-    ]
-    assert letter_problems(GOOD_REPLY, 2) == []
+def test_letter_needs_a_next_step_and_the_named_deadline():
+    """Последняя строка — шаг для заказчика (оформить заказ, написать в чат) либо вопрос, на который
+    отвечают одним словом. До 25 декабря 2026 требовался вопрос — заказчики на «какой формат…» не
+    отвечали (владелец: «не поддерживают диалоги, а ещё не отвечают на поставленные вопросы»)."""
+    no_step = GOOD_REPLY.replace("или только выбранные?", "или только выбранные.")
+    assert letter_problems(no_step, 2) == [NO_STEP_NOTE]
+    assert letter_problems(GOOD_REPLY, 2) == []  # «…или только выбранные?» — ответ в одно слово
     assert "не назван срок" in letter_problems(GOOD_REPLY, 3)[0]
+
+    call = GOOD_REPLY.replace(
+        "В таблице нужны все разделы каталога или только выбранные?",
+        "Если план понятен — оформляйте заказ, начну сразу. Что-то иначе — напишите в чат.",
+    )
+    assert letter_problems(call, 2) == []
+    for easy in ("Подходит такой план?", "Нужно ли сохранить одну структуру строк?", "Начинаем?"):
+        assert letter_problems(GOOD_REPLY.replace("или только выбранные?", easy), 2) == []
+    for homework in (
+        "Какой формат аудио-файлов в архиве?",
+        "Какой опыт с ПК-играми на выживание у вас есть?",
+        "Сколько страниц будет в меню?",
+    ):
+        assert letter_problems(GOOD_REPLY.replace("или только выбранные?", homework), 2) == [
+            GATHERING_NOTE
+        ]
 
     two = GOOD_REPLY.replace("Один момент учту сразу:", "Есть капча на сайте? Один момент учту сразу:")
     assert letter_problems(two, 2) == []  # вопрос посреди письма — живая речь, не брак
@@ -167,6 +186,17 @@ def test_phrase_copied_from_the_examples_is_caught():
     assert copied_from_examples("Сделаю сегодня, к вечеру. Цена — 1 500 ₽.") == ""
     assert copied_from_examples("На второй день пришлю рабочую версию на тестовом боте.") == ""
     assert copied_from_examples("Понадобятся уже после заказа, при запуске.") == ""
+    # …и последний шаг: модель пишет его словами правила («Если план понятен — оформляйте заказ») —
+    # в пробе 2026-12-25 шесть писем из десяти браковались за него и три не прошли с трёх раз
+    own = "Соберу страницу в Tilda: первый экран, форма, галерея.\n\n"
+    call = "Цена — 6 000 ₽. Если план понятен — оформляйте заказ, начну в тот же день."
+    assert copied_from_examples(own + call) == ""
+    assert copied_from_examples(own + "По деталям — напишите в чат, обсудим до заказа.") == ""
+    assert copied_from_examples(own + "Прайс нужен одним файлом или разбить по разделам?") == ""
+    # а остальное письмо по-прежнему проверяется — скопированная фраза из образца видна и перед ним
+    assert copied_from_examples(copied + "\nОформляйте заказ — начну сегодня.") == (
+        "напоминания о записи тоже можно поставить"
+    )
 
 
 def test_bot_talk_is_looked_for_as_words():
@@ -345,9 +375,7 @@ async def test_best_of_three_is_returned_when_the_model_keeps_failing():
     )
     assessment = await assess_and_propose(chain_with(engine), order, PERSONA.as_text())
     assert engine.calls == 3 and assessment is not None
-    assert assessment.proposal == silent and assessment.problems == [
-        "в письме нет вопроса заказчику — последней строкой задай один короткий вопрос"
-    ]
+    assert assessment.proposal == silent and assessment.problems == [NO_STEP_NOTE]
     assert "не прошёл проверку" in engine.prompts[1] and "ровно 15 000 ₽" in engine.prompts[1]
 
 
@@ -431,6 +459,10 @@ def test_prompt_tells_a_seller_without_reviews_how_to_write():
     # Образец больше не учит просить токен до заказа и показывает короткую работу «на сегодня»
     assert "нужно от вас заранее" not in EXAMPLES and "понадобятся уже после заказа" in EXAMPLES
     assert "Сделаю сегодня, к вечеру." in EXAMPLES and "Задача —" not in EXAMPLES
+    # Последняя строка — шаг для заказчика, а не вопрос, на который надо собирать ответ (25.12.2026)
+    assert "позови оформить заказ" in SYSTEM and "не обещай скорость ответа в чате" in SYSTEM
+    assert "с ответом в одно слово" in SYSTEM and "это выяснится в чате" in SYSTEM
+    assert EXAMPLES.lower().count("оформляйте заказ") == 2 and EXAMPLES.rstrip().endswith("по разделам?»")
 
 
 def test_promise_to_pay_for_a_service_out_of_own_pocket_is_a_cliche():
