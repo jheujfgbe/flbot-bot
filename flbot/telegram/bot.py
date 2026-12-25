@@ -128,7 +128,7 @@ from flbot.market.publisher import (
 )
 from flbot.market.samples import SampleWork, draft_sample
 from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks
-from flbot.models import Order
+from flbot.models import PRICE_LEVELS, Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
     LOGIN_ON_MAC,
@@ -205,6 +205,7 @@ from flbot.telegram.keyboards import (
     FILTER_EDIT_KEYS,
     NOTIFY_MODES,
     PAGE_SIZE,
+    PRICE_TITLES,
     SHORT_MARK,
     access_decision_keyboard,
     access_panel_keyboard,
@@ -260,6 +261,20 @@ JOBWAIT_KV = "jobwait"  # работы, ждущие перегруженную 
 HELD_KV = "held_overload"  # заказы, которые из-за перегрузки модели ждут следующего круга (один раз)
 USER_DRAFTS_KV = "user_drafts"  # чат → сколько черновиков скан написал ему за сегодня
 NOTIFY_TITLES = {"all": "все заказы", "best": "только лучшие", "muted": "пауза"}
+MUTED_AT_KV = "muted_at"  # чат → когда человек поставил уведомления на паузу
+PAUSE_REMIND_KV = "pause_remind"  # чат → когда последний раз напоминали, что уведомления на паузе
+PAUSE_REMIND_SEC = 24 * 3600  # на паузе — одно напоминание в сутки, с кнопкой возврата
+# 25 декабря 2026 владелец написал «не доходят сообщения»: уведомления у него стояли на «🔕 Пауза»
+# с шести утра, а бот об этом молчал — на нажатие был один короткий ответ, и тот исчезает.
+PAUSE_ON = (
+    "🔕 <b>Уведомления на паузе</b> — новые заказы сюда не приходят. Открытые — по кнопке "
+    "«📚 Заказы»; в дайджест они вернутся, как снимешь паузу.\n"
+    "Раз в сутки напомню одной строкой, что пауза включена. Снять — кнопкой ниже."
+)
+PAUSE_REMINDER = (
+    "🔕 <b>Уведомления на паузе</b> — прошло отбор {count}, и ты их не видел. Открытые — по кнопке "
+    "«📚 Заказы». Вернуть уведомления — кнопкой ниже."
+)
 LOG_FILE = ROOT / "workspace" / "bot.log"  # сюда пишет shell при запуске бота
 LOG_LINES = 60  # строк журнала в сообщении Telegram
 LOG_MAX_CHARS = 3500  # журнал режется по знакам, чтобы влезть в сообщение
@@ -326,6 +341,13 @@ SCARCE_MIN_FIT = 8  # …соответствие анкете не ниже
 SCARCE_MAX_OFFERS = 5  # …у заказа ещё столько откликов или меньше
 SCARCE_MIN_HIRED = 30  # …заказчик с опытом нанимает минимум в трети случаев; новичок биржи — не помеха
 FAST_OFFERS = 5  # у заказа не больше откликов — авто-отклик не тянет, а уходит быстро, как «Молния»
+# 25 декабря 2026 владелец заметил: «он берёт минимальную цену». До этого в отклике всегда шла
+# нижняя граница бюджета, а минимум читается как демпинг. Уровень у каждого свой: кнопка в «🎛 Режим».
+PRICE_LEVEL_NOTES = {
+    "min": "нижняя граница — так отклик стоил до 25 декабря",
+    "mid": "середина диапазона круглым числом — не минимум, который читается как демпинг, и не верх",
+    "top": "верхняя граница — сумма, до которой заказчик готов платить",
+}
 # Неудача авто-отправки чаще всего временная — биржа не открылась с сервера с первого раза. 10 декабря
 # 2026 года две такие подряд выключили авто-отклики владельца на три дня: он о выключении не
 # вспомнил, а заказы шли (119 показов за день, ни одного отклика). Поэтому после неудачи
@@ -603,6 +625,17 @@ MEDIA_NAMES = {"фото": "фото.jpg", "видео": "видео.mp4", "ау
 def _minutes(seconds: float) -> str:
     left = max(1, round(seconds / 60))
     return f"{left} мин"
+
+
+def _orders(count: int) -> str:
+    """«1 заказ», «2 заказа», «5 заказов»."""
+    if count % 10 == 1 and count % 100 != 11:
+        word = "заказ"
+    elif count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}:
+        word = "заказа"
+    else:
+        word = "заказов"
+    return f"{count} {word}"
 
 
 def tz_note(edit: TzEdit) -> str:
@@ -1420,6 +1453,8 @@ class BotApp(CabinetMixin):
         personal = {name: bool(saved.get(name)) for name in AUTO_SWITCHES}
         if saved.get("connects_pace") in CONNECTS_PACES:
             personal["connects_pace"] = saved["connects_pace"]
+        if saved.get("price_level") in PRICE_LEVELS:
+            personal["price_level"] = saved["price_level"]
         return self.config.auto.model_validate({**self.config.auto.model_dump(), **personal})
 
     async def automation_on(self, chat_id: int) -> bool:
@@ -1434,11 +1469,16 @@ class BotApp(CabinetMixin):
         else:
             switches = {name: getattr(auto, name) for name in AUTO_SWITCHES}
             switches["connects_pace"] = auto.connects_pace
+            switches["price_level"] = auto.price_level
             await self.db.kv_set(f"{AUTO_KV}:{chat_id}", switches)
 
     async def connects_pace(self, chat_id: int) -> int:
         """Сколькими коннектами в день бот распоряжается сам за этого человека."""
         return (await self.person_auto(chat_id)).connects_pace
+
+    async def price_level(self, chat_id: int) -> str:
+        """Какую цену этот человек хочет видеть в отклике: низ, середину или верх бюджета."""
+        return (await self.person_auto(chat_id)).price_level
 
     async def auto_sender_on(self, chat_id: int) -> bool:
         """Хочет ли этот человек, чтобы отклики за него отправлял бот («Молния» или «Авто-отклики»)."""
@@ -1486,6 +1526,11 @@ class BotApp(CabinetMixin):
             "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
             "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе. "
             "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
+        )
+        text += (
+            f"\n\n💰 <b>Цена в отклике</b> — {PRICE_TITLES[auto.price_level]}: "
+            f"{PRICE_LEVEL_NOTES[auto.price_level]}. Эту сумму бот называет в письме и ставит в форму "
+            "на бирже — всегда в пределах бюджета заказа. Меняется кнопкой ниже."
         )
         connects = await self.connects_of(chat_id)
         if connects:
@@ -1567,10 +1612,12 @@ class BotApp(CabinetMixin):
             await self.db.kv_set(MODE_KV, mode)
         elif mode == "off":
             await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "muted")
+            await self.note_paused(chat_id)
         else:
             await self.db.kv_set(f"{MODE_KV}:{chat_id}", mode)
             if await self.user_notify_mode(chat_id) == "muted":  # снял с паузы — заказы снова приходят
                 await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "all")
+                await self.note_unpaused(chat_id)
         await self._rerender_mode(callback)
         note = (
             "\nОткрытые заказы — кнопка «📚 Заказы»."
@@ -1590,6 +1637,9 @@ class BotApp(CabinetMixin):
         field = (callback.data or "").split(":", 1)[1]
         if field == "pace":
             await self.cb_pace(callback)
+            return
+        if field == "price":
+            await self.cb_price(callback)
             return
         if field not in AUTO_SWITCHES:
             await callback.answer()
@@ -1640,8 +1690,27 @@ class BotApp(CabinetMixin):
         text = f"Темп коннектов: бот тратит по {self.pace_words(pace)} в день."
         text += await self.pace_note(await self.connects_of(chat_id), chat_id)
         if pace <= SCARCE_PER_DAY:
-            text += " При таком темпе бот разбирает заказы строже — берёт только безупречные."
+            text += " При таком темпе бот разбирает заказы строже — берёт только безупречный."
         await callback.answer(text, show_alert=True)
+
+    async def cb_price(self, callback: CallbackQuery) -> None:
+        """«💰 Цена в отклике»: по кругу минимум → середина → верх → минимум. Одна и та же сумма
+        уйдёт и в письмо, и в форму; уже написанные черновики перед отправкой переклеятся."""
+        chat_id = callback.from_user.id
+        if not await self.automation_for(chat_id):
+            await callback.answer(NO_AUTOMATION, show_alert=True)
+            return
+        auto = await self.person_auto(chat_id)
+        step = (PRICE_LEVELS.index(auto.price_level) + 1) % len(PRICE_LEVELS)
+        auto.price_level = PRICE_LEVELS[step]
+        await self.save_person_auto(chat_id, auto)
+        await self._rerender_mode(callback)
+        await callback.answer(
+            f"Цена в отклике: {PRICE_TITLES[auto.price_level]} — "
+            f"{PRICE_LEVEL_NOTES[auto.price_level]}. Готовые черновики перед отправкой переклею "
+            "на новую цену.",
+            show_alert=True,
+        )
 
     async def cmd_pause(self, message: Message) -> None:
         chat_id = message.chat.id
@@ -1651,9 +1720,10 @@ class BotApp(CabinetMixin):
             await message.answer("⏸ Пауза: биржи не сканируются.", reply_markup=self.menu(chat_id))
             return
         await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "muted")
+        await self.note_paused(chat_id)
         await message.answer(
             "⏸ Пауза: тебе ничего не присылаю и за тебя ничего не делаю. Открытые заказы — кнопка "
-            "«📚 Заказы».",
+            "«📚 Заказы». Раз в сутки напомню, что пауза включена.",
             reply_markup=self.menu(chat_id),
         )
 
@@ -1665,6 +1735,7 @@ class BotApp(CabinetMixin):
             await message.answer("▶️ Продолжаю в ручном режиме.", reply_markup=self.menu(chat_id))
         else:
             await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", "all")
+            await self.note_unpaused(chat_id)
             mode = await self.person_mode(chat_id)
             await message.answer(
                 f"▶️ Продолжаю. Режим: <b>{MODE_TITLES[mode]}</b>.", reply_markup=self.menu(chat_id)
@@ -2350,6 +2421,7 @@ class BotApp(CabinetMixin):
                         owner_persona,
                         recent,
                         allow_draft=drafts_left > 0 and not waiting and limited != 0,
+                        price_level=self.config.auto.price_level,  # скан пишет под анкету владельца
                     )
                 except Exception:  # noqa: BLE001 — баг не должен зациклить заказ
                     log.exception("не обработался заказ %s", order.key)
@@ -3121,6 +3193,43 @@ class BotApp(CabinetMixin):
         """Персональный режим уведомлений: all / best / muted."""
         return await self.db.kv_get(f"{USER_MODE_KV}:{chat_id}", "all")
 
+    async def note_paused(self, chat_id: int) -> None:
+        """Человек поставил уведомления на паузу — запомнить когда: отсюда считаются напоминания."""
+        await self.db.kv_set(f"{MUTED_AT_KV}:{chat_id}", time.time())
+        await self.db.kv_delete(f"{PAUSE_REMIND_KV}:{chat_id}")
+
+    async def note_unpaused(self, chat_id: int) -> None:
+        """Пауза снята — напоминать больше не о чем."""
+        await self.db.kv_delete(f"{MUTED_AT_KV}:{chat_id}")
+        await self.db.kv_delete(f"{PAUSE_REMIND_KV}:{chat_id}")
+
+    async def remind_paused(self, chat_id: int, waiting: int) -> None:
+        """Человек на «🔕 Пауза» и может о ней забыть: раз в сутки — одно сообщение с кнопкой возврата.
+
+        Паузу поставили до этой правки, без отметки времени: когда она началась, подсказывает
+        последняя разосланная карточка — до паузы человек их получал. Такого не было вовсе —
+        считаем от сих пор.
+        """
+        now = time.time()
+        last = await self.db.kv_get(f"{PAUSE_REMIND_KV}:{chat_id}")
+        if isinstance(last, int | float) and now - last < PAUSE_REMIND_SEC:
+            return
+        since = await self.db.kv_get(f"{MUTED_AT_KV}:{chat_id}")
+        if not isinstance(since, int | float):
+            latest = await self.db.last_delivered(chat_id)
+            try:
+                since = datetime.fromisoformat(latest).timestamp() if latest else now
+            except ValueError:
+                since = now
+            await self.db.kv_set(f"{MUTED_AT_KV}:{chat_id}", since)
+        if now - since < PAUSE_REMIND_SEC:
+            return  # о паузе уже написали при включении — сутки не напоминаем
+        await self.db.kv_set(f"{PAUSE_REMIND_KV}:{chat_id}", now)
+        count = f"не меньше {waiting} заказов" if waiting >= 40 else _orders(waiting)
+        await self.say(
+            chat_id, PAUSE_REMINDER.format(count=count), reply_markup=notify_keyboard("muted")
+        )
+
     async def show_notify(self, chat_id: int, answer) -> None:
         mode = await self.user_notify_mode(chat_id)
         await answer(
@@ -3129,7 +3238,8 @@ class BotApp(CabinetMixin):
             "⭐ <b>Только лучшие</b> — заказы, к которым уже есть отклик (⭐ от 6, "
             "ясное ТЗ).\n"
             "🔕 <b>Пауза</b> — ничего не присылать. Открытые заказы — по кнопке «📚 Заказы»; "
-            "в дайджест они вернутся, когда включишь «Все» или «Лучшие».",
+            "в дайджест они вернутся, когда включишь «Все» или «Лучшие». Раз в сутки напомню "
+            "одной строкой, что пауза включена.",
             reply_markup=notify_keyboard(mode),
         )
 
@@ -3202,7 +3312,12 @@ class BotApp(CabinetMixin):
         if mode not in NOTIFY_MODES:
             await callback.answer()
             return
-        await self.db.kv_set(f"{USER_MODE_KV}:{callback.from_user.id}", mode)
+        chat_id = callback.from_user.id
+        await self.db.kv_set(f"{USER_MODE_KV}:{chat_id}", mode)
+        if mode == "muted":
+            await self.note_paused(chat_id)
+        else:
+            await self.note_unpaused(chat_id)
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_text(
@@ -3212,13 +3327,20 @@ class BotApp(CabinetMixin):
             except Exception:  # noqa: BLE001
                 log.warning("не обновилась панель уведомлений", exc_info=True)
         await callback.answer("Готово: " + NOTIFY_TITLES[mode])
+        if mode == "muted":
+            # Ответ на нажатие исчезает через секунды, и человек забывает, что молчит сам.
+            await self.bot.send_message(chat_id, PAUSE_ON, reply_markup=notify_keyboard("muted"))
 
     async def deliver(self) -> int:
         """Отобранные заказы — каждому, кому их ещё не показывали."""
         delivered = 0
         for chat_id in await self.audience():
             if await self.user_notify_mode(chat_id) == "muted":
-                continue  # личная пауза: заказы остаются копиться
+                # личная пауза: заказы остаются копиться; кто о паузе мог забыть — тем напоминание
+                waiting = await self.db.undelivered(chat_id, self.config.deliver_hours)
+                if waiting:
+                    await self.remind_paused(chat_id, len(waiting))
+                continue
             rows = await self.db.undelivered(chat_id, self.config.deliver_hours)
             if not rows:
                 continue
@@ -3543,6 +3665,7 @@ class BotApp(CabinetMixin):
                 previous,
                 insist=True,
                 with_cases=bool(persona.cases),
+                price_level=await self.price_level(chat_id),
             )
         except EngineBusy:
             return (
@@ -4388,7 +4511,7 @@ class BotApp(CabinetMixin):
         stored = await self.db.get_proposal(order.platform, order.external_id, str(chat_id))
         allowed = [str(chat_id)] + ([""] if self.is_owner(chat_id) else [])
         if stored and stored["text"] and stored.get("persona_key") in allowed:
-            price = order.offer_price
+            price = order.offer_price(await self.price_level(chat_id))
             if price is not None and price_problems(
                 stored["text"], order.budget_min, order.budget_max, price
             ):
@@ -4665,7 +4788,7 @@ class BotApp(CabinetMixin):
             chat_id,
             order.external_id,
             text,
-            order.offer_price,
+            order.offer_price(await self.price_level(chat_id)),
             await self.offer_days(order, chat_id),
             order.title,
         )
@@ -4806,7 +4929,7 @@ class BotApp(CabinetMixin):
             chat_id,
             external_id,
             stored["text"],
-            order.offer_price,
+            order.offer_price(await self.price_level(chat_id)),
             await self.offer_days(order, chat_id),
             order.title,
         )

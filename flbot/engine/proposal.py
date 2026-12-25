@@ -969,15 +969,17 @@ async def assess_and_propose(
     attempts: int = 3,
     insist: bool = False,
     with_cases: bool = False,
+    price_level: str = "mid",
 ) -> Assessment | None:
     """Оценивает заказ и пишет отклик. Забракованный контролем текст перегенерирует; если снова
     с замечаниями — вернёт вариант, где замечаний меньше.
 
     with_cases — в анкете есть реальные работы: без фразы о себе письмо не годится.
     insist=True — владелец решил откликнуться сам, отказ модели не учитывается.
+    price_level — какую цену назвать в письме (Order.offer_price): у каждого человека своя.
     Бросает EngineError, если модель не ответила; None — если ответила не JSON.
     """
-    price = order.offer_price
+    price = order.offer_price(price_level)
     price_line = ""
     if price is not None:
         # Число с разделителем тысяч — как бот пишет суммы везде; модель назовёт его тем же видом.

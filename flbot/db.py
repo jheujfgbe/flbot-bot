@@ -298,6 +298,13 @@ class Database:
         cursor = await self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE chat_id = ?", (chat_id,))
         return int((await cursor.fetchone())[0])
 
+    async def last_delivered(self, chat_id: int) -> str | None:
+        """Когда этому чату последний раз показывали заказ — подсказка, с каких пор он на паузе."""
+        cursor = await self.conn.execute(
+            "SELECT MAX(created_at) FROM deliveries WHERE chat_id = ?", (chat_id,)
+        )
+        return (await cursor.fetchone())[0]
+
     async def count_new_orders(self, since: str, until: str | None = None) -> int:
         """Сколько заказов впервые увидели за период — для сводки за сутки."""
         if until is None:

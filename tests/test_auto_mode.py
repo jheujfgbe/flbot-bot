@@ -374,12 +374,21 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
             "auto_delivery": False,
             "lightning": True,
             "connects_pace": 2,
+            "price_level": "mid",
         }
         # темп коннектов — тоже личный: у пользователя свой, у владельца не тронут
         await app.cb_auto(FakeCallback(USER, "cfg:pace"))
         assert (await app.person_auto(USER)).connects_pace == 3
         assert (await db.kv_get(f"{bot_module.AUTO_KV}:{USER}"))["connects_pace"] == 3
         assert app.config.auto.connects_pace == 2
+        # цена в отклике — его выбор: по кругу середина → верх → минимум
+        await app.cb_auto(FakeCallback(USER, "cfg:price"))
+        assert await app.price_level(USER) == "top"
+        await app.cb_auto(FakeCallback(USER, "cfg:price"))
+        assert await app.price_level(USER) == "min"
+        assert (await db.kv_get(f"{bot_module.AUTO_KV}:{USER}"))["price_level"] == "min"
+        assert app.config.auto.price_level == "mid" and await app.price_level(OWNER) == "mid"
+        assert "минимум бюджета" in await app.mode_text(USER)
         # режим владельца не тронут
         assert app.config.mode == "manual" and app.config.auto.lightning
         assert await app.person_mode(OWNER) == "manual"
@@ -396,9 +405,11 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
             "cfg:auto_delivery",
             "cfg:lightning",
             "cfg:pace",
+            "cfg:price",
         ]
         labels = [button.text for row in panel.inline_keyboard for button in row]
         assert "● 🤖 Авто" in labels and "▪ ✋ Ручной" in labels and "⚡ Молния: вкл ✅" in labels
+        assert "💰 Цена в отклике: минимум бюджета" in labels
         assert "твой личный" in await app.mode_text(USER)
         assert "Входа на Kwork нет" in await app.mode_text(USER)
 

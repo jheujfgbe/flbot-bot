@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,19 @@ RUB_RATES: dict[str, float] = {"RUB": 1.0, "USD": 80.0, "EUR": 90.0}
 # Биржи убирают из выдачи закрытые заказы и те, где нашли исполнителя; круг скана идёт 4–5 минут,
 # часа хватает с запасом на перезапуск бота и одну-две неудачные загрузки каталога.
 LIVE_WINDOW_SEC = 60 * 60
+
+# Какую цену называть в отклике: низ, середину или верх бюджета заказа. Уровень у каждого человека
+# свой — кнопка «💰 Цена в отклике» в «🎛 Режим»; в письме и в форме на бирже стоит одна и та же сумма.
+PRICE_LEVELS = ("min", "mid", "top")
+
+
+def _round_price(value: float, width: float) -> float:
+    """Середина диапазона круглым числом — шаг не крупнее двадцатой части диапазона, чтобы округление
+    не свелось к одной из границ: 1 000–1 300 ₽ дают 1 150, а не 1 000 или 1 300."""
+    for step in (1000, 100, 10):
+        if width >= step * 20:
+            return float(math.floor(value / step + 0.5) * step)
+    return float(math.floor(value + 0.5))  # 32,5 $ → 33, а не 32
 
 
 class Order(BaseModel):
@@ -111,17 +125,24 @@ class Order(BaseModel):
             rubles = _amount(self.in_rub(self.budget) or 0.0)
         return f"{text} · ≈ {rubles} ₽"
 
-    @property
-    def offer_price(self) -> float | None:
-        """Какую цену назвать в отклике: нижнюю границу бюджета заказа — не выше его.
+    def offer_price(self, level: str = "mid") -> float | None:
+        """Какую цену назвать в отклике на этом уровне — всегда в пределах бюджета заказа.
 
-        Прежде цена ставилась чуть выше минимума («самая низкая выглядит как демпинг»). Настоящие
-        отклики это опровергли: за четыре дня заказчики открыли 10 писем из 26 и не наняли ни разу,
-        а в четырёх из девяти прочитанных цена стояла выше бюджета — 3 800 ₽ на заказ за 3 000.
-        У исполнителя без отзывов заказчик сверяет цену с бюджетом первым делом.
+        «min» — нижняя граница, «top» — верхняя, «mid» — середина диапазона круглым числом.
+        До 25 декабря 2026 всегда шла нижняя граница: настоящие отклики показали, что цену выше
+        бюджета заказчик не читает (3 800 ₽ на заказ за 3 000), но минимум он читает как демпинг —
+        «он берёт минимальную цену», владелец 25 декабря. Теперь по умолчанию середина, а уровень
+        каждый выбирает кнопкой «💰 Цена в отклике» в «🎛 Режим».
         """
         low, high = self.budget_min, self.budget_max
-        return float(low) if low is not None else high
+        if low is None:
+            return float(high) if high is not None else None
+        if level == "min" or high is None or high <= low:
+            return float(low)
+        if level == "top":
+            return float(high)
+        middle = _round_price((low + high) / 2, high - low)
+        return float(min(max(middle, low), high))  # округление не должно вывести за бюджет
 
 
 def _amount(value: float) -> str:

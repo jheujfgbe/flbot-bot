@@ -321,7 +321,9 @@ class Pipeline:
         persona: Persona,
         previous_replies: list[str] | tuple[str, ...] = (),
         allow_draft: bool = True,
+        price_level: str = "mid",
     ) -> Processed:
+        """price_level — какую цену назвать в письме: у того, под чью анкету пишется черновик, своя."""
         verdict = self.filters.check(order)
         if not verdict.ok:
             return Processed(order, verdict)
@@ -339,6 +341,7 @@ class Pipeline:
                 persona.as_text(),
                 previous_replies,
                 with_cases=bool(persona.cases),
+                price_level=price_level,
             )
         except EngineError as exc:
             return Processed(order, verdict, note=humanize(exc), busy=isinstance(exc, EngineBusy))

@@ -332,7 +332,7 @@ async def test_unparseable_answer_costs_one_more_call():
 
 
 async def test_best_of_three_is_returned_when_the_model_keeps_failing():
-    order = _order(budget_min=15_000, budget_max=45_000, currency="RUB")  # цена для отклика — 15 000 ₽
+    order = _order(budget_min=5_000, budget_max=25_000, currency="RUB")  # цена для отклика — 15 000 ₽
     at_price = GOOD_REPLY.replace("цена — 4 000 ₽.", "цена — 15 000 ₽.")
     silent = at_price.replace("или только выбранные?", "или только выбранные.")  # одна ошибка
     wrong_price = silent.replace("15 000", "4 500")  # две: цена и без вопроса
@@ -370,11 +370,20 @@ async def test_model_sees_how_previous_letters_started():
 
 
 async def test_price_for_the_form_is_spelled_out_for_the_model():
-    engine = Sequence([GOOD_PARTS])
+    """Какую цену называть в письме, модель узнаёт из задания: сумма та, что уйдёт в форму.
+    По умолчанию — середина бюджета (25 декабря 2026 владелец забраковал минимум: «он берёт
+    минимальную цену»); уровень у каждого человека свой."""
     order = _order(budget_min=15_000, budget_max=45_000, currency="RUB")
+    engine = Sequence([GOOD_PARTS])
     await assess_and_propose(chain_with(engine), order, PERSONA.as_text())
-    assert "Цена для отклика: 15\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
+    assert "Цена для отклика: 30\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
     assert "Бюджет: от 15\u00a0000 до 45\u00a0000 ₽\n" in engine.prompts[0]
+    engine = Sequence([GOOD_PARTS])
+    await assess_and_propose(chain_with(engine), order, PERSONA.as_text(), price_level="min")
+    assert "Цена для отклика: 15\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
+    engine = Sequence([GOOD_PARTS])
+    await assess_and_propose(chain_with(engine), order, PERSONA.as_text(), price_level="top")
+    assert "Цена для отклика: 45\u00a0000 ₽ — назови в письме ровно её" in engine.prompts[0]
 
 
 async def test_insisting_owner_overrules_the_model_refusal():

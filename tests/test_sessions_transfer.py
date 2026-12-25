@@ -455,8 +455,9 @@ async def test_send_uses_only_the_draft_written_for_this_user(tmp_path):
 
 
 async def test_draft_written_with_another_offer_price_is_repriced_before_it_goes(tmp_path):
-    """Черновик писался, когда цена для отклика ставилась выше минимума диапазона. Перед отправкой
-    сумма в письме — та, что уйдёт в форму: заказчик не должен увидеть две разные."""
+    """Черновик писался, когда цена для отклика считалась иначе. Перед отправкой сумма в письме —
+    та, что уйдёт в форму: заказчик не должен увидеть две разные. Цена зависит от уровня, который
+    человек выбрал кнопкой (25 декабря 2026 по умолчанию середина бюджета, а не минимум)."""
     db = await Database.open(tmp_path / "bot.db")
     try:
         app = make_app(db)
@@ -466,9 +467,13 @@ async def test_draft_written_with_another_offer_price_is_repriced_before_it_goes
         old = "Сделаю тестирование сервиса за пять дней. Цена — 3 800 ₽.\n\nКакой тип сервера?"
         await db.save_proposal("kwork", "1", old, persona_key="")
         stored, problem = await app.draft_for_send(order, 1)
-        assert problem is None and stored["text"] == old.replace("3 800", "3 000")
+        assert problem is None and stored["text"] == old.replace("3 800", "6 000")  # середина
         assert (await db.get_proposal("kwork", "1", ""))["text"] == stored["text"]  # и в базе тоже
-        fresh = old.replace("3 800", "3 000")
+        # человек переключил уровень — готовый черновик переклеится на новую цену
+        app.config.auto.price_level = "top"
+        stored, _ = await app.draft_for_send(order, 1)
+        assert stored["text"] == old.replace("3 800", "9 000")
+        fresh = old.replace("3 800", "9 000")
         await db.save_proposal("kwork", "1", fresh, persona_key="")
         stored, problem = await app.draft_for_send(order, 1)
         assert stored["text"] == fresh  # письмо со своей ценой не трогают

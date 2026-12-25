@@ -174,6 +174,12 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
                     callback_data="cfg:pace",
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text=f"💰 Цена в отклике: {PRICE_TITLES[auto.price_level]}",
+                    callback_data="cfg:price",
+                )
+            ],
         ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -181,6 +187,13 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
 def _pace(pace: int) -> str:
     """«одному» / «два» / «три» — сколько коннектов в день тратит бот."""
     return {1: "одному", 2: "два", 3: "три"}.get(pace, str(pace))
+
+
+PRICE_TITLES = {
+    "min": "минимум бюджета",
+    "mid": "середина бюджета",
+    "top": "верх бюджета",
+}
 
 
 def digest_keyboard(

@@ -102,19 +102,28 @@ async def drained(app) -> None:
 # --- цена и срок в отклике ---
 
 
-def test_offer_price_never_exceeds_what_the_client_offers():
-    """Раньше цена стояла чуть выше минимума диапазона. Настоящие отклики (2026-12-12): заказчики
-    открыли 10 писем из 26, не наняли ни разу, а в четырёх из девяти цена была выше бюджета."""
+def test_offer_price_stays_inside_the_budget_whatever_the_level():
+    """Цена в отклике — всегда в пределах бюджета: настоящие отклики (2026-12-12) показали, что
+    цену выше бюджета заказчик не читает (3 800 ₽ на заказ за 3 000). А минимум, который стоял
+    всегда, забраковал владелец 25 декабря 2026 — «он берёт минимальную цену»: теперь середина."""
 
-    def price(low, high):
+    def price(low, high, level="mid"):
         order = Order(platform="kwork", external_id="1", title="Т", budget_min=low, budget_max=high)
-        return order.offer_price
+        return order.offer_price(level)
 
-    assert price(1000, 3000) == 1000  # 3 800 ₽ на заказ за 3 000 больше не повторится
-    assert price(5000, 10_000) == 5000
-    assert price(10_000, 50_000) == 10_000
-    assert price(1000, 1100) == 1000
-    assert price(5000, 5000) == 5000
+    assert price(1000, 3000) == 2000  # середина диапазона круглым числом
+    assert price(5000, 10_000) == 7500
+    assert price(10_000, 50_000) == 30_000
+    assert price(1000, 1300) == 1150  # узкий диапазон — шаг мельче, не к границе
+    assert price(5000, 5000) == 5000  # без диапазона уровень ничего не меняет
+    assert price(15, 50) == 33  # долларовый заказ — целое число
+    assert price(1000, 3000, "min") == 1000 and price(1000, 3000, "top") == 3000
+    assert price(5000, 5000, "top") == 5000 and price(5000, 5000, "min") == 5000
+    assert Order(platform="kwork", external_id="1", title="Т").offer_price("top") is None
+    for low in (100, 500, 1000, 1500, 5000, 20_000):
+        for high in (low, low * 1.2, low * 2, low * 3, low * 5):
+            for level in ("min", "mid", "top"):
+                assert low <= price(low, high, level) <= high, (low, high, level)
     assert price(None, 2000) == 2000  # один бюджет — его и называем
     assert price(None, None) is None
 
@@ -640,7 +649,8 @@ async def test_the_very_first_reply_is_shown_before_it_goes(tmp_path, monkeypatc
         monkeypatch.setattr(bot_module, "prepare_offer", prepare)
         monkeypatch.setattr(bot_module, "submit_offer", submit)
         await app.cb_send(FakeCallback(1, "send:kwork:1"))
-        assert prepared == [(REPLY, 5000, 2)] and submitted == []  # снимок и подтверждение; цена — бюджет
+        # снимок и подтверждение; цена — середина бюджета
+        assert prepared == [(REPLY, 7500, 2)] and submitted == []
         await app.cb_send_go(FakeCallback(1, "sendgo:kwork:1"))
         assert submitted == [REPLY]
         assert (await app.stats.snapshot())["today"]["sent"] == 1
