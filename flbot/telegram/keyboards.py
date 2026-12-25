@@ -549,14 +549,19 @@ def assistant_chat_keyboard(button: str = "", callback: str = "") -> InlineKeybo
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def home_keyboard(notify_paused: bool, *, summary: bool = False) -> InlineKeyboardMarkup:
+def home_keyboard(
+    notify_paused: bool, *, summary: bool = False, waiting: int = 0
+) -> InlineKeyboardMarkup:
     """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день» (у владельца): вечерняя
-    сводка приходит сама, а эту можно попросить в любой момент."""
+    сводка приходит сама, а эту можно попросить в любой момент. waiting — сколько заказчиков ждут
+    ответа в чате: больше нуля — кнопка «💬 Ждут ответа»."""
     notify = InlineKeyboardButton(
         text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
         callback_data="home:notify",
     )
     tail = [[notify, InlineKeyboardButton(text="🧭 Ассистент", callback_data="ast:step")]]
+    if waiting:  # заказчик, который написал первым, терять нельзя — кнопка видна сразу
+        tail.insert(0, [InlineKeyboardButton(text="💬 Ждут ответа", callback_data="home:waiting")])
     if summary:  # отдельной строкой: трём длинным кнопкам в ряду тесно на телефоне
         tail.append([InlineKeyboardButton(text="📊 Сводка за день", callback_data="home:summary")])
     return InlineKeyboardMarkup(
@@ -683,6 +688,18 @@ def chat_keyboard(login: str, *, drafted: bool, url: str = "") -> InlineKeyboard
     if url:
         rows.append([InlineKeyboardButton(text="🔗 Открыть чат на Kwork", url=url)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def waiting_keyboard(login: str, url: str) -> InlineKeyboardMarkup:
+    """Заказчик ждёт ответа: кнопки ответа и «✅ Уже ответил» — снять напоминание, когда ответ дан
+    не через бота."""
+    board = chat_keyboard(login, drafted=False, url=url)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            *board.inline_keyboard,
+            [InlineKeyboardButton(text="✅ Уже ответил", callback_data=f"chat:done:{login}")],
+        ]
+    )
 
 
 def chat_confirm_keyboard(login: str) -> InlineKeyboardMarkup:

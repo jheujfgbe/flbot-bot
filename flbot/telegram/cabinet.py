@@ -48,7 +48,7 @@ from flbot.platforms.kwork_cabinet import (
     send_chat_message,
 )
 from flbot.telegram.access import USERS_KEY
-from flbot.telegram.keyboards import chat_confirm_keyboard, chat_keyboard
+from flbot.telegram.keyboards import chat_confirm_keyboard, chat_keyboard, waiting_keyboard
 
 log = logging.getLogger(__name__)
 esc = html.escape
@@ -58,6 +58,15 @@ CHATS_KV = "chats"  # чат → {имя заказчика: {"mid": после�
 CHAT_OK_KV = "chat_ok"  # чат → отправка сообщения в чат Kwork с этого аккаунта подтверждена
 DELIVERED_KV = "delivered"  # чат → {проект: когда работа ушла заказчику в чат}
 AUTOQUEUE_KV = "autoqueue"  # [[чат, биржа, id, когда]] — оформленные заказы, ждущие свободного слота
+WAITING_KV = "chat_waiting"  # чат → {заказчик: {"at", "reminded", "mid", "done"}} — см. _fresh_wait
+WAIT_REMIND_SEC = 3 * 3600  # заказчик ждёт ответа так долго — напомнить
+WAIT_REPEAT_SEC = 12 * 3600  # и повторять не чаще
+# 25 декабря 2026: на 33 отклика в чат написал один заказчик — и ответ ему ни разу не ушёл: бот принёс
+# сообщение и готовый ответ, человек кнопку не нажал, и бот об этом больше не говорил.
+WAITING_TEXT = (
+    "💬 <b>Заказчик ждёт ответа</b> — уже {ago}. Ответьте — или нажмите «✅ Уже ответил», "
+    "если уже написали ему с сайта."
+)
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")  # имя заказчика: им адресуются чат и кнопки
 CABINET_PEOPLE = 6  # сколько кабинетов читать за один круг
 CABINET_FIRST_SEC = 40  # после запуска первый круг по кабинетам — не сразу вместе со сканом
@@ -107,6 +116,29 @@ def _rounds(count: int) -> str:
     if count % 10 == 1 and count % 100 != 11:
         return f"{count} круг"
     return f"{count} {'круга' if count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14} else 'кругов'}"
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    return few if count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14} else many
+
+
+def _fresh_wait(at: float, mid: str = "") -> dict:
+    """Заказчик ждёт с момента at; mid — последнее сообщение переписки, каким его видел список чатов
+    (для «✅ Уже ответил»: отметка держится, пока заказчик не напишет новое)."""
+    return {"at": at, "reminded": 0, "mid": mid, "done": False}
+
+
+def _ago(seconds: float) -> str:
+    """«несколько минут», «полчаса», «3 часа», «2 дня» — сколько заказчик ждёт ответа."""
+    hours = int(max(seconds, 0) // 3600)
+    if hours < 1:
+        return "полчаса" if seconds >= 25 * 60 else "несколько минут"
+    if hours < 24:
+        return f"{hours} {_plural(hours, 'час', 'часа', 'часов')}"
+    days = hours // 24
+    return f"{days} {_plural(days, 'день', 'дня', 'дней')}"
 
 
 async def write_chat_reply(chain, persona: str, offer: OfferState | None, history: list[ChatMessage]) -> str:
@@ -223,6 +255,10 @@ class CabinetMixin:
                 await self.refresh_connects(chat_id)  # месячный запас откликов читаем тем же входом
             except Exception:  # noqa: BLE001 — чужой кабинет не должен остановить остальных
                 log.exception("кабинет Kwork не проверился у чата %s", chat_id)
+            try:
+                await self.remind_waiting(chat_id)  # заказчик, который ждёт ответа дольше трёх часов
+            except Exception:  # noqa: BLE001 — напоминание не должно остановить круг
+                log.exception("напоминание о ждущем заказчике не вышло у чата %s", chat_id)
         if problems:
             shown = [f"— {whose}: {esc(error)}" for whose, error in problems[:5]]
             await self.say(
@@ -556,8 +592,105 @@ class CabinetMixin:
             fresh[conv.login] = {"mid": latest or conv.last_mid}
             if incoming:
                 await self.customer_wrote(chat_id, conv, incoming, read.messages)
+        if chats and actor_id:
+            # Список читался: чьё сообщение в переписке последнее, видно прямо из него. Так подхватываются
+            # и те, кто написал раньше, чем бот стал это помнить, — временем их же сообщения.
+            waiting = await self.waiting_all(chat_id)
+            for conv in chats:
+                if conv.is_support or conv.is_moderator or not LOGIN.match(conv.login or ""):
+                    continue
+                if not conv.last_from:
+                    continue  # биржа не сказала, кто писал последним: уже записанного не трогаю
+                if conv.last_from == actor_id:
+                    waiting.pop(conv.login, None)  # ответили прямо на Kwork, минуя бота
+                    continue
+                note = waiting.get(conv.login)
+                if note is None or (note.get("done") and note.get("mid") != conv.last_mid):
+                    wrote = conv.last_time or time.time()
+                    waiting[conv.login] = _fresh_wait(min(wrote, time.time()), conv.last_mid)
+                elif not note.get("done"):
+                    note["mid"] = conv.last_mid
+            await self.save_waiting(chat_id, waiting)
         if fresh != known:
             await self.db.kv_set(f"{CHATS_KV}:{chat_id}", fresh)
+
+    # --- заказчик написал и ждёт ответа ---
+
+    async def waiting_all(self, chat_id: int) -> dict:
+        """Все записи о ждущих, вместе с теми, кого человек отметил «✅ Уже ответил»: отметка живёт,
+        пока заказчик не напишет новое, — иначе список чатов возвращал бы её обратно."""
+        kept = await self.db.kv_get(f"{WAITING_KV}:{chat_id}", {})
+        kept = kept if isinstance(kept, dict) else {}
+        return {login: note for login, note in kept.items() if isinstance(note, dict)}
+
+    async def waiting_of(self, chat_id: int) -> dict:
+        """Заказчики, которые написали и ответа ещё не получили: {имя: запись из _fresh_wait}."""
+        kept = await self.waiting_all(chat_id)
+        return {login: note for login, note in kept.items() if not note.get("done")}
+
+    async def save_waiting(self, chat_id: int, kept: dict) -> None:
+        if kept:
+            await self.db.kv_set(f"{WAITING_KV}:{chat_id}", kept)
+        else:
+            await self.db.kv_delete(f"{WAITING_KV}:{chat_id}")
+
+    async def note_waiting(self, chat_id: int, login: str, *, at: float, mid: str = "") -> None:
+        """Заказчик написал: с этого момента он ждёт. Уже ждёт — время первого сообщения остаётся;
+        после «✅ Уже ответил» — ждёт заново."""
+        kept = await self.waiting_all(chat_id)
+        note = kept.get(login)
+        if note is None or note.get("done"):
+            kept[login] = _fresh_wait(at or time.time(), mid)
+            await self.save_waiting(chat_id, kept)
+
+    async def clear_waiting(self, chat_id: int, login: str) -> None:
+        """Ответ ушёл заказчику — записи больше нет."""
+        kept = await self.waiting_all(chat_id)
+        if login in kept:
+            del kept[login]
+            await self.save_waiting(chat_id, kept)
+
+    async def dismiss_waiting(self, chat_id: int, login: str) -> None:
+        """«✅ Уже ответил»: ответ дан не через бота — не напоминать, но запись остаётся (см. waiting_all)."""
+        kept = await self.waiting_all(chat_id)
+        if login in kept and not kept[login].get("done"):
+            kept[login]["done"] = True
+            await self.save_waiting(chat_id, kept)
+
+    async def remind_waiting(self, chat_id: int) -> None:
+        """Ждёт дольше WAIT_REMIND_SEC — сообщение с кнопками ответа; повтор — не чаще WAIT_REPEAT_SEC.
+        Не ушло (чат недоступен) — попробует в следующем круге."""
+        now = time.time()
+        kept = await self.waiting_all(chat_id)
+        for login, note in kept.items():
+            if note.get("done"):
+                continue
+            if now - note.get("at", now) < WAIT_REMIND_SEC:
+                continue
+            if now - note.get("reminded", 0) < WAIT_REPEAT_SEC:
+                continue
+            if not await self.show_waiting_one(chat_id, login, note):
+                continue
+            note["reminded"] = time.time()
+            await self.db.kv_set(f"{WAITING_KV}:{chat_id}", kept)
+
+    async def show_waiting_one(self, chat_id: int, login: str, note: dict) -> bool:
+        """Заказчик ждёт — с кнопками ответа. Ушло ли сообщение."""
+        ago = _ago(time.time() - note.get("at", time.time()))
+        return await self.say(
+            chat_id,
+            WAITING_TEXT.format(ago=ago) + f"\n👤 {esc(login)}",
+            reply_markup=waiting_keyboard(login, CHAT_URL.format(login=quote(login, safe=""))),
+        )
+
+    async def show_waiting(self, chat_id: int, answer) -> None:
+        """Кнопка «💬 Ждут ответа» на «Главном»: каждый ждущий — со своими кнопками, дольше всех — первым."""
+        kept = await self.waiting_of(chat_id)
+        if not kept:
+            await answer("💬 Никто не ждёт ответа — заказчики, которые писали, ответ получили.")
+            return
+        for login, note in sorted(kept.items(), key=lambda item: item[1].get("at", 0)):
+            await self.show_waiting_one(chat_id, login, note)
 
     async def customer_wrote(
         self, chat_id: int, conv: Conversation, incoming: list[ChatMessage], history: list[ChatMessage]
@@ -565,6 +698,7 @@ class CabinetMixin:
         """Сообщение заказчика — сразу, файлы следом, готовый ответ — как напишет модель."""
         offer = await self.offer_for_customer(chat_id, conv.user_id, conv.login)
         self._chat_inbox[(chat_id, conv.login)] = {"offer": offer, "history": history[-HISTORY:]}
+        await self.note_waiting(chat_id, conv.login, at=incoming[0].time, mid=conv.last_mid)
         lines = ["💬 <b>Заказчик написал в чате Kwork</b>", "👤 " + esc(conv.login)]
         if offer is not None and offer.title:
             lines[-1] += f" · «{esc(offer.title[:60])}»"
@@ -647,6 +781,7 @@ class CabinetMixin:
                 ),
             )
             return False
+        await self.clear_waiting(chat_id, login)  # заказчик получил ответ — напоминать не о чем
         self._chat_drafts.pop((chat_id, login), None)
         if not await self.db.kv_get(f"{CHAT_OK_KV}:{chat_id}", False):
             await self.db.kv_set(f"{CHAT_OK_KV}:{chat_id}", True)
@@ -668,6 +803,11 @@ class CabinetMixin:
             return
         if not LOGIN.match(login):
             await callback.answer("Не понял, какому заказчику отвечать", show_alert=True)
+            return
+        if action == "done":  # «✅ Уже ответил»: ответ дан не через бота — напоминание не нужно
+            await self.dismiss_waiting(chat_id, login)
+            await self._clear_markup(callback)
+            await callback.answer("Понял — больше не напоминаю")
             return
         if not await self.can_send("kwork", chat_id):
             await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)

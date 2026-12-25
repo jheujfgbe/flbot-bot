@@ -3264,6 +3264,8 @@ class BotApp(CabinetMixin):
             else "✍️ Готовых к отправке нет — нажми «✍️ отклик» у заказа, черновик пишется минуту."
         )
         lines.append(f"📤 Твои отклики: {len(await self.replied_keys(chat_id))}")
+        if waiting := len(await self.waiting_of(chat_id)):
+            lines.append(f"💬 Ждут ответа заказчики: {_orders(waiting)} — нажми «💬 Ждут ответа»")
         auto = await self.auto_line(chat_id)
         if auto:
             lines.append(auto)
@@ -3279,7 +3281,14 @@ class BotApp(CabinetMixin):
     async def cmd_home(self, message: Message) -> None:
         text, muted = await self.home_text(message.chat.id)
         # Сводка приходит вечером сама, но владельцу доступна и в любой момент — за кнопкой.
-        await message.answer(text, reply_markup=home_keyboard(muted, summary=self.is_owner(message.chat.id)))
+        await message.answer(
+            text,
+            reply_markup=home_keyboard(
+                muted,
+                summary=self.is_owner(message.chat.id),
+                waiting=len(await self.waiting_of(message.chat.id)),
+            ),
+        )
 
     async def cb_home(self, callback: CallbackQuery) -> None:
         """Кнопки экрана «🏠 Главное»: тот же экран командой, но в ответ на нажатие."""
@@ -3295,6 +3304,8 @@ class BotApp(CabinetMixin):
             await self.show_jobs(chat_id, answer)
         elif action == "notify":
             await self.show_notify(chat_id, answer)
+        elif action == "waiting":
+            await self.show_waiting(chat_id, answer)
         elif action == "summary":
             if self.is_owner(chat_id):
                 await answer(await self.summary_text())
