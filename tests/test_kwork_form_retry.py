@@ -238,3 +238,14 @@ def test_chosen_list_is_reopened_before_the_event_if_it_closed():
         "#step2_work_time_chosen .chosen-single",  # закрылся, пока пытались кликнуть, — открыли снова
     ]
     assert page.log[-1][0] == "mouseup"
+
+
+def test_kwork_invented_before_rubrics_goes_into_the_native_one():
+    """Кворки от 12 декабря с пустой рубрикой: иначе на первом таком очередь останавливается —
+    «не нашлась подрубрика «»» — и до остальных не доходит."""
+    native = (pub.PARENT_NAME, pub.TYPE_PARENT, pub.CATEGORY)
+    assert pub.find_rubric(None, "") == native and pub.find_rubric(None, "  ") == native
+    assert pub.find_rubric(None, pub.CATEGORY_NAME) == native
+    nowhere = SimpleNamespace(evaluate=lambda *_args: [], wait_for_timeout=lambda *_ms: None)
+    with pytest.raises(pub.FormProblem, match="не нашлась подрубрика «Пение»"):
+        pub.find_rubric(nowhere, "Пение")

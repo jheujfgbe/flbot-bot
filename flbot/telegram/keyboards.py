@@ -182,6 +182,18 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=f"🛒 Авто-кворки: {_on_off(auto.auto_kworks)}",
+                    callback_data="cfg:auto_kworks",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🖼 Авто-примеры: {_on_off(auto.auto_samples)}",
+                    callback_data="cfg:auto_samples",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=f"🔌 Коннекты Kwork: по {_pace(auto.connects_pace)} в день",
                     callback_data="cfg:pace",
                 )

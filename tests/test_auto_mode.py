@@ -374,6 +374,8 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
             "auto_delivery": False,
             "lightning": True,
             "auto_chat": False,
+            "auto_kworks": False,
+            "auto_samples": False,
             "connects_pace": 2,
             "price_level": "mid",
         }
@@ -406,6 +408,8 @@ async def test_each_person_has_their_own_mode_and_switches(tmp_path):
             "cfg:auto_delivery",
             "cfg:lightning",
             "cfg:auto_chat",
+            "cfg:auto_kworks",
+            "cfg:auto_samples",
             "cfg:pace",
             "cfg:price",
         ]

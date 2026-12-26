@@ -361,6 +361,8 @@ PAUSES = ((30, 60), (180, 360))  # минуты паузы после перво
 AUTO_STOPPED_KV = "auto_stopped"  # чат → бот сам выключил авто-отклики: напоминать, пока не включит
 OWNER_REPLIES_KV = "owner_replies_on"  # бот уже один раз включил владельцу авто-отклики по его просьбе
 OWNER_FULL_AUTO_KV = "owner_full_auto_on"  # …и один раз — полную автоматизацию: режим «Авто» и «Авто-сдачу»
+OWNER_EVERYTHING_KV = "owner_everything_on"  # …и один раз — всё остальное: чат, кворки, примеры, уведомления
+AUTOPUB_KV = "autopub"  # вид:чат → {at, tries, last}: когда повторить авто-постановку и о чём уже сказали
 # Коннекты Kwork — месячный запас откликов аккаунта: у новичка 30, каждое предложение заказчику
 # стоит один, докупить их нельзя, норма возобновляется раз в 30 дней. В декабре 2026 запас ушёл
 # за десять дней, и с 10-го по 22-е отклик с аккаунта не уходил ни сам, ни кнопкой — а бот писал
@@ -439,6 +441,26 @@ KWORKS_ONLY_TWINS = (
     "↷ <b>Ничего не ставил</b>: всё, что ждёт ({count}), — те же услуги, что уже на бирже. "
     "Оставил их в «🛒 Кворки» — ставить ли, реши сам."
 )
+# Авто-постановка: придуманное уходит на Kwork само, без кнопки человека. После сбоя — повтор по
+# расписанию: сперва чаще, потом раз в несколько часов; о той же ошибке второй раз — одной строкой.
+AUTOPUB_FIRST_SEC = 90  # после запуска первый круг — не сразу вместе со сканом и чтением кабинета
+AUTOPUB_GAP_SEC = 120  # пауза между кругами: новое придуманное замечается через пару минут
+AUTOPUB_DELAYS = (600, 1800, 3600)  # секунды до повтора после первой, второй и третьей неудачи
+AUTOPUB_REPEAT_SEC = 3 * 3600  # дальше — раз в три часа, пока не выйдет или человек не выключит
+KWORKS_AUTO_PUBLISHING = (
+    "🤖 Ставлю на Kwork сам, по очереди: {count}. На каждый — пара минут, снимки и результат "
+    "приходят сюда."
+)
+SAMPLES_AUTO_PUBLISHING = (
+    "🤖 Сохраняю в портфолио Kwork сам, по очереди: {count}. Снимки и результат приходят сюда."
+)
+SAMPLES_AUTO_PUBLISHED = (
+    "✅ <b>Готово: сохранено {placed} из {total}</b>. Kwork готовит примеры к показу несколько часов."
+)
+AUTOPUB_RETRY = (
+    "Попробую ещё раз сам: сначала через 10 минут, потом реже. От тебя ничего не нужно."
+)
+AUTOPUB_QUIET = "↻ {what} опять не вышло — та же причина ({reason}). Попробую ещё раз сам."
 # Вход на биржу с телефона: страница открыта на сервере, человек ведёт её по снимку.
 PHONE_TTL_SEC = 600  # сколько страница входа ждёт человека
 PHONE_LIMIT = 3  # столько страниц входа открыто сразу на всех: сервер не резиновый
@@ -532,6 +554,17 @@ BATCH_DONE = {
         "«📤 Заполнить форму на Kwork» и «✅ Сохранить»; не нравится — «🔄 Другой вариант» под карточкой."
     ),
 }
+# …а с включённой авто-постановкой на биржу придуманное уходит само — человек читает, что происходит
+BATCH_DONE_AUTO = {
+    KW: lambda made: (
+        f"✅ <b>Готово: {kworks_count(made)} решения</b> — ставлю на Kwork сам, по очереди: снимки и "
+        "результат придут сюда."
+    ),
+    PF: lambda made: (
+        f"✅ <b>Готово: {samples_count(made)}</b> — сохраняю в портфолио Kwork сам, по очереди: "
+        "снимки и результат придут сюда."
+    ),
+}
 # …и когда человек жмёт кнопку второй раз, не дождавшись партии.
 BATCH_BUSY = {
     KW: "Уже придумываю пять кворков — это несколько минут",
@@ -574,7 +607,11 @@ AUTO_SWITCHES = {
     "auto_delivery": "Авто-сдача",
     "lightning": "Молния",
     "auto_chat": "Авто-ответы в чате",
+    "auto_kworks": "Авто-кворки",
+    "auto_samples": "Авто-примеры",
 }  # переключатели автоматики: поле AutoConfig → название в боте
+# Каким переключателем что ставится на Kwork без кнопки человека
+PUBLISH_SWITCH = {KW: "auto_kworks", PF: "auto_samples"}
 # Кто отправляет отклики сам: «Молния» — лучшие заказы в любом режиме, кроме паузы;
 # «Авто-отклики» — все подходящие, но только в режиме «Авто»
 AUTO_SENT = {
@@ -606,9 +643,19 @@ AUTO_ON = {
         "отправки. Со ссылкой, телефоном или переходом в другой мессенджер ответ не уйдёт — его "
         "пришлю тебе. После двух неудач подряд переключатель выключится сам."
     ),
+    "auto_kworks": (
+        "🛒 Авто-кворки включены: каждый придуманный кворк бот сам ставит на Kwork — заполняет "
+        "форму и нажимает «Готово», снимки и результат приходят сюда. Если Kwork не отвечает, "
+        "бот повторит сам. Работает в любом режиме, кроме паузы."
+    ),
+    "auto_samples": (
+        "🖼 Авто-примеры включены: каждый придуманный пример работы бот сам сохраняет в портфолио "
+        "Kwork — загружает картинки и нажимает «Сохранить», снимки и результат приходят сюда. Если "
+        "Kwork не отвечает, бот повторит сам. Работает в любом режиме, кроме паузы."
+    ),
 }
 # Что работает в любом режиме, кроме паузы: про режим «Авто» предупреждать не нужно
-ANY_MODE = ("lightning", "auto_chat")
+ANY_MODE = ("lightning", "auto_chat", "auto_kworks", "auto_samples")
 JOB_ICONS = {
     "running": "⏳",
     "waiting": "⏸",
@@ -732,6 +779,24 @@ class ScanStats:
     passed: int = 0
     drafted: int = 0
     delivered: int = 0
+
+
+@dataclass
+class PublishOutcome:
+    """Итог очереди на Kwork: сколько поставлено и сколько близнецов пропущено, остановилась ли
+    очередь из-за сбоя, ждёт ли ответа человека («получилось?») и каков текст сбоя — по нему
+    авто-постановка узнаёт ту же ошибку и повторяет коротко."""
+
+    placed: int = 0
+    twins: int = 0
+    stopped: bool = False
+    unconfirmed: bool = False
+    failure: str = ""
+
+
+def _sentence(text: str) -> str:
+    """Первое предложение текста, недлинно — для журнала и короткого повтора о той же ошибке."""
+    return re.split(r"(?<=[.!?])\s", text.strip(), maxsplit=1)[0][:140]
 
 
 def make_archive(folder: Path) -> Path | None:
@@ -1153,8 +1218,14 @@ class BotApp(SectionsMixin, CabinetMixin):
                 f" · 📦 авто-сдача: {'вкл' if auto.auto_delivery else 'выкл'}"
             )
         sending = await self.auto_line(chat_id)
-        if await self.automation_for(chat_id) and (await self.person_auto(chat_id)).auto_chat:
-            switches += " · 💬 авто-ответы в чате: вкл"
+        if await self.automation_for(chat_id):
+            auto = await self.person_auto(chat_id)
+            if auto.auto_chat:
+                switches += " · 💬 авто-ответы в чате: вкл"
+            if auto.auto_kworks:
+                switches += " · 🛒 авто-кворки: вкл"
+            if auto.auto_samples:
+                switches += " · 🖼 авто-примеры: вкл"
         counts = {status: await self.db.count_orders(status) for status in ("passed", "skipped", "new")}
         jobs = {status: await self.db.job_count(status) for status in ("running", "ready", "review")}
         paused_by_owner = self.paused and not self.is_owner(chat_id)
@@ -1229,13 +1300,19 @@ class BotApp(SectionsMixin, CabinetMixin):
             "⚙️ <b>Фильтры</b> — бюджет, слова, риск: что показывать, а что нет.\n"
             "🛒 <b>Кворки</b> — свои услуги на Kwork: бот придумает кворк по анкете (или на твою "
             "тему), нарисует обложку и заполнит форму на бирже твоим входом; там же — примеры "
-            "работ для портфолио. На биржу уходит только после твоего «✅»."
+            "работ для портфолио. На биржу уходит после твоего «✅»"
+            + (
+                " — или само, если включены «Авто-кворки» и «Авто-примеры» в «🎛 Режим»."
+                if await self.automation_for(message.chat.id)
+                else "."
+            )
         )
         if not is_owner:
             text += (
                 "\n🎛 <b>Режим</b> — твой личный: ✋ ручной, 🤖 авто и ⏸ пауза. Переключатели включают "
                 "авто-отклики, авто-выполнение ТЗ (после того как заказчик оформит заказ), авто-сдачу, "
-                "авто-ответы в чате и «Молнию» — бот действует от твоего имени, с твоего входа на "
+                "авто-ответы в чате, «Молнию», а также авто-кворки и авто-примеры (придуманное бот "
+                "ставит на Kwork сам) — бот действует от твоего имени, с твоего входа на "
                 "биржу, на твой риск: правила бирж запрещают программы-автоматизаторы.\n"
             )
         if self.paid and not is_owner:
@@ -1251,7 +1328,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                     "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто / ⏸ пауза. Переключатели под ними — что бот "
                     "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ (после того как "
                     "заказчик оформит заказ), 📦 авто-сдача, 💬 авто-ответы в чате, ⚡ Молния "
-                    "(лучшие заказы — за пару минут, в любом режиме).\n"
+                    "(лучшие заказы — за пару минут, в любом режиме), 🛒 авто-кворки и 🖼 авто-примеры "
+                    "(придуманное бот ставит на Kwork сам).\n"
                     if await self.automation_for(message.chat.id)
                     else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в платном боте — у "
                     "подписчиков, каждый включает её себе сам; твой кабинет на Kwork ведёт основной "
@@ -1571,7 +1649,11 @@ class BotApp(SectionsMixin, CabinetMixin):
             f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n"
             "💬 <b>Авто-ответы в чате</b> — заказчик написал тебе первым: бот сам отправляет ему "
             "готовый ответ в чат Kwork, текст ответа приходит сюда. Работает в любом режиме, кроме "
-            "паузы; после двух неудач подряд выключается сам.\n\n"
+            "паузы; после двух неудач подряд выключается сам.\n"
+            "🛒 <b>Авто-кворки</b> и 🖼 <b>Авто-примеры</b> — придуманный кворк и пример работы бот "
+            "ставит на Kwork сам, без твоего «✅»: заполняет форму, нажимает «Готово» / «Сохранить» "
+            "и присылает снимки. Kwork не отвечает — повторит сам. Работают в любом режиме, кроме "
+            "паузы.\n\n"
             "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
             "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе. "
             "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
@@ -1713,7 +1795,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         if value:
             # Что именно теперь будет делать бот от имени этого человека — он должен прочесть.
             text = AUTO_ON[field].format(limit=auto.max_daily_replies, hourly=AUTO_HOURLY)
-            if field in ("lightning", "auto_replies", "auto_chat"):
+            if field in ("lightning", "auto_replies", "auto_chat", "auto_kworks", "auto_samples"):
                 text += " Правила бирж запрещают программы-автоматизаторы — риск блокировки на тебе."
             if field not in ANY_MODE and await self.person_mode(chat_id) != "auto":
                 text += " Переключатель заработает в режиме «Авто»."
@@ -5339,11 +5421,21 @@ class BotApp(SectionsMixin, CabinetMixin):
     async def market_panel(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
         """Панель «🛒 Кворки»: что ждёт решения и кнопки придумать новое."""
         kworks, samples = await self.market_waiting(KW, chat_id), await self.market_waiting(PF, chat_id)
+        how = "На биржу всё уходит только после твоей кнопки «✅»."
+        if await self.automation_for(chat_id):
+            auto = await self.person_auto(chat_id)
+            if auto.auto_kworks and auto.auto_samples:
+                how = "На биржу придуманное уходит само: у тебя включены «Авто-кворки» и «Авто-примеры»."
+            else:
+                how = (
+                    "На биржу всё уходит после твоей кнопки «✅» — или само, с «Авто-кворками» и "
+                    "«Авто-примерами» в «🎛 Режим»."
+                )
         text = [
             "🛒 <b>Кворки и примеры работ</b>",
             "",
             "Бот придумает услугу по твоей анкете, нарисует обложку или картинки и заполнит форму "
-            "на Kwork твоим входом. На биржу всё уходит только после твоей кнопки «✅».",
+            f"на Kwork твоим входом. {how}",
             "",
             f"🛒 Кворков ждут решения: {len(kworks)}",
         ]
@@ -5473,7 +5565,12 @@ class BotApp(SectionsMixin, CabinetMixin):
                     break
                 made += 1
             if made:
-                await self.say(chat_id, BATCH_DONE[kind](made), reply_markup=self.menu(chat_id))
+                # с авто-постановкой придуманное уйдёт на биржу само — следующим кругом, через пару минут
+                auto = getattr(await self.person_auto(chat_id), PUBLISH_SWITCH[kind]) and (
+                    await self.automation_for(chat_id)
+                )
+                done = (BATCH_DONE_AUTO if auto else BATCH_DONE)[kind]
+                await self.say(chat_id, done(made), reply_markup=self.menu(chat_id))
             return made
         finally:
             busy.discard(chat_id)
@@ -5931,20 +6028,30 @@ class BotApp(SectionsMixin, CabinetMixin):
         elif answer is not None:
             await answer(problem)
 
-    async def publish_waiting(self, chat_id: int) -> int:
-        """Кворки, ждущие решения, — на Kwork по очереди, после одного «✅ Поставить все».
+    async def publish_waiting(
+        self, chat_id: int, *, auto: bool = False, previous: str = ""
+    ) -> PublishOutcome:
+        """Кворки, ждущие решения, — на Kwork по очереди.
 
         Каждый ставится как по кнопкам «📦 Заполнить форму» и «✅ Готово», только без паузы между
         ними: снимки и результат приходят в чат после каждого. Кворк, который повторяет уже стоящий
         на бирже, не ставится и остаётся ждать решения человека. На первой неясности — Kwork не
         подтвердил создание, форма изменилась, вход пропал — останавливается: решает человек,
-        остальные ждут своих кнопок. Возвращает, сколько поставлено.
+        остальные ждут своих кнопок.
+
+        auto — то же самое без кнопки человека, с включёнными «Авто-кворками»: в конце сказано, что
+        неудачу бот повторит сам. previous — текст прошлой ошибки: та же причина снова — коротко,
+        без вступления, снимков и повторных рассказов о близнецах.
         """
         waiting = await self.market_waiting(KW, chat_id)
-        total, placed, stopped, twins = len(waiting), 0, False, 0
+        total, placed, stopped, twins, failure = len(waiting), 0, False, 0, ""
+        quiet = bool(previous)
         self._market_busy.add(chat_id)
         try:
-            await self.say(chat_id, KWORKS_PUBLISHING.format(count=total))
+            if not quiet:
+                await self.say(
+                    chat_id, (KWORKS_AUTO_PUBLISHING if auto else KWORKS_PUBLISHING).format(count=total)
+                )
             on_exchange = [  # что уже на бирже: поставленное раньше и прочитанное из кабинета
                 self.market_object(KW, item)
                 for item in (await self.market_items(KW, chat_id)).values()
@@ -5963,26 +6070,31 @@ class BotApp(SectionsMixin, CabinetMixin):
                 twin = kwork_twin(made, on_exchange)
                 if twin is not None:
                     twins += 1
-                    await self.say(
-                        chat_id,
-                        KWORK_TWIN.format(
-                            number=number,
-                            total=total,
-                            title=esc(made.title[:60]),
-                            twin=esc(twin.title[:60]),
-                        ),
-                    )
+                    if not quiet:
+                        await self.say(
+                            chat_id,
+                            KWORK_TWIN.format(
+                                number=number,
+                                total=total,
+                                title=esc(made.title[:60]),
+                                twin=esc(twin.title[:60]),
+                            ),
+                        )
                     continue
                 if not made.package_texts or not made.options:  # придуман до пакетов
                     await self.upgrade_packages(chat_id, item_id, made)
-                await self.say(
-                    chat_id, f"📦 {number} из {total}: «{esc(made.title[:60])}» — заполняю форму…"
-                )
+                if not quiet:
+                    await self.say(
+                        chat_id, f"📦 {number} из {total}: «{esc(made.title[:60])}» — заполняю форму…"
+                    )
                 result = await publish_kwork(self.sessions, chat_id, made)
-                await self.send_shots(chat_id, result)
+                self._log_published("Кворк", result, chat_id, auto)
+                if not quiet:
+                    await self.send_shots(chat_id, result)
                 label = f"\n\n🛒 «{esc(made.title[:60])}»"
                 if not result.ok:
                     stopped = True
+                    failure = result.text
                     if result.unconfirmed:
                         self._market_unconfirmed[chat_id] = (KW.key, item_id, result.after_text)
                         await self.bot.send_message(
@@ -5991,7 +6103,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                             reply_markup=placed_answer_keyboard(KW.prefix, item_id),
                         )
                     else:
-                        await self.say(chat_id, esc(result.text) + label)
+                        await self.say(chat_id, self._failure_words(result.text, previous, "Ставить") + label)
                     break
                 items = await self.market_items(KW, chat_id)
                 if item_id in items:
@@ -6000,13 +6112,25 @@ class BotApp(SectionsMixin, CabinetMixin):
                 placed += 1
                 on_exchange.append(made)
                 await self.say(chat_id, esc(result.text) + label)
+            unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == KW.key
             # Не поставленные — и тот, на котором остановился, — остаются ждать; близнецы не в счёт:
             # они не поставятся и в следующий раз.
             left = total - placed - twins
+            retry = auto and stopped and not unconfirmed  # сбой: бот повторит сам
+            short = stopped and not unconfirmed and previous == failure  # о сбое уже сказали одной строкой
+            outcome = PublishOutcome(placed, twins, stopped, unconfirmed, failure)
             if stopped and left < 2:
-                return placed  # неясность на последнем: объяснение и вопрос уже в чате, остального нет
+                if retry and not short:
+                    await self.say(chat_id, AUTOPUB_RETRY, reply_markup=self.menu(chat_id))
+                return outcome
             if stopped:
-                text = KWORKS_PUBLISH_LEFT.format(left=left)
+                if unconfirmed and auto:
+                    return outcome  # вопрос «получилось?» должен остаться нижним сообщением
+                text = (
+                    f"Остальные ({left}) тоже ставлю сам — когда Kwork снова ответит."
+                    if retry
+                    else KWORKS_PUBLISH_LEFT.format(left=left)
+                ) + (f"\n\n{AUTOPUB_RETRY}" if retry else "")
                 if twins:
                     text += "\n\n" + KWORKS_TWINS.format(count=twins)
             elif not placed and twins:
@@ -6015,10 +6139,192 @@ class BotApp(SectionsMixin, CabinetMixin):
                 text = KWORKS_PUBLISHED.format(placed=placed, total=total - twins)
                 if twins:
                     text += "\n\n" + KWORKS_TWINS.format(count=twins)
-            await self.say(chat_id, text, reply_markup=self.menu(chat_id))
+            # Итог — когда не молчаливый повтор; сбой с новой причиной — с итогом, даже если повтор
+            if (stopped and not short) or (not stopped and not quiet):
+                await self.say(chat_id, text, reply_markup=self.menu(chat_id))
         finally:
             self._market_busy.discard(chat_id)
-        return placed
+        return outcome
+
+    async def publish_samples(self, chat_id: int, *, previous: str = "") -> PublishOutcome:
+        """Примеры работ, ждущие решения, — в портфолио Kwork по очереди, без кнопки человека.
+
+        Каждый загружается и сохраняется как по кнопкам «📤 Заполнить форму» и «✅ Сохранить», только
+        без паузы между ними. На первой неясности останавливается: Kwork не закрыл окно — решает
+        человек («получилось?»), форма изменилась или не отвечает — бот повторит сам позже.
+        previous — текст прошлой ошибки: та же причина снова — коротко и без снимков.
+        """
+        waiting = await self.market_waiting(PF, chat_id)
+        total, placed, stopped, failure = len(waiting), 0, False, ""
+        quiet = bool(previous)
+        self._market_busy.add(chat_id)
+        try:
+            if not quiet:
+                await self.say(chat_id, SAMPLES_AUTO_PUBLISHING.format(count=total))
+            for number, (item_id, _item) in enumerate(waiting, 1):
+                items = await self.market_items(PF, chat_id)  # перечитать: могли поправить или убрать
+                item = items.get(item_id)
+                if item is None or item.get("sent"):
+                    continue
+                made = self.market_object(PF, item)
+                label = f"\n\n🖼 «{esc(made.title[:60])}»"
+                if not quiet:
+                    await self.say(
+                        chat_id, f"🖼 {number} из {total}: «{esc(made.title[:60])}» — загружаю в портфолио…"
+                    )
+                result = await save_sample(self.sessions, chat_id, made)
+                self._log_published("Пример", result, chat_id)
+                if not quiet:
+                    await self.send_shots(chat_id, result)
+                if not result.ok:
+                    stopped = True
+                    failure = result.text
+                    if result.unconfirmed:
+                        self._market_unconfirmed[chat_id] = (PF.key, item_id, result.after_text)
+                        try:
+                            await self.bot.send_message(
+                                chat_id,
+                                esc(result.text) + label + "\n\nЗагляни в портфолио на Kwork: получилось?",
+                                reply_markup=placed_answer_keyboard(PF.prefix, item_id),
+                            )
+                        except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
+                            log.warning("не ушёл вопрос о подтверждении примера", exc_info=True)
+                    else:
+                        words = self._failure_words(result.text, previous, "Сохранить")
+                        await self.say(chat_id, words + label)
+                    break
+                items = await self.market_items(PF, chat_id)
+                if item_id in items:
+                    items[item_id]["sent"] = time.time()
+                    await self.market_save(PF, chat_id, items)
+                placed += 1
+                await self.say(chat_id, esc(result.text) + label)
+            unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == PF.key
+            short = stopped and not unconfirmed and previous == failure  # о сбое уже сказали одной строкой
+            if stopped and unconfirmed:
+                text = ""  # вопрос «получилось?» остаётся нижним сообщением
+            elif stopped:
+                text = f"Остальные ({total - placed}) ждут своей очереди.\n\n{AUTOPUB_RETRY}"
+            else:
+                text = SAMPLES_AUTO_PUBLISHED.format(placed=placed, total=total) if placed else ""
+            # Итог — когда не молчаливый повтор; сбой с новой причиной — с итогом, даже если повтор
+            if text and not (short or (quiet and not stopped)):
+                await self.say(chat_id, text, reply_markup=self.menu(chat_id))
+        finally:
+            self._market_busy.discard(chat_id)
+        return PublishOutcome(placed, 0, stopped, unconfirmed, failure)
+
+    @staticmethod
+    def _failure_words(text: str, previous: str, what: str) -> str:
+        """Сбой авто-постановки: впервые — целиком (снимок прилагается), та же причина снова — одной
+        строкой, чтобы каждые несколько часов не присылать одно и то же."""
+        if previous and previous == text:
+            return AUTOPUB_QUIET.format(what=what, reason=_sentence(text))
+        return esc(text)
+
+    @staticmethod
+    def _log_published(what: str, result, chat_id: int, auto: bool = False) -> None:
+        """Каждая попытка — строкой в журнал: 26.12.2026 неудачная постановка кворка не оставила
+        следа, и по журналу было не понять, что именно увидел человек. Только слова бота — без
+        названий кворков: журнал публичный."""
+        log.info(
+            "%s %s (чат %s%s)",
+            what.lower(),
+            "поставлен" if result.ok else "не поставлен: " + _sentence(result.text or "неизвестно"),
+            chat_id,
+            ", сам" if auto else "",
+        )
+
+    # --- авто-постановка: придуманное уходит на Kwork без кнопки человека ---
+
+    async def autopublishers(self) -> list[int]:
+        """Кому включена авто-постановка: владелец основного бота и люди с личными переключателями."""
+        people: list[int] = []
+        if self.owner_id is not None and not self.paid:
+            people.append(self.owner_id)
+        allowed = set(await self.audience())
+        for key, saved in (await self.db.kv_items(f"{AUTO_KV}:")).items():
+            tail = key.rsplit(":", 1)[-1]
+            if not tail.isdigit():
+                continue
+            person = int(tail)
+            if person in people or person == self.owner_id or person not in allowed:
+                continue  # владелец уже в списке, а чужие и заблокированные автоматикой не пользуются
+            if isinstance(saved, dict):
+                people.append(person)
+        return people
+
+    async def autopublish_round(self) -> None:
+        """Один круг: у кого включены «Авто-кворки» / «Авто-примеры» и что-то ждёт — поставить.
+
+        Не мешает кнопкам (занятый формой чат пропускается) и не ставит дальше, пока человек не
+        ответил «получилось?» на неясный результат. Повтор после сбоя — в назначенное время; одни
+        близнецы в очереди — не повод спрашивать форму каждые две минуты.
+        """
+        if self.paused or self.owner_id is None:
+            return
+        for chat_id in await self.autopublishers():
+            if await self.person_mode(chat_id) == "off" or not await self.can_send("kwork", chat_id):
+                continue
+            auto = await self.person_auto(chat_id)
+            for kind in (KW, PF):
+                if not getattr(auto, PUBLISH_SWITCH[kind]) or chat_id in self._market_busy:
+                    continue
+                waiting = await self.market_waiting(kind, chat_id)
+                key = f"{AUTOPUB_KV}:{kind.key}:{chat_id}"
+                note = await self.db.kv_get(key, {})
+                note = note if isinstance(note, dict) else {}
+                if not waiting:
+                    if note:
+                        await self.db.kv_delete(key)
+                    continue
+                if float(note.get("at") or 0) > time.time():
+                    continue  # повтор назначен на потом
+                ids = sorted(item_id for item_id, _item in waiting)
+                if note.get("ids") == ids and not note.get("retry"):
+                    continue  # остались одни близнецы: о них уже сказано
+                pending = self._market_unconfirmed.get(chat_id)
+                if pending is not None and pending[0] == kind.key:
+                    continue  # ждём ответа «получилось?» — ставить дальше нельзя
+                await self.autopublish(chat_id, kind, note)
+
+    async def autopublish(self, chat_id: int, kind: MarketKind, note: dict | None = None) -> None:
+        """Всё ждущее этого вида — на Kwork; после сбоя — повтор по расписанию.
+
+        Впервые неудача рассказана целиком, дальше о той же причине — одной строкой. Сперва повтор
+        скоро (Kwork обычно отвечает медленно недолго), потом всё реже — до трёх часов, и так до
+        тех пор, пока не выйдет или человек не выключит переключатель.
+        """
+        note = note if isinstance(note, dict) else {}
+        key = f"{AUTOPUB_KV}:{kind.key}:{chat_id}"
+        previous = str(note.get("last") or "")
+        if kind is KW:
+            outcome = await self.publish_waiting(chat_id, auto=True, previous=previous)
+        else:
+            outcome = await self.publish_samples(chat_id, previous=previous)
+        waiting = await self.market_waiting(kind, chat_id)
+        if not waiting or outcome.unconfirmed:
+            await self.db.kv_delete(key)  # всё поставлено — или ждём ответа человека
+            return
+        tries = int(note.get("tries") or 0) + 1
+        delay = AUTOPUB_DELAYS[tries - 1] if tries <= len(AUTOPUB_DELAYS) else AUTOPUB_REPEAT_SEC
+        await self.db.kv_set(
+            key,
+            {
+                "at": time.time() + (delay if outcome.stopped else 0),
+                "tries": tries,
+                "last": outcome.failure if outcome.stopped else "",
+                "ids": sorted(item_id for item_id, _item in waiting),
+                "retry": outcome.stopped,
+            },
+        )
+
+    async def autopublish_loop(self) -> None:
+        """Своим ходом, отдельно от скана и чтения кабинета: заполнение форм — минуты за раз."""
+        await asyncio.sleep(AUTOPUB_FIRST_SEC)
+        while True:
+            await self._safe(self.autopublish_round, "autopublish_round")
+            await asyncio.sleep(AUTOPUB_GAP_SEC)
 
     async def market_answer(self, callback: CallbackQuery, kind: MarketKind, item_id: str, action: str):
         """«Всё получилось?» после нажатия: да — запомним и отметим, нет — остаётся в черновиках."""
@@ -6034,6 +6340,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                 items[item_id]["sent"] = time.time()
                 await self.market_save(kind, chat_id, items)
             text = f"✅ Отметил: {kind.name} стоит на Kwork."
+        elif getattr(await self.person_auto(chat_id), PUBLISH_SWITCH[kind]):
+            text = f"Понял: {kind.name} не поставлен — попробую ещё раз сам."
         else:
             text = (
                 f"Понял: {kind.name} не поставлен. Кнопка «{'📦' if kind is KW else '📤'} Заполнить "
@@ -6798,14 +7106,68 @@ class BotApp(SectionsMixin, CabinetMixin):
             self.config.mode = "manual" if self.config.mode == "auto" else self.config.mode
             for field in AUTO_SWITCHES:
                 setattr(self.config.auto, field, False)
-        notes = [await self.switch_owner_replies_on(), await self.switch_owner_full_auto()]
+        notes = [
+            await self.switch_owner_replies_on(),
+            await self.switch_owner_full_auto(),
+            await self.switch_owner_everything_on(),
+        ]
         self.owner_replies_note = "\n\n".join(note for note in notes if note)
+
+    async def switch_owner_everything_on(self) -> str:
+        """Один раз — по просьбе владельца (2026-12-27: «настрой всю автоматизацию — ничего не
+        работает: не отправляет сообщения, не кидает кворки на биржу и примеры тоже») — включить ему
+        то, что до сих пор оставалось за его кнопками: ответы заказчикам в чате, постановку кворков
+        и примеров на Kwork; и снять паузу уведомлений, из-за которой карточки заказов к нему не
+        приходили. До 27 декабря публикация была «его словом» — теперь он сказал его сам. После
+        этого решения бот в его настройки больше не вмешивается: выключил сам — значит, выключено.
+
+        Возвращает текст для него; пусто — включать было нечего (не основной бот или уже сделано).
+        """
+        if self.paid or self.owner_id is None:
+            return ""
+        if await self.db.kv_get(OWNER_EVERYTHING_KV, False):
+            return ""
+        await self.db.kv_set(OWNER_EVERYTHING_KV, True)
+        if not isinstance(await self.db.kv_get(AUTO_KV), dict):
+            return ""  # свежая установка: автоматика по-прежнему выключена, пока сам не включит
+        auto = self.config.auto
+        turned = []
+        for field, title in (
+            ("auto_chat", "💬 авто-ответы в чате"),
+            ("auto_kworks", "🛒 авто-кворки"),
+            ("auto_samples", "🖼 авто-примеры"),
+        ):
+            if not getattr(auto, field):
+                setattr(auto, field, True)
+                turned.append(title)
+        await self.db.kv_set(AUTO_KV, auto.model_dump())
+        muted = await self.user_notify_mode(self.owner_id) == "muted"
+        if muted:
+            await self.db.kv_set(f"{USER_MODE_KV}:{self.owner_id}", "all")
+            await self.note_unpaused(self.owner_id)
+        if not turned and not muted:
+            return ""
+        log.warning("включил владельцу всю автоматику по его просьбе: %s", ", ".join(turned))
+        what = (
+            ", ".join(turned) if turned else "всё уже было включено"
+        ) + ("; уведомления сняты с паузы — заказы снова приходят карточками" if muted else "")
+        return (
+            "🤖 <b>Вся автоматика — включил сам</b>, по твоей просьбе: "
+            + what
+            + ".\n\n"
+            "Теперь бот делает всё сам: отвечает заказчикам в чате Kwork и ставит придуманные кворки "
+            "и примеры работ на биржу — без твоих кнопок, снимки и результат приходят сюда. Kwork не "
+            "отвечает — бот повторит сам. Ждущие кворки и примеры уходят на биржу в ближайшие минуты.\n\n"
+            "Передумал — «🎛 Режим» и «🔔 Уведомления».\n\n"
+            "⚠️ Правила Kwork запрещают программы-автоматизаторы — риск блокировки на тебе."
+        )
 
     async def switch_owner_full_auto(self) -> str:
         """Один раз — по просьбе владельца (2026-12-16: «нужна полная автоматизация всего») — режим
         «Авто» и «Авто-сдача»: бот стоял на паузе, а готовую работу он не отдавал заказчику сам.
-        Публикация кворков и первое сообщение в чат остаются за его кнопкой: это его слово, а не
-        настройка. После этого решения бот в его настройки больше не вмешивается.
+        Публикация кворков и первое сообщение в чат тогда остались за его кнопкой — до 27 декабря
+        2026, когда он попросил включить и их (switch_owner_everything_on). После этого решения
+        бот в его настройки больше не вмешивается.
 
         Возвращает текст для него; пусто — включать было нечего (не основной бот или уже сделано).
         """
@@ -6900,6 +7262,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         self.spawn(self.sender_loop())  # «Молния» и авто-отклики — в обеих копиях бота, у каждого свои
         self.spawn(self.connects_startup())  # коннекты владельца: если кончились — сказать сразу
         self.spawn(self.cabinet_loop())  # отклики и чаты Kwork: своим ходом, скан не тормозит
+        self.spawn(self.autopublish_loop())  # кворки и примеры с авто-постановкой — на Kwork сами
         poll_task = asyncio.create_task(self._poll(poll_interval_sec, poll_jitter_sec))
         self.spawn(self._watch_updates(poll_interval_sec))
         await self.resume_waiting_jobs()

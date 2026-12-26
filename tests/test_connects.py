@@ -276,6 +276,8 @@ async def test_auto_replies_spend_the_stock_by_the_daily_pace(tmp_path, monkeypa
         app.registry = exchange()
         monkeypatch.setattr(bot_module, "AUTO_GAP", 0)  # проверяем темп, а не паузу между отправками
         monkeypatch.setattr(bot_module, "AUTO_JITTER", 0)
+        # ночь по Москве — один авто-отклик в час: тест про дневной темп, поэтому здесь день
+        monkeypatch.setattr(app, "quiet_hours", lambda now=None: False)
         state = await refilled(app)
         assert state["refill"] == in_days(31) and await app.connects_allow(OWNER)
         assert bot_module.connects_left_today(state, datetime.now(MSK), 2) == 2  # день пополнения

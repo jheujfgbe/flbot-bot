@@ -321,8 +321,10 @@ def find_rubric(page, category: str) -> tuple[str, str, str]:
 
     Родная рубрика известна заранее. В другой подрубрики в списке нет, пока не выбрана
     родительская, — перебираем родительские, начиная с той, что подошла в прошлый раз.
+    Кворки, придуманные до рубрик (декабрь 2026, пустое поле), встают в родную: иначе очередь
+    авто-постановки останавливается на первом таком и не доходит до остальных.
     """
-    if category == CATEGORY_NAME:
+    if not category.strip() or category == CATEGORY_NAME:
         return PARENT_NAME, TYPE_PARENT, CATEGORY
     parents = [_rubric_parents[category]] if category in _rubric_parents else []
     parents += [
