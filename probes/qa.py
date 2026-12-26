@@ -53,9 +53,11 @@ from flbot.telegram.access import APPROVED, USERS_KEY, subscription_end  # noqa:
 from flbot.telegram.bot import BotApp  # noqa: E402
 from flbot.telegram.keyboards import (  # noqa: E402
     BTN_ASSISTANT,
+    BTN_CHATS,
     BTN_FILTERS,
     BTN_HELP,
     BTN_HOME,
+    BTN_INWORK,
     BTN_JOBS,
     BTN_KWORKS,
     BTN_LOGS,
@@ -66,6 +68,7 @@ from flbot.telegram.keyboards import (  # noqa: E402
     BTN_PERSONA_DONE,
     BTN_SCAN,
     BTN_SESSIONS,
+    BTN_SIDE,
     BTN_START,
     BTN_STATUS,
     BTN_SUBSCRIPTION,
@@ -255,6 +258,8 @@ DANGEROUS += ("pf:form:", "pf:go:")
 DANGEROUS += ("chat:send:", "chat:go:", "chat:draft:", "chat:own:", "deliver:", "files:")
 # …и страница входа с телефона: открывает настоящий браузер на сервере.
 DANGEROUS += ("ses:phone:", "ses:ph:")
+# …и «▶️ Выполнить» стороннего ТЗ: запускает работу исполнителя.
+DANGEROUS += ("sec:side:run",)
 CHAT_ROUTES = (
     "chat:send:customer",
     "chat:draft:customer",
@@ -761,7 +766,7 @@ async def tour(scenario: Scenario, folder: Path) -> Report:
             menu = sorted(
                 {BTN_HOME, BTN_SCAN, BTN_STATUS, BTN_HELP, BTN_ORDERS, BTN_JOBS, BTN_SESSIONS,
                  BTN_ASSISTANT, BTN_FILTERS, BTN_NOTIFY, BTN_SUBSCRIPTION, BTN_KWORKS, BTN_MODE,
-                 BTN_START,
+                 BTN_START, BTN_INWORK, BTN_CHATS, BTN_SIDE,
                  *(OWN_BUTTONS if actor == OWNER else ())}
             )  # fmt: skip
             catchalls = app.dp.message.handlers[-3:]  # on_document, on_media и on_text: они последние

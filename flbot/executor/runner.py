@@ -164,7 +164,10 @@ def brief_file(order: Order, files: list[str] | tuple[str, ...] = ()) -> str:
         [
             f"# {order.title}",
             "",
-            f"- Биржа: {order.platform}",
+            # стороннее ТЗ пришло не с биржи — исполнителю нечего там искать и сдавать
+            "- Биржа: нет — стороннее ТЗ (заказ не с биржи)"
+            if order.platform == "side"
+            else f"- Биржа: {order.platform}",
             f"- Ссылка: {order.url or '—'}",
             f"- Бюджет: {order.budget_text}",
             f"- Взят в работу: {datetime.now(UTC).astimezone():%d.%m.%Y %H:%M}",

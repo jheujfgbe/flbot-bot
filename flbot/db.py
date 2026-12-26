@@ -188,6 +188,22 @@ class Database:
         await self.conn.commit()
         return orders
 
+    async def add_own_order(self, order: Order, *, status: str) -> None:
+        """Заказ не с биржи (стороннее ТЗ) — сразу с готовым статусом.
+
+        Обычная запись вставляется со статусом «new», и скан между вставкой и сменой статуса успел бы
+        принять задание за новый заказ биржи: оценить, показать людям карточкой.
+        """
+        row = list(_order_row(order))
+        row[-2] = status
+        await self.conn.execute(
+            f"INSERT INTO orders ({ORDER_COLUMNS}) VALUES ({', '.join('?' * 18)}) "
+            "ON CONFLICT(platform, external_id) DO UPDATE SET title = excluded.title, "
+            "description = excluded.description, status = excluded.status",
+            row,
+        )
+        await self.conn.commit()
+
     async def pending_orders(self, limit: int = 60) -> list[Order]:
         """Заказы, по которым ещё не принято решение: свежие вперёд, не больше limit у каждой биржи.
 

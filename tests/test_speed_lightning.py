@@ -689,13 +689,16 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
             "home:orders",
             "home:reply",
             "home:jobs",
+            "home:inwork",  # три раздела — каждая кнопка строкой
+            "home:chats",
+            "home:side",
             "home:notify",
             "ast:step",  # «🧭 Ассистент»: кнопка ведёт к совету с его кнопкой
             "home:summary",  # вечерняя сводка приходит сама, но попросить можно в любой момент
         ]
         labels = [button.text for row in shown[0][1].inline_keyboard for button in row]
         assert "🔔 Уведомления (пауза)" in labels and "📊 Сводка за день" in labels
-        assert "🧭 Ассистент" in labels
+        assert "🧭 Ассистент" in labels and "💬 Чат с заказчиком" in labels
         await app.cb_home(FakeCallback(1, "home:orders"))
         assert any("Сделать парсер товаров" in text for text in app.bot.sent)  # список открытых заказов
     finally:

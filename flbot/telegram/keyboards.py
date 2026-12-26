@@ -32,6 +32,11 @@ BTN_START = "🎓 Новичку"
 BTN_ORDERS = "📚 Заказы"
 BTN_NOTIFY = "🔔 Уведомления"
 BTN_SUBSCRIPTION = "💳 Подписка"
+# Три раздела работы с заказами (26 декабря 2026: «сделай разделы: заказы в работе, чат с
+# заказчиком, стороннее тз») — и на постоянной панели, и на «🏠 Главное».
+BTN_INWORK = "🧑‍💻 Заказы в работе"
+BTN_CHATS = "💬 Чат с заказчиком"
+BTN_SIDE = "📄 Стороннее ТЗ"
 FILTER_EDIT_KEYS = ("min_budget", "max_budget", "include_any", "exclude")
 FILTER_LABELS = {
     "min_budget": "💰 Бюджет от",
@@ -61,6 +66,7 @@ def main_menu(
         [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_SCAN), KeyboardButton(text=BTN_STATUS)],
         [KeyboardButton(text=BTN_ASSISTANT), KeyboardButton(text=BTN_KWORKS), KeyboardButton(text=BTN_START)],
         [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_JOBS)],
+        [KeyboardButton(text=BTN_INWORK), KeyboardButton(text=BTN_CHATS), KeyboardButton(text=BTN_SIDE)],
         [
             KeyboardButton(text=BTN_SESSIONS),
             persona,
@@ -549,21 +555,39 @@ def assistant_chat_keyboard(button: str = "", callback: str = "") -> InlineKeybo
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _counted(title: str, count: int, word: str = "") -> str:
+    """«🧑‍💻 Заказы в работе» — а когда там что-то есть, «… · 2» или «… · 1 ждёт»: видно с «Главного»."""
+    return f"{title} · {count} {word}".rstrip() if count else title
+
+
 def home_keyboard(
-    notify_paused: bool, *, summary: bool = False, waiting: int = 0
+    notify_paused: bool, *, summary: bool = False, waiting: int = 0, inwork: int = 0, side: int = 0
 ) -> InlineKeyboardMarkup:
     """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день» (у владельца): вечерняя
-    сводка приходит сама, а эту можно попросить в любой момент. waiting — сколько заказчиков ждут
-    ответа в чате: больше нуля — кнопка «💬 Ждут ответа»."""
+    сводка приходит сама, а эту можно попросить в любой момент. waiting, inwork, side — сколько
+    заказчиков ждут ответа, заказов в работе и сторонних заданий в работе: числа стоят на кнопках
+    разделов."""
     notify = InlineKeyboardButton(
         text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
         callback_data="home:notify",
     )
     tail = [[notify, InlineKeyboardButton(text="🧭 Ассистент", callback_data="ast:step")]]
-    if waiting:  # заказчик, который написал первым, терять нельзя — кнопка видна сразу
-        tail.insert(0, [InlineKeyboardButton(text="💬 Ждут ответа", callback_data="home:waiting")])
     if summary:  # отдельной строкой: трём длинным кнопкам в ряду тесно на телефоне
         tail.append([InlineKeyboardButton(text="📊 Сводка за день", callback_data="home:summary")])
+    sections = [
+        [
+            InlineKeyboardButton(
+                text=_counted(BTN_INWORK, inwork), callback_data="home:inwork"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=_counted(BTN_CHATS, waiting, "ждёт" if waiting == 1 else "ждут"),
+                callback_data="home:chats",
+            )
+        ],
+        [InlineKeyboardButton(text=_counted(BTN_SIDE, side), callback_data="home:side")],
+    ]
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -571,6 +595,7 @@ def home_keyboard(
                 InlineKeyboardButton(text="✍️ К отклику", callback_data="home:reply"),
                 InlineKeyboardButton(text="🛠 Работы", callback_data="home:jobs"),
             ],
+            *sections,
             *tail,
         ]
     )
@@ -698,6 +723,26 @@ def waiting_keyboard(login: str, url: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             *board.inline_keyboard,
             [InlineKeyboardButton(text="✅ Уже ответил", callback_data=f"chat:done:{login}")],
+        ]
+    )
+
+
+def side_start_keyboard() -> InlineKeyboardMarkup:
+    """Раздел «📄 Стороннее ТЗ», черновика нет: начать новое задание."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="➕ Новое задание", callback_data="sec:side:new")]]
+    )
+
+
+def side_keyboard() -> InlineKeyboardMarkup:
+    """Панель черновика стороннего ТЗ: выполнить, очистить, отменить."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="▶️ Выполнить", callback_data="sec:side:run"),
+                InlineKeyboardButton(text="🗑 Очистить", callback_data="sec:side:clear"),
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="sec:side:cancel")],
         ]
     )
 

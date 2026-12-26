@@ -183,9 +183,11 @@ from flbot.telegram.cabinet import CabinetMixin
 from flbot.telegram.keyboards import (
     BTN_ASSISTANT,
     BTN_CANCEL,
+    BTN_CHATS,
     BTN_FILTERS,
     BTN_HELP,
     BTN_HOME,
+    BTN_INWORK,
     BTN_JOBS,
     BTN_KWORKS,
     BTN_LOGS,
@@ -198,6 +200,7 @@ from flbot.telegram.keyboards import (
     BTN_RESUME,
     BTN_SCAN,
     BTN_SESSIONS,
+    BTN_SIDE,
     BTN_START,
     BTN_STATUS,
     BTN_SUBSCRIPTION,
@@ -247,6 +250,7 @@ from flbot.telegram.keyboards import (
     tz_keyboard,
 )
 from flbot.telegram.logtail import TAIL_LINES, TailHandler
+from flbot.telegram.sections import SIDE, SIDE_FOOTER, SIDE_HANDOVER, SectionsMixin
 
 log = logging.getLogger(__name__)
 _sleep = asyncio.sleep  # паузы очереди работ; тесты подменяют
@@ -782,7 +786,7 @@ def connects_left_today(state: dict | None, now: datetime, pace: int) -> int | N
     return max(0, min(pace * (elapsed + 1) - spent, pace + CONNECTS_CARRY, int(state.get("left", 0))))
 
 
-class BotApp(CabinetMixin):
+class BotApp(SectionsMixin, CabinetMixin):
     """Владелец + одобренные пользователи; цикл опроса бирж живёт внутри."""
 
     # Выдержка перед автоотправкой — (минимум, максимум) секунд после того, как письмо готово:
@@ -870,6 +874,7 @@ class BotApp(CabinetMixin):
         self._sendable: tuple[str, ...] = ()  # биржи, с которых владелец может отправить отклик
         self._connects_locks: dict[int, asyncio.Lock] = {}  # чат → счётчик коннектов читается по очереди
         self.init_cabinet()  # отклики, чаты с заказчиками и сдача работы на Kwork
+        self.init_sections()  # заказы в работе, чаты со всеми заказчиками, сторонние ТЗ
 
     # --- базовые вещи ---
 
@@ -999,6 +1004,9 @@ class BotApp(CabinetMixin):
             (BTN_LOGS, self.cmd_logs),
             (BTN_HELP, self.cmd_help),
             (BTN_ORDERS, self.cmd_orders),
+            (BTN_INWORK, self.cmd_inwork),
+            (BTN_CHATS, self.cmd_chats),
+            (BTN_SIDE, self.cmd_side),
             (BTN_NOTIFY, self.cmd_notify),
             (BTN_SUBSCRIPTION, self.cmd_subscription),
             (BTN_PAUSE, self.cmd_pause),
@@ -1025,6 +1033,7 @@ class BotApp(CabinetMixin):
         dp.callback_query(F.data.startswith("pg:"))(self.cb_page)
         dp.callback_query(F.data.startswith(("req:", "usr:")))(self.cb_access)
         dp.callback_query(F.data.startswith("home:"))(self.cb_home)
+        dp.callback_query(F.data.startswith("sec:"))(self.cb_section)
         dp.callback_query(F.data.startswith(("sentok:", "sentno:")))(self.cb_sent_answer)
         dp.callback_query(F.data.startswith("ses:ph:"))(self.cb_phone)  # раньше общих «ses:»
         dp.callback_query(F.data.startswith("ses:"))(self.cb_session)
@@ -1175,6 +1184,13 @@ class BotApp(CabinetMixin):
             "💬 <b>Чаты Kwork</b> — заказчик написал в чате или оформил заказ из твоего отклика — "
             "сообщение приходит сюда с готовым ответом: «📤 Отправить ответ» уносит его в чат на "
             "Kwork (самый первый — со снимком). Свои слова — «✏️ Своими словами».\n"
+            "💬 <b>Чат с заказчиком</b> — раздел: все переписки в одном месте, кто ждёт ответа — "
+            "сверху, с тем, как долго ждёт; написать можно и первым.\n"
+            "🧑‍💻 <b>Заказы в работе</b> — раздел: что заказчики оформили из твоих откликов и твои "
+            "сторонние задания — стадия работы и кнопки следующего шага у каждого.\n"
+            "📄 <b>Стороннее ТЗ</b> — раздел: задание не с биржи. «➕ Новое задание», пришли текст "
+            "(можно по частям) и файлы, «▶️ Выполнить» — бот сделает работу и пришлёт архив; "
+            "заказчику файлы передаёшь сам.\n"
             "📎 <b>Файлы с заказа</b> — кнопка на карточке: заказчик приложил к заказу файлы на "
             "бирже — бот пришлёт их сюда документами. В работу исполнитель получает их сам.\n"
             "✏️ <b>ТЗ и файлы</b> — кнопка на карточке заказа: пришли задание своими словами и "
@@ -2308,6 +2324,9 @@ class BotApp(CabinetMixin):
         if entry is None and chat_id in self._assistant_chat:  # разговор с ассистентом текстом
             await self.take_assistant_question(message)
             return
+        if entry is None and await self.side_live(chat_id) is not None:  # собирается стороннее ТЗ
+            await self.take_side_text(message)
+            return
         if entry is None:
             await message.answer("Не понял. Воспользуйся кнопками панели.", reply_markup=self.menu(chat_id))
             return
@@ -3264,8 +3283,12 @@ class BotApp(CabinetMixin):
             else "✍️ Готовых к отправке нет — нажми «✍️ отклик» у заказа, черновик пишется минуту."
         )
         lines.append(f"📤 Твои отклики: {len(await self.replied_keys(chat_id))}")
-        if waiting := len(await self.waiting_of(chat_id)):
-            lines.append(f"💬 Ждут ответа заказчики: {_orders(waiting)} — нажми «💬 Ждут ответа»")
+        waiting = len(await self.waiting_of(chat_id))
+        if waiting:
+            lines.append(f"💬 Ждут ответа заказчики: {_orders(waiting)} — открой «💬 Чат с заказчиком»")
+        inwork = await self.inwork_items(chat_id)
+        if inwork:
+            lines.append(f"🧑‍💻 Заказы в работе: {_orders(len(inwork))}")
         auto = await self.auto_line(chat_id)
         if auto:
             lines.append(auto)
@@ -3281,12 +3304,16 @@ class BotApp(CabinetMixin):
     async def cmd_home(self, message: Message) -> None:
         text, muted = await self.home_text(message.chat.id)
         # Сводка приходит вечером сама, но владельцу доступна и в любой момент — за кнопкой.
+        # На кнопках разделов — сколько там сейчас ждёт человека.
+        items = await self.inwork_items(message.chat.id)
         await message.answer(
             text,
             reply_markup=home_keyboard(
                 muted,
                 summary=self.is_owner(message.chat.id),
                 waiting=len(await self.waiting_of(message.chat.id)),
+                inwork=len(items),
+                side=sum(item.platform == SIDE for item in items),
             ),
         )
 
@@ -3304,11 +3331,24 @@ class BotApp(CabinetMixin):
             await self.show_jobs(chat_id, answer)
         elif action == "notify":
             await self.show_notify(chat_id, answer)
-        elif action == "waiting":
-            await self.show_waiting(chat_id, answer)
+        elif action == "inwork":
+            await self.show_inwork(chat_id, answer)
+        elif action in ("chats", "waiting"):  # «Ждут ответа» — прежняя кнопка, ведёт в те же чаты
+            await self.show_chats(chat_id, answer)
+        elif action == "side":
+            await self.show_side(chat_id, answer)
         elif action == "summary":
             if self.is_owner(chat_id):
                 await answer(await self.summary_text())
+
+    async def cmd_inwork(self, message: Message) -> None:
+        await self.show_inwork(message.chat.id, message.answer)
+
+    async def cmd_chats(self, message: Message) -> None:
+        await self.show_chats(message.chat.id, message.answer)
+
+    async def cmd_side(self, message: Message) -> None:
+        await self.show_side(message.chat.id, message.answer)
 
     def answer_to(self, chat_id: int, message: Message | None):
         """Куда отвечать обработчику кнопки: в то же сообщение, а его нет — новым сообщением."""
@@ -4160,6 +4200,8 @@ class BotApp(CabinetMixin):
                 )
                 return
             self._tz_mode.pop(chat_id, None)
+        if await self.side_add_file(message, name, data, warning):
+            return  # файл прислан в панели стороннего ТЗ: уйдёт исполнителю с заданием
         try:
             self.tz.hold(chat_id, name, data)
         except TzFull as exc:
@@ -4186,10 +4228,11 @@ class BotApp(CabinetMixin):
     # --- работы (выполнение ТЗ) ---
 
     async def show_jobs(self, chat_id: int, answer) -> None:
-        jobs = await self.db.jobs_recent(8)
+        jobs = [job for job in await self.db.jobs_recent(8) if await self.job_listed(job, chat_id)]
         if not jobs:
             await answer(
-                "🛠 Работ пока нет. Открой заказ кнопкой «✍️ отклик» в списке и нажми «🛠 Выполнить ТЗ»."
+                "🛠 Работ пока нет. Открой заказ кнопкой «✍️ отклик» в списке и нажми «🛠 Выполнить ТЗ» "
+                "— или принеси своё задание в «📄 Стороннее ТЗ»."
             )
             return
         for job in jobs:
@@ -6289,6 +6332,8 @@ class BotApp(CabinetMixin):
         Коротко — здесь, по шагам — «📦 Как сдать заказ» кнопкой под этим же сообщением.
         """
         fix = "Что-то не так — «🔧 Доработать»: напишешь правки своими словами."
+        if key.startswith(f"{SIDE}:"):
+            return SIDE_FOOTER  # стороннее ТЗ: на бирже его нет, сдавать там нечего
         if delivered:
             return (
                 "\n\n📦 Работа уже ушла заказчику в чат Kwork. Чтобы заказ считался сданным, нажми "
@@ -6639,6 +6684,14 @@ class BotApp(CabinetMixin):
         о работе, под которым нажата кнопка, остаётся на месте."""
         job = await self.db.job_get(*key.split(":", 1))
         order = await self.db.get_order(*key.split(":", 1))
+        if key.startswith(f"{SIDE}:"):  # стороннее ТЗ: шаги биржи тут ни при чём
+            state = JOB_STATE.get(job["status"], job["status"]) if job else ""
+            await self.say(
+                chat_id,
+                SIDE_HANDOVER.format(title=esc((order.title if order else "")[:70]), state=esc(state)),
+                reply_markup=job_keyboard(key, finished=bool(job and job["status"] == "done")),
+            )
+            return
         facts = await self.handover_facts(chat_id, key)
         await self.say(
             chat_id,

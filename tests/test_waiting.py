@@ -73,10 +73,13 @@ async def test_waiting_customer_is_on_the_home_screen_until_the_answer_goes(tmp_
         assert "💬 Ждут ответа заказчики: 1 заказ" in text
         ask, shown = home_ask(OWNER)
         await app.cmd_home(ask)
-        assert "home:waiting" in callbacks(shown[0][1])
-        await app.cb_home(FakeCallback(OWNER, "home:waiting"))
+        labels = [button.text for row in shown[0][1].inline_keyboard for button in row]
+        assert "💬 Чат с заказчиком · 1 ждёт" in labels  # раздел чатов — всегда на месте, с числом
+        assert "home:waiting" not in callbacks(shown[0][1]) and "home:chats" in callbacks(shown[0][1])
+        await app.cb_home(FakeCallback(OWNER, "home:waiting"))  # прежняя кнопка ведёт в раздел чатов
+        assert app.bot.sent[-2][1] == "💬 <b>Чат с заказчиком</b> — 1 переписка, ждут ответа: 1"
         card, markup = app.bot.sent[-1][1], app.bot.markups[-1]
-        assert "Заказчик ждёт ответа" in card and LOGIN in card and "несколько минут" in card
+        assert "Ждёт ответа</b> — уже несколько минут" in card and LOGIN in card
         assert callbacks(markup) == [f"chat:draft:{LOGIN}", f"chat:own:{LOGIN}", f"chat:done:{LOGIN}"]
         # список чатов в светлом круге не читался — ждущий никуда не делся
         await app.track_chats(OWNER, [], ME)
@@ -91,7 +94,8 @@ async def test_waiting_customer_is_on_the_home_screen_until_the_answer_goes(tmp_
         assert "Ждут ответа" not in text
         ask, shown = home_ask(OWNER)
         await app.cmd_home(ask)
-        assert "home:waiting" not in callbacks(shown[0][1])
+        labels = [button.text for row in shown[0][1].inline_keyboard for button in row]
+        assert "💬 Чат с заказчиком" in labels and "ждёт" not in "".join(labels)
     finally:
         await db.close()
 
@@ -194,8 +198,9 @@ async def test_reminder_after_three_hours_not_often_than_every_twelve(tmp_path, 
         app.bot.sent.clear()
         await app.check_cabinets()  # список чатов всё ещё показывает его сообщение последним
         assert app.bot.sent == []
-        await app.cb_home(FakeCallback(OWNER, "home:waiting"))
-        assert app.bot.sent[-1][1] == "💬 Никто не ждёт ответа — заказчики, которые писали, ответ получили."
+        await app.cb_home(FakeCallback(OWNER, "home:chats"))  # в разделе чатов он больше не ждёт
+        assert app.bot.sent[-2][1] == "💬 <b>Чат с заказчиком</b> — 1 переписка"
+        assert app.bot.sent[-1][1].endswith("💬 Переписка есть — его последнее сообщение ответа не ждёт.")
         text, _muted = await app.home_text(OWNER)
         assert "Ждут ответа" not in text
     finally:

@@ -352,13 +352,24 @@ class CabinetMixin:
         return dict(known) if isinstance(known, dict) else {}
 
     @staticmethod
-    def _record(offer: OfferState) -> dict:
-        return {
+    def _record(offer: OfferState, before: dict | None = None) -> dict:
+        """Что запомнить об отклике. Оформленному заказу — ещё цену, срок и когда его заметили
+        («🧑‍💻 Заказы в работе»); «закрыт» человеком держится, пока состояние отклика то же."""
+        before = before if isinstance(before, dict) else {}
+        record = {
             "state": offer.state,
             "customer": offer.customer_id,
             "login": offer.customer_login,
             "title": offer.title[:120],
         }
+        if offer.state == ORDERED:
+            same = before.get("state") == ORDERED
+            record["price"] = offer.price
+            record["days"] = offer.days
+            record["since"] = before.get("since") if same and before.get("since") else time.time()
+            if same and before.get("closed"):
+                record["closed"] = True
+        return record
 
     async def track_offers(self, chat_id: int, offers: list[OfferState]) -> None:
         """Что изменилось с откликами этого человека: запомнить и рассказать об изменениях.
@@ -373,7 +384,7 @@ class CabinetMixin:
                 continue
             before = known.get(offer.want_id)
             state = before.get("state") if isinstance(before, dict) else None
-            fresh[offer.want_id] = self._record(offer)
+            fresh[offer.want_id] = self._record(offer, before)
             if state == offer.state:
                 continue
             if state is None:
