@@ -6286,6 +6286,12 @@ class BotApp(SectionsMixin, CabinetMixin):
                 pending = self._market_unconfirmed.get(chat_id)
                 if pending is not None and pending[0] == kind.key:
                     continue  # ждём ответа «получилось?» — ставить дальше нельзя
+                log.info(
+                    "авто-постановка: %s, ждёт %d — ставлю%s",
+                    kind.name,
+                    len(waiting),
+                    " (повтор)" if note.get("retry") else "",
+                )
                 await self.autopublish(chat_id, kind, note)
 
     async def autopublish(self, chat_id: int, kind: MarketKind, note: dict | None = None) -> None:
