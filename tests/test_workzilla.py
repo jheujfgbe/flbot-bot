@@ -13,10 +13,10 @@ import httpx
 import pytest
 
 from flbot.core.pipeline import PLATFORM_TITLES, Processed, Verdict, order_card
-from flbot.platforms import workzilla
+from flbot.platforms import http_utils, workzilla
 from flbot.platforms.base import NoSession, PlatformError
 from flbot.platforms.http_utils import FetchError, HttpClient
-from flbot.platforms.registry import NO_SESSION_RETRY, PlatformStatus, Registry, failure_of
+from flbot.platforms.registry import NO_SESSION_RETRY, PlatformStatus, Registry, failure_of, refusal_of
 from flbot.platforms.workzilla import SHOWCASE, SHOWCASE_NOTE, SIMPLE, WorkzillaAdapter, parse_card
 
 NO_LOGIN = "входа нет — лента заданий видна только вошедшим"
@@ -372,6 +372,81 @@ async def test_a_failed_exchange_leaves_a_trace_without_its_words(tmp_path, monk
     assert "Kwork не прочиталась: OSError" in caplog.text
     assert "секрет в адресе запроса" not in caplog.text
     assert registry.statuses["kwork"].error == "секрет в адресе запроса"  # владельцу — целиком
+
+
+async def test_exchange_refusal_is_waited_out_quietly(tmp_path, monkeypatch):
+    """Биржа ответила отказом (HTTP 403): это не поломка — бот молча перечитывает, в статусе —
+    спокойная строка без адреса ленты. Тревога владельцу — только с третьего отказа подряд:
+    сколько уже длится и когда следующая попытка. Отдала — серия неудач забыта."""
+    registry = Registry(HttpClient(), workzilla_profile=tmp_path / "profile")
+    for status in registry.statuses.values():  # прочие биржи в тесте молчат — без сети
+        monkeypatch.setattr(status.adapter, "fetch_orders", empty_fetch)
+    flru = registry.statuses["flru"]
+    monkeypatch.setattr(flru.adapter, "fetch_orders", refused_fetch)
+
+    assert await registry.fetch_orders() == []
+    assert (flru.error, flru.refused, flru.failures) == (REFUSED, "403", 1)
+    assert flru.failing_since is not None and not flru.long_refusal()
+    now = datetime.now(UTC)
+    assert flru.line(now) == "· FL.ru: биржа сейчас не отдаёт заказы (HTTP 403) — прочитаю снова через 5 мин"
+    assert refusal_of(FetchError("HTTP 404 — https://example.test/rss")) is None  # «не найдено» — не отказ
+    assert refusal_of(FetchError("ReadTimeout — https://example.test/rss")) is None
+
+    for expected in (2, 3):
+        flru.retry_at = now - timedelta(seconds=1)  # пауза после отказа прошла
+        assert await registry.fetch_orders() == []
+        assert flru.failures == expected
+    assert flru.long_refusal()
+    flru.failing_since, flru.retry_at = now, now + timedelta(minutes=20)
+    assert flru.refusal_text(now + timedelta(minutes=15)) == (
+        "биржа не отдаёт заказы (HTTP 403) уже 15 мин — попробую ещё раз через 5 мин. Это ответ самой биржи."
+    )
+
+    monkeypatch.setattr(flru.adapter, "fetch_orders", orders_fetch)
+    flru.retry_at = now - timedelta(seconds=1)
+    assert len(await registry.fetch_orders()) == 2
+    assert (flru.error, flru.refused, flru.failures, flru.failing_since) == (None, None, 0, None)
+    assert flru.line(now) == "· FL.ru: 2 заказов"
+
+
+REFUSED = "HTTP 403 — https://www.fl.ru/rss/all.xml"
+
+
+async def refused_fetch():
+    raise FetchError(REFUSED)
+
+
+async def test_brief_refusal_is_retried_and_logged_by_site_name(monkeypatch, caplog):
+    """Один отказ биржи — страница берётся повтором, без ошибки наверх; в журнал — только имя
+    сайта, без адреса с параметрами. «Не найдено» (404) повторять нечего — одна попытка."""
+    http = HttpClient()
+    url = "https://example.test/rss/all.xml?key=секрет"
+    request = httpx.Request("GET", url)
+    refused, given = httpx.Response(403, request=request), httpx.Response(200, text="<rss/>", request=request)
+    answers = iter([refused, given])
+    asked: list[str] = []
+
+    async def get(address: str):
+        asked.append(address)
+        return next(answers)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(http._client, "get", get)
+    monkeypatch.setattr(http_utils.asyncio, "sleep", no_sleep)
+    try:
+        with caplog.at_level(logging.INFO, logger="flbot.platforms.http_utils"):
+            assert await http.get_text(url) == "<rss/>"
+        assert len(asked) == 2
+        assert "повтором отдалась: example.test" in caplog.text and "секрет" not in caplog.text
+
+        answers = iter([httpx.Response(404, request=request)])
+        with pytest.raises(FetchError, match="HTTP 404"):
+            await http.get_text(url)
+        assert len(asked) == 3
+    finally:
+        await http.aclose()
 
 
 async def empty_fetch():

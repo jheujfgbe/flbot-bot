@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from flbot.db import Database
 from flbot.engine.chain import Chain
 from flbot.platforms import session_store, vault
 from flbot.platforms.browser import ON_WINDOWS, SESSION_MISSING, SessionError, Sessions
+from flbot.platforms.registry import PlatformStatus
 from flbot.telegram import bot as bot_module
 from flbot.telegram import keyboards
 from flbot.telegram.bot import BotApp, setup_repo_url
@@ -668,7 +670,9 @@ async def test_new_platform_error_reaches_owner_with_screenshot(tmp_path, monkey
         shots.mkdir()
         (shots / "workzilla-unparsed-1.png").write_bytes(b"\x89PNG")
         monkeypatch.setattr("flbot.telegram.bot.SCREENSHOTS", shots)
-        status = types.SimpleNamespace(error=None, adapter=types.SimpleNamespace(title="Workzilla"))
+        status = types.SimpleNamespace(
+            error=None, refused=None, adapter=types.SimpleNamespace(title="Workzilla")
+        )
         app.registry = types.SimpleNamespace(statuses={"workzilla": status})
 
         status.error = "лента загрузилась, но карточки не узнаны (снимок: workzilla-unparsed-1.png)"
@@ -684,6 +688,49 @@ async def test_new_platform_error_reaches_owner_with_screenshot(tmp_path, monkey
         await app.report_platform_problems()
         assert len(app.bot.sent) == 2 and "TimeoutError" in app.bot.sent[1]
         assert len(app.bot.photos) == 1  # у этой ошибки снимка нет
+    finally:
+        await db.close()
+
+
+async def test_short_exchange_refusal_does_not_alarm_owner(tmp_path):
+    """Биржа отказала раз или два — владелец не получает сырой код: бот перечитывает сам. Третий
+    отказ подряд — одно спокойное сообщение: сколько длится и когда следующая попытка, без
+    адреса ленты и без имени исключения."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = make_app(db)
+        app.owner_id = 1
+        status = PlatformStatus(
+            types.SimpleNamespace(title="FL.ru"),
+            error="FetchError HTTP 403 — https://example.test/rss?key=секрет",
+            refused="403",
+            failures=1,
+        )
+        app.registry = types.SimpleNamespace(statuses={"flru": status})
+
+        await app.report_platform_problems()
+        status.failures = 2
+        await app.report_platform_problems()
+        assert app.bot.sent == [] and app.bot.photos == []
+
+        status.failures = 3
+        now = datetime.now(UTC)
+        status.failing_since = now - timedelta(minutes=15)
+        status.retry_at = now + timedelta(minutes=20)
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 1 and app.bot.photos == []
+        words = "<b>FL.ru</b>: биржа не отдаёт заказы (HTTP 403) уже 15 мин — попробую ещё раз через 20 мин"
+        assert words in app.bot.sent[0]
+        assert "FetchError" not in app.bot.sent[0] and "example.test" not in app.bot.sent[0]
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 1  # та же ошибка — не спамим
+
+        status.error = None
+        status.refused = None
+        await app.report_platform_problems()
+        status.error = "лента загрузилась, но карточки не узнаны"
+        await app.report_platform_problems()
+        assert len(app.bot.sent) == 2 and "карточки не узнаны" in app.bot.sent[1]
     finally:
         await db.close()
 

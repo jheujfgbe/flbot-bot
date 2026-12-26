@@ -2594,7 +2594,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         """Новая ошибка биржи — владельцу в чат, со снимком страницы, если адаптор его сделал.
 
         Биржа, которую не получилось разобрать, видна владельцу сразу, а не только в
-        «📊 Статус»; повторно о той же ошибке не пишем.
+        «📊 Статус»; повторно о той же ошибке не пишем. Отказ самой биржи (HTTP 403 и тому
+        подобное) раз или два подряд — не тревога: бот перечитает сам, а человек не должен
+        получать сырые коды за то, что проходит само.
         """
         if self.registry is None or self.owner_id is None:
             return
@@ -2604,8 +2606,11 @@ class BotApp(SectionsMixin, CabinetMixin):
                 continue
             if self._alerted.get(platform) == status.error:
                 continue
+            if status.refused and not status.long_refusal():
+                continue  # биржа отказала раз или два — перечитаю сам, человека не тревожу
             self._alerted[platform] = status.error
-            await self.say(self.owner_id, f"⚠️ <b>{esc(status.adapter.title)}</b>: {esc(status.error)}")
+            words = status.refusal_text(datetime.now(UTC)) if status.refused else status.error
+            await self.say(self.owner_id, f"⚠️ <b>{esc(status.adapter.title)}</b>: {esc(words)}")
             shot = re.search(r"(\S+\.png)", status.error)
             path = SCREENSHOTS / shot.group(1) if shot else None
             if path is not None and path.exists():
