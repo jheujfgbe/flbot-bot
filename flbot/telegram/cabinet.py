@@ -254,6 +254,7 @@ class CabinetMixin:
         self._cabinet_fails: dict[int, int] = {}  # чат → сколько кругов подряд кабинет не читается
         self._cabinet_told: dict[int, tuple[str, int]] = {}  # … → (о чём рассказали, каким был круг)
         self._cabinet_warned: dict[int, tuple[str, int]] = {}  # … → (о чём предупредили его самого, круг)
+        self._cabinet_lost_told: set[int] = set()  # кому уже сказали, что вход на Kwork потерян
         self._delivering: set[int] = set()  # чаты, у которых работа уходит заказчику прямо сейчас
         self._chat_auto_fails: dict[int, int] = {}  # чат → сколько авто-ответов подряд не отправилось
         self._chat_auto_sending: set[tuple[int, str]] = set()  # (чат, заказчик) → ответ уходит прямо сейчас
@@ -308,11 +309,21 @@ class CabinetMixin:
                 log.exception("напоминание о ждущем заказчике не вышло у чата %s", chat_id)
         if problems:
             shown = [f"— {whose}: {esc(error)}" for whose, error in problems[:5]]
+            # Что делать владельцу: вход возвращает сам человек, остальное бот пережидает сам
+            if all(AUTH_LOST in error for _whose, error in problems):
+                advice = "Вход возвращает сам человек — кнопка входа в панели «🌐 Биржи»."
+            else:
+                advice = (
+                    "От тебя ничего не нужно: бот пробует дальше сам и напишет, "
+                    "когда снова будет читаться."
+                )
             await self.say(
                 self.owner_id,
                 "⚠️ <b>Кабинет Kwork не прочитался</b>\n"
                 + "\n".join(shown)
-                + ("\n…" if len(problems) > len(shown) else ""),
+                + ("\n…" if len(problems) > len(shown) else "")
+                + "\n\n"
+                + advice,
             )
 
     async def check_cabinet_of(
@@ -465,7 +476,9 @@ class CabinetMixin:
         О каждой поломке — один раз, а затянувшуюся — напоминать: иначе единственное сообщение о
         поломке на всю ночь легко принять за случайность. Самому человеку — о потерянном входе
         сразу (он один может его вернуть), о прочем — когда не читается второй круг подряд:
-        единичный сбой бот пережидает сам, тревожить человека рано.
+        единичный сбой бот пережидает сам, тревожить человека рано. Владельцу — так же: вход
+        потерян — сразу, прочее — со второго круга (26.12.2026 одно зависание ответа Kwork
+        пришло ему сырой ошибкой, хотя через круг всё читалось само).
         """
         fails = self._cabinet_fails.get(chat_id, 0) + 1
         self._cabinet_fails[chat_id] = fails
@@ -473,19 +486,26 @@ class CabinetMixin:
         mine = chat_id == self.owner_id
         name = "" if mine else await self.person_name(chat_id)
         told = self._cabinet_told.get(chat_id)
-        if told is None or told[0] != error or fails % CABINET_REMIND_EVERY == 0:
-            self._cabinet_told[chat_id] = (error, fails)
-            if problems is not None:
-                whose = "твой кабинет Kwork" if mine else f"кабинет Kwork пользователя {name}"
-                streak = f" — не читается {_rounds(fails)} подряд" if fails > 1 else ""
-                problems.append((whose, error + streak))
+        if lost or fails >= 2:
+            if told is None or told[0] != error or fails % CABINET_REMIND_EVERY == 0:
+                self._cabinet_told[chat_id] = (error, fails)
+                if problems is not None:
+                    whose = "твой кабинет Kwork" if mine else f"кабинет Kwork пользователя {name}"
+                    streak = f" — не читается {_rounds(fails)} подряд" if fails > 1 else ""
+                    problems.append((whose, error + streak))
         if lost:
-            if fails == 1 or fails % CABINET_NAG_EVERY == 0:
+            # Вход может потеряться и среди затянувшегося сбоя — человек узнаёт об этом сразу,
+            # а не только если поломка началась с него
+            fresh = chat_id not in self._cabinet_lost_told
+            self._cabinet_lost_told.add(chat_id)
+            if fresh or fails % CABINET_NAG_EVERY == 0:
                 await self.say(
                     chat_id,
                     "🔒 Вход на Kwork перестал работать — передай его заново в панели «🌐 Биржи».",
                 )
-        elif not mine and fails >= 2:
+        else:
+            self._cabinet_lost_told.discard(chat_id)
+        if not lost and not mine and fails >= 2:
             warned = self._cabinet_warned.get(chat_id)
             if warned is None or warned[0] != error or fails % CABINET_NAG_EVERY == 0:
                 self._cabinet_warned[chat_id] = (error, fails)
@@ -507,6 +527,7 @@ class CabinetMixin:
         """Снова читается: тем, кто знал о поломке, — короткая весть, что всё прошло."""
         fails = self._cabinet_fails.pop(chat_id, None)
         self._cabinet_told.pop(chat_id, None)
+        self._cabinet_lost_told.discard(chat_id)
         warned = self._cabinet_warned.pop(chat_id, None) is not None
         if fails is None or fails < 2:
             return  # единичный сбой: о нём знал только владелец и не ждал продолжения

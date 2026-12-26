@@ -9,10 +9,17 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
+import json
+import logging
+import threading
 import time
 import zipfile
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 from flbot.core.filters import Verdict
 from flbot.core.persona import save_persona
@@ -563,6 +570,127 @@ def test_offers_are_read_once_the_list_stops_growing(monkeypatch):
     assert len(offers) == 12 and waits == [300, 300, 300]  # список вырос — ждём, пока не замрёт
 
 
+def test_far_offers_page_that_does_not_open_leaves_the_ones_read(monkeypatch, caplog):
+    """26.12.2026: с сервера дальняя страница «Моих откликов» не открылась за минуту — и весь круг
+    посчитался неудачным, хотя свежая первая страница была прочитана. Дальняя страница — старые
+    отклики: не открылась — остаются прочитанные, а она дождётся следующего полного круга.
+    Внутренние заходы, как и первый, ждут данных страницы, а не её полной загрузки."""
+    fresh = [
+        {"wantId": str(number), "status": "active", "want": {"id": str(number), "name": f"Заказ {number}"}}
+        for number in range(1, 13)
+    ]
+    older = [
+        {"wantId": str(number), "status": "viewed", "want": {"id": str(number), "name": f"Заказ {number}"}}
+        for number in range(13, 25)
+    ]
+    state: dict = {"entries": fresh}
+    seen: list = []
+
+    class Page:
+        def wait_for_function(self, js, timeout=None):
+            assert timeout == kc.DATA_MS
+
+        def wait_for_load_state(self, state, timeout):
+            assert (state, timeout) == ("domcontentloaded", kc.NAV_MS)
+            raise RuntimeError("Navigation interrupted")  # защита биржи перезагрузила страницу
+
+        def evaluate(self, js):
+            return len(state["entries"]) if js == kc._OFFERS_LEN_JS else state["entries"]
+
+        def wait_for_timeout(self, ms):
+            return None
+
+        def goto(self, url, wait_until, timeout):
+            seen.append((url.rsplit("/", 1)[-1], wait_until, timeout))
+            state["entries"] = older
+            if len(seen) == 2:
+                raise RuntimeError("Page.goto: Timeout 60000ms exceeded.")
+
+    monkeypatch.setattr(kc, "_counters", lambda page: {"lastPage": 3})
+    with caplog.at_level(logging.WARNING, logger="flbot.platforms.kwork_cabinet"):
+        offers = kc.read_offers(Page(), deep=True)
+    assert [offer.want_id for offer in offers] == [str(number) for number in range(1, 25)]
+    assert seen == [("offers?page=2", "commit", kc.NAV_MS), ("offers?page=3", "commit", kc.NAV_MS)]
+    assert "страница 3 «Моих откликов» не прочиталась: Page.goto: Timeout 60000ms" in caplog.text
+
+    class Dead(Page):
+        def wait_for_function(self, js, timeout=None):
+            raise RuntimeError("Page.wait_for_function: Timeout 25000ms exceeded.")
+
+    with pytest.raises(RuntimeError, match="Timeout 25000ms"):
+        kc.read_offers(Dead(), deep=False)  # первая страница — обязана открыться
+
+
+def test_cabinet_pages_are_read_before_the_whole_page_loads(monkeypatch):
+    """Настоящий браузер на своём «Kwork»: данные страницы приходят сразу, а тяжёлый скрипт — с
+    задержкой. Прежний заход ждал загрузки всей страницы и на сервере срывался минутой; теперь
+    читаются данные, как только они на месте. Страница, которая не отвечает или без данных, —
+    ошибка с понятным сроком."""
+    stop = threading.Event()
+    delay = 8.0
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            path, query = urlsplit(self.path).path, parse_qs(urlsplit(self.path).query)
+            if path == "/slow.js":
+                stop.wait(delay)  # тяжёлый скрипт: данные страницы давно на месте, а он всё едет
+                body, kind = "/* приехал */", "application/javascript"
+            elif path == "/offers" and query.get("page") == ["3"]:
+                stop.wait(30)  # биржа не отвечает вовсе
+                return
+            else:
+                number = 2 if query.get("page") == ["2"] else 1
+                first = 12 * (number - 1) + 1
+                every = [{"wantId": str(want), "status": "active"} for want in range(first, first + 12)]
+                data = {} if path == "/empty" else {"offers": every, "lastPage": 3}
+                script = '<script src="/slow.js"></script>' if number == 2 or path == "/empty" else ""
+                body = (
+                    '<!doctype html><html><head><meta charset="utf-8"><script>window.stateData = '
+                    + json.dumps(data)
+                    + ";</script>"
+                    + script
+                    + "</head><body>кабинет</body></html>"
+                )
+                kind = "text/html; charset=utf-8"
+            raw = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            return None
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    server = Server(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(kc, "OFFERS_URL", f"{base}/offers")
+    monkeypatch.setattr(kc, "NAV_MS", 1_500)
+    monkeypatch.setattr(kc, "DATA_MS", 1_500)
+    try:
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            page = pw.chromium.launch(headless=True).new_page()
+            page.goto(kc.OFFERS_URL, wait_until="domcontentloaded")
+            started = time.monotonic()
+            offers = kc.read_offers(page, deep=True)
+            spent = time.monotonic() - started
+            assert [offer.want_id for offer in offers] == [str(number) for number in range(1, 25)]
+            assert spent < delay  # вторая прочитана, не дождавшись скрипта; третья не ответила
+            with pytest.raises(BrowserTimeout, match="Timeout 1500ms"):
+                kc._goto_data(page, f"{base}/empty", kc._OFFERS_READY)  # данных нет — ошибка
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+
+
 def test_cabinet_page_opens_before_it_is_fully_loaded_and_a_lost_login_is_seen():
     opened: dict = {}
 
@@ -834,13 +962,15 @@ async def test_cabinet_that_stays_broken_reminds_and_warns_the_person(tmp_path, 
             return kc.Cabinet(error="Кабинет Kwork не открылся: сеть: ERR_CONNECTION_RESET")
 
         monkeypatch.setattr(cabinet, "read_cabinet", broken)
-        await app.check_cabinets()  # первый круг: только сводка владельцу
-        assert len(app.bot.sent) == 1 and app.bot.sent[0][0] == OWNER
-        assert "кабинет Kwork пользователя Иван Петров @ivan" in app.bot.sent[0][1]  # как в «👥 Доступ»
-        assert "пользователя" in app.bot.sent[0][1] and "подряд" not in app.bot.sent[0][1]
-        await app.check_cabinets()  # второй: пользователю — что бот в курсе
-        assert [chat for chat, _ in app.bot.sent] == [OWNER, USER]
-        assert "Кабинет Kwork пока не читается" in app.bot.sent[1][1]
+        await app.check_cabinets()  # первый круг: единичный сбой — бот пережидает сам, молча
+        assert app.bot.sent == []
+        await app.check_cabinets()  # второй: пользователю — что бот в курсе, владельцу — сводка
+        assert [chat for chat, _ in app.bot.sent] == [USER, OWNER]
+        assert "Кабинет Kwork пока не читается" in app.bot.sent[0][1]
+        summary = app.bot.sent[1][1]
+        assert "кабинет Kwork пользователя Иван Петров @ivan" in summary  # как в «👥 Доступ»
+        assert "пользователя" in summary and "не читается 2 круга подряд" in summary
+        assert "От тебя ничего не нужно" in summary
         for _ in range(12):
             await app.check_cabinets()
         assert len(app.bot.sent) == 2  # молчит, пока не пришло время напоминания
@@ -868,6 +998,36 @@ async def test_cabinet_that_stays_broken_reminds_and_warns_the_person(tmp_path, 
         for _ in range(2):
             await app.check_cabinets()
         assert len(app.bot.sent) == 10  # считали заново: о поломке — снова сводка и предупреждение
+    finally:
+        await db.close()
+
+
+async def test_one_missed_round_of_the_owner_cabinet_is_survived_in_silence(tmp_path, monkeypatch):
+    """26.12.2026: Kwork разово не отвечал серверу минуту — владелец получил «Кабинет Kwork не
+    прочитался», хотя следующий круг читался сам. Один круг — не новость; со второго подряд —
+    сводка с пояснением, что делать ничего не нужно. Потерянный вход — по-прежнему сразу."""
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await cabinet_app(db, tmp_path)
+
+        async def stuck(sessions, chat_id, deep=False):
+            return kc.Cabinet(error="«Мои отклики» не прочитались: не дождался за 60 с")
+
+        monkeypatch.setattr(cabinet, "read_cabinet", stuck)
+        await app.check_cabinets()
+        assert app.bot.sent == []  # один круг — молча: перечитает сам
+        await app.check_cabinets()
+        assert len(app.bot.sent) == 1 and "твой кабинет Kwork" in app.bot.sent[0][1]
+        assert "не дождался за 60 с — не читается 2 круга подряд" in app.bot.sent[0][1]
+        assert "От тебя ничего не нужно: бот пробует дальше сам" in app.bot.sent[0][1]
+
+        async def lost(sessions, chat_id, deep=False):
+            return kc.Cabinet(error="Kwork просит войти: сессия не сработала")
+
+        monkeypatch.setattr(cabinet, "read_cabinet", lost)
+        await app.check_cabinets()
+        assert len(app.bot.sent) == 3 and "Вход на Kwork перестал работать" in app.bot.sent[1][1]
+        assert "Вход возвращает сам человек" in app.bot.sent[2][1]  # своя ошибка — без «переживёт само»
     finally:
         await db.close()
 

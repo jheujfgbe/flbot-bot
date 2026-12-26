@@ -344,6 +344,8 @@ _COUNTERS_JS = (
 OFFERS_PAGES = 3  # сколько страниц «Моих откликов» читать: по 12 откликов на странице, свежие первыми
 CABINET_TRIES = 3  # заходов на кабинет: моргнувшая сеть и защита биржи редко повторяются
 CABINET_RETRY_SEC = (4, 12)  # паузы перед повторными заходами
+NAV_MS = 60_000  # сколько ждать ответа биржи на заход в кабинете
+DATA_MS = 25_000  # сколько ждать данные открывшейся страницы
 
 
 def _counters(page) -> dict:
@@ -386,6 +388,7 @@ _CONVERSATION_READY = """
   return !!(vm && vm.$data && vm.$data.chatProps);
 }
 """
+_INBOX_READY = "() => !!(window.stateData && window.stateData.pageName === 'inbox')"
 
 
 _OFFERS_LEN_JS = "() => (((window.stateData || {}).offers) || []).length"
@@ -406,20 +409,38 @@ def _settle(page) -> None:
         page.wait_for_timeout(300)
 
 
+def _goto_data(page, url: str, ready: str) -> None:
+    """Следующая страница кабинета в том же окне — как первый заход в _open_cabinet: ждать
+    ответа биржи и самих данных, а не загрузки всей страницы. Кабинет тяжёлый: с сервера
+    «domcontentloaded» иной раз не приходит и за минуту, хотя данные страницы давно на месте
+    (26.12.2026 из-за этого не прочитались «Мои отклики» и «Чат»). Перезагрузка защиты биржи
+    ожидание данных не обрывает — оно доживает до новой страницы."""
+    page.goto(url, wait_until="commit", timeout=NAV_MS)
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=NAV_MS)
+    except Exception:  # noqa: BLE001 — страница тяжёлая; данные ниже всё равно ждут
+        pass
+    page.wait_for_function(ready, timeout=DATA_MS)
+
+
 def read_offers(page, deep: bool = True) -> list[OfferState]:
     """«Мои отклики» продавца, чей вход открыт в этом окне, — свежие первыми.
 
     Страница уже открыта тем, кто вызвал. deep — прочитать и следующие, до OFFERS_PAGES;
     в светлом круге хватает первой: на ней самые свежие отклики, с ними и происходят события.
-    """
-    page.wait_for_function(_OFFERS_READY, timeout=25_000)
+    Дальняя страница — старые отклики: не открылась — остаются прочитанные, а она дождётся
+    следующего полного круга. Первая страница обязана открыться — иначе ошибка."""
+    page.wait_for_function(_OFFERS_READY, timeout=DATA_MS)
     _settle(page)
     offers = [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
     pages = min(_int(_counters(page).get("lastPage")), OFFERS_PAGES) if deep else 1
     for number in range(2, pages + 1):
-        page.goto(f"{OFFERS_URL}?page={number}", wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_function(_OFFERS_READY, timeout=25_000)
-        _settle(page)
+        try:
+            _goto_data(page, f"{OFFERS_URL}?page={number}", _OFFERS_READY)
+            _settle(page)
+        except Exception as exc:  # noqa: BLE001 — старые отклики дождутся следующего полного круга
+            log.warning("страница %d «Моих откликов» не прочиталась: %s", number, _head(exc))
+            break
         offers += [parse_offer(entry) for entry in page.evaluate(_OFFERS_JS) if isinstance(entry, dict)]
     return offers
 
@@ -427,10 +448,7 @@ def read_offers(page, deep: bool = True) -> list[OfferState]:
 def read_inbox(page) -> tuple[str, list[Conversation]]:
     """Список чатов: (идентификатор продавца, переписки). Чаты не открываются — ничего
     не помечается прочитанным."""
-    page.goto(INBOX_URL, wait_until="domcontentloaded", timeout=60_000)
-    page.wait_for_function(
-        "() => !!(window.stateData && window.stateData.pageName === 'inbox')", timeout=25_000
-    )
+    _goto_data(page, INBOX_URL, _INBOX_READY)
     page.wait_for_timeout(2_500)  # список дорисовывается после загрузки страницы
     try:
         data = page.evaluate(_INBOX_JS) or {}
@@ -442,8 +460,7 @@ def read_inbox(page) -> tuple[str, list[Conversation]]:
 def read_conversation(page, login: str) -> list[ChatMessage]:
     """Сообщения одной переписки. Открытие помечает её прочитанной у продавца — читать только
     тогда, когда новое сообщение сейчас же уйдёт человеку в Telegram."""
-    page.goto(CHAT_URL.format(login=quote(login, safe="")), wait_until="domcontentloaded", timeout=60_000)
-    page.wait_for_function(_CONVERSATION_READY, timeout=25_000)
+    _goto_data(page, CHAT_URL.format(login=quote(login, safe="")), _CONVERSATION_READY)
     page.wait_for_timeout(1_500)
     actor, _ = read_inbox_actor(page)
     data = page.evaluate(_CONVERSATION_JS) or {}
