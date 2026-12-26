@@ -20,8 +20,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from flbot.core.tz import TEXT_MAX, TzFull, plural_files
 from flbot.models import Order
-from flbot.platforms.kwork_cabinet import CHAT_URL, INBOX_URL, ORDERED
-from flbot.telegram.cabinet import CHATS_KV, OFFERS_KV, _ago, _plural
+from flbot.platforms.kwork_cabinet import CHAT_URL, INBOX_URL, ORDER_PAGE_URL, ORDERED
+from flbot.telegram.cabinet import CHATS_KV, KORDERS_KV, OFFERS_KV, _ago, _plural
 from flbot.telegram.cabinet import LOGIN as LOGIN_RULE
 from flbot.telegram.keyboards import (
     BTN_CANCEL,
@@ -43,11 +43,12 @@ SIDE_STATUS = "side"  # статус строки заказа: в списка�
 SIDE_TTL_SEC = 3 * 3600  # черновик стороннего ТЗ гаснет, если человек пропал на три часа
 SIDE_TITLE_MAX = 60
 SIDE_MIN_CHARS = 10  # короче — это не задание, а случайное сообщение
+KORDER = "korder"  # заказ из «Моих заказов» Kwork — куплен через кворк, а не оформлен из отклика
 
 INWORK_EMPTY = (
     "🧑‍💻 <b>Заказов в работе сейчас нет</b>.\n\n"
-    "Здесь появится каждый заказ, который заказчик оформил из твоего отклика на Kwork, и каждое "
-    "твоё задание из «📄 Стороннее ТЗ»: стадия работы и кнопки следующего шага."
+    "Здесь появится каждый твой заказ на Kwork — оформленный из отклика или купленный через кворк, — "
+    "и каждое твоё задание из «📄 Стороннее ТЗ»: стадия работы и кнопки следующего шага."
 )
 CHATS_NO_LOGIN = (
     "💬 <b>Чат с заказчиком</b>\n\n"
@@ -176,6 +177,26 @@ class SectionsMixin:
             if row is None or row["status"] == "done":
                 continue
             items.append(InWork(SIDE, external_id, str(row["title"]), float(note.get("at") or 0)))
+        # Заказы из «Моих заказов» Kwork, не оформленные из отклика: куплены через кворк. ТЗ по ним
+        # бот не получал — карточка ведёт на сам заказ и в чат с заказчиком. Заказ из отклика уже
+        # стоит строкой выше (запись `want` — связь с его откликом).
+        mine = await self.db.kv_get(f"{KORDERS_KV}:{chat_id}", {})
+        for order_id, note in (mine if isinstance(mine, dict) else {}).items():
+            if not isinstance(note, dict) or note.get("tab") != "active" or note.get("closed"):
+                continue
+            if note.get("want") in {item.external_id for item in items}:
+                continue
+            price = note.get("price")
+            items.append(
+                InWork(
+                    KORDER,
+                    str(order_id),
+                    str(note.get("title") or f"Заказ Kwork {order_id}"),
+                    float(note.get("since") or 0),
+                    login=str(note.get("login") or ""),
+                    price=float(price) if price else None,
+                )
+            )
         return sorted(items, key=lambda item: item.since, reverse=True)
 
     async def inwork_card(self, chat_id: int, item: InWork) -> tuple[str, InlineKeyboardMarkup]:
@@ -187,6 +208,24 @@ class SectionsMixin:
             if item.since:
                 head += f" · принесено {_day(item.since)}"
             stage = STAGES.get(status, STAGES[""])
+        elif item.platform == KORDER:
+            mine = await self.db.kv_get(f"{KORDERS_KV}:{chat_id}", {})
+            note = (mine if isinstance(mine, dict) else {}).get(item.external_id) or {}
+            note = note if isinstance(note, dict) else {}
+            facts = []
+            if item.price:
+                facts.append(f"💰 {item.price:,.0f} ₽".replace(",", " "))
+            if item.since:
+                facts.append(f"заказан {_day(item.since)}")
+            head = f"🛒 <b>{esc(item.title)}</b>\n" + " · ".join(facts)
+            if item.login:
+                head += f"\n👤 {esc(item.login)}"
+            if note.get("data_provided"):
+                stage = "📦 Работа сдана — заказчик проверяет её на Kwork"
+            elif note.get("in_work"):
+                stage = "🛠 Заказ в работе на Kwork"
+            else:
+                stage = "✋ Ждёт: на Kwork нажми «Приступаю к работе» в заказе"
         else:
             facts = []
             if item.price:
@@ -215,7 +254,16 @@ class SectionsMixin:
                         )
                     ]
                 )
-        if job is None:
+        if item.platform == KORDER:  # ТЗ по этому заказу бот не получал — ведём на сам заказ
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Заказ на Kwork",
+                        url=ORDER_PAGE_URL.format(order_id=quote(item.external_id, safe="")),
+                    )
+                ]
+            )
+        elif job is None:
             rows.append(
                 [InlineKeyboardButton(text="🛠 Выполнить ТЗ", callback_data=f"run:{item.key}")]
             )
@@ -259,6 +307,10 @@ class SectionsMixin:
             login = record.get("login")
             if isinstance(login, str) and login:
                 logins.add(login)  # заказчик оформил заказ — написать первым можно и без переписки
+        mine = await self.db.kv_get(f"{KORDERS_KV}:{chat_id}", {})
+        for note in (mine if isinstance(mine, dict) else {}).values():
+            if isinstance(note, dict) and note.get("tab") == "active" and isinstance(note.get("login"), str):
+                logins.add(note["login"])  # заказчик из «Моих заказов» — в том числе купивший кворк
         logins = {login for login in logins if LOGIN_RULE.match(login)}
         return sorted(
             logins,
@@ -563,6 +615,12 @@ class SectionsMixin:
             if platform == "kwork" and isinstance(record, dict) and record.get("state") == ORDERED:
                 record["closed"] = True
                 await self.db.kv_set(f"{OFFERS_KV}:{chat_id}", records)
+            elif platform == KORDER:
+                mine = await self.db.kv_get(f"{KORDERS_KV}:{chat_id}", {})
+                note = (mine if isinstance(mine, dict) else {}).get(external_id)
+                if isinstance(note, dict):
+                    note["closed"] = True  # заказ активен на Kwork, но из списка человек его убрал
+                    await self.db.kv_set(f"{KORDERS_KV}:{chat_id}", mine)
             await callback.answer("Убрал из списка — на Kwork заказ остаётся на своём месте")
             await self.show_inwork(chat_id, self.answer_to(chat_id, callback.message))
             return

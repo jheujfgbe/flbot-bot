@@ -15,6 +15,7 @@ Kwork вкладывает всё нужное в сами страницы: «�
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -47,6 +48,14 @@ OFFERS_URL = "https://kwork.ru/offers"
 INBOX_URL = "https://kwork.ru/inbox"
 CHAT_URL = "https://kwork.ru/inbox/{login}"
 PROJECT_URL = "https://kwork.ru/projects/{want_id}"
+# «Мои заказы» продавца: тот же запрос, что шлёт страница заказов (orders_*.js:
+# url:function(){return this.isPayer?"/get_orders":"/get_manage_orders"}), и страница заказа оттуда же
+# (orderUrl:function(){return "/track?id=".concat(this.order.id)}).
+ORDERS_URL = "/get_manage_orders"
+ORDERS_PAGE_URL = "https://kwork.ru/orders"
+ORDER_PAGE_URL = "https://kwork.ru/track?id={order_id}"
+ORDER_TABS = ("active", "completed", "cancelled")  # вкладки списка: в работе, выполненные, отменённые
+ORDERS_LIMIT = 10  # первая страница списка — на ней самые свежие
 
 # Судьба отклика — словами Kwork (его собственная логика статуса в offers_*.js):
 SENT = "sent"  # «Ещё не просмотрено»
@@ -159,12 +168,41 @@ class ChatMessage:
     order_id: str = ""
 
 
+@dataclass(frozen=True)
+class MyOrder:
+    """Заказ продавца в «Моих заказах» Kwork — куплен через кворк или оформлен из отклика.
+    Поля — те, что читает сама страница заказов в карточке заказа (components/order-list/order-item);
+    каких-то может не быть — тогда пусто."""
+
+    id: str
+    title: str = ""
+    status: str = ""  # статус биржи («check», «inprogress», …) — каким его прислал Kwork
+    tab: str = "active"  # в каком списке найден: active / completed / cancelled
+    in_work: bool = False  # продавец нажал «Приступаю к работе»
+    data_provided: bool = False  # работа сдана
+    price: float | None = None
+    time_left: str = ""  # что биржа пишет про срок («Осталось 2 дня»)
+    button: str = ""  # подпись главной кнопки заказа («Приступаю к работе», «Сдать работу»)
+    button_inactive: str = ""
+    is_custom: bool = False
+    kwork_id: str = ""
+    customer_login: str = ""  # адрес чата с заказчиком — /inbox/<login>
+    time: float = 0  # когда создан, эпоха-секунды — если биржа дала числом
+
+    @property
+    def url(self) -> str:
+        return ORDER_PAGE_URL.format(order_id=quote(self.id, safe=""))
+
+
 @dataclass
 class Cabinet:
     offers: list[OfferState] = field(default_factory=list)
     chats: list[Conversation] = field(default_factory=list)
     actor_id: str = ""  # сам продавец: его сообщения в чатах не «новые»
     active_orders: int = 0  # заказов в работе по счётчику Kwork
+    orders: list[MyOrder] = field(default_factory=list)  # «Мои заказы» — активные
+    orders_closed: dict[str, str] = field(default_factory=dict)  # номер заказа → completed / cancelled
+    orders_error: str = ""  # список заказов не прочитался; кабинет в остальном прочитан
     error: str = ""  # пусто — кабинет прочитался
 
 
@@ -421,6 +459,71 @@ def read_inbox_actor(page) -> tuple[str, list[Conversation]]:
     return str(data.get("actor") or ""), [parse_conversation(item) for item in data.get("items") or []]
 
 
+# «Мои заказы» — запрос с открытой страницы кабинета: те же куки и заголовки, что у страницы
+# заказов. Ответ: {"success": true, "data": {"orderListData": [...], "ordersCount": N, ...}} —
+# строение сверено 26.12.2026 на пустом списке входом владельца (только чтение).
+_ORDERS_JS = """async (url) => {
+  const headers = {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'};
+  const answer = await fetch(url, {headers: headers, credentials: 'include'});
+  return JSON.stringify({status: answer.status, text: (await answer.text()).slice(0, 600000)});
+}"""
+
+
+def _money(value: Any) -> float | None:
+    """Сумма из того, что отдал Kwork: число или «5 000 ₽»; пусто — суммы нет."""
+    if isinstance(value, (int, float)):
+        return float(value) or None
+    found = re.findall(r"\d+", str(value or ""))
+    return float("".join(found)) or None if found else None
+
+
+def parse_my_order(entry: Any, tab: str = "active") -> MyOrder | None:
+    """Карточка заказа из списка; None — это не карточка или у неё нет номера."""
+    if not isinstance(entry, dict):
+        return None
+    order_id = str(entry.get("id") or "").strip()
+    if not order_id.isdigit():
+        return None
+    user = entry.get("user") if isinstance(entry.get("user"), dict) else {}
+    return MyOrder(
+        id=order_id,
+        title=_plain(entry.get("title")),
+        status=str(entry.get("status") or ""),
+        tab=tab,
+        in_work=bool(entry.get("inWork")),
+        data_provided=bool(entry.get("dataProvided")),
+        price=_money(entry.get("displayPrice")),
+        time_left=_plain(entry.get("timeLeftStr")),
+        button=_plain(entry.get("orderButton")),
+        button_inactive=_plain(entry.get("orderButtonInactive")),
+        is_custom=bool(entry.get("isCustom")),
+        kwork_id=str(entry.get("kworkId") or ""),
+        customer_login=str(user.get("login") or ""),
+        time=float(entry["time"]) if isinstance(entry.get("time"), (int, float)) else 0,
+    )
+
+
+def read_my_orders(page, tabs: tuple[str, ...] = (ORDER_TABS[0],)) -> list[MyOrder] | str:
+    """«Мои заказы» продавца с открытой страницы кабинета — свежие первыми. Текст — не прочитались:
+    заказы не повод считать кабинет непрочитанным, о них просто скажут отдельно."""
+    orders: list[MyOrder] = []
+    for tab in tabs:
+        url = f"{ORDERS_URL}?s={tab}&a=&b=&page=1&limit={ORDERS_LIMIT}"
+        got: dict = {}
+        try:
+            raw = page.evaluate(_ORDERS_JS, url)
+            got = json.loads(raw) if isinstance(raw, str) else {}
+            data = json.loads(got.get("text") or "{}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("«Мои заказы» Kwork не прочитались (вкладка %s): %s", tab, _head(exc))
+            return f"«Мои заказы» Kwork не прочитались: {_why(exc)}"
+        if got.get("status") != 200 or not isinstance(data, dict) or not data.get("success"):
+            return "«Мои заказы» Kwork не отдал список заказов"
+        items = (data.get("data") or {}).get("orderListData") or []
+        orders += [order for item in items if (order := parse_my_order(item, tab))]
+    return orders
+
+
 def download(context, url: str, limit: int = FILE_MAX_BYTES) -> bytes | None:
     """Файл по ссылке из данных биржи. None — не скачался, это не файл или он слишком велик.
 
@@ -513,6 +616,14 @@ def _cabinet_once(sessions: Sessions, chat_id: int, deep: bool = False) -> Cabin
             counters = _counters(page)
             cabinet.active_orders = _int(counters.get("orders"))
             quiet = not deep and counters.get("unread") == 0  # счётчик известен и равен нулю
+            # «Мои заказы» — тем же открытым окном, один лёгкий запрос; завершённые — в полном круге
+            orders = read_my_orders(page, ORDER_TABS if deep else ORDER_TABS[:1])
+            if isinstance(orders, str):
+                cabinet.orders_error = orders
+            else:
+                active = ORDER_TABS[0]
+                cabinet.orders_closed = {order.id: order.tab for order in orders if order.tab != active}
+                cabinet.orders = [order for order in orders if order.tab == active]
         except Exception as exc:  # noqa: BLE001
             log.warning("«Мои отклики» не прочитались (чат %s): %s", chat_id, _head(exc))
             cabinet.error = f"«Мои отклики» не прочитались: {_why(exc)}"
@@ -565,6 +676,29 @@ def _read_chat(sessions: Sessions, chat_id: int, login: str) -> ChatRead:
         except Exception as exc:  # noqa: BLE001
             log.warning("чат Kwork не прочитался (чат %s): %s", chat_id, _head(exc))
             return ChatRead(error=f"Чат Kwork не прочитался: {_why(exc)}")
+
+
+def _read_closed_orders(sessions: Sessions, chat_id: int) -> dict[str, str]:
+    """Выполненные и отменённые заказы — каким списком завершился каждый. Пусто — не прочитались:
+    заказ, ушедший из активных, просто останется ждать следующего полного круга."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright, ExitStack() as stack:
+        opened = _open_cabinet(stack, playwright, sessions, chat_id, ORDERS_PAGE_URL)
+        if isinstance(opened, str):
+            return {}
+        _source, _context, page = opened
+        try:
+            orders = read_my_orders(page, ORDER_TABS[1:])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("завершённые заказы Kwork не прочитались (чат %s): %s", chat_id, _head(exc))
+            return {}
+        return {} if isinstance(orders, str) else {order.id: order.tab for order in orders}
+
+
+async def read_closed_orders(sessions: Sessions, chat_id: int) -> dict[str, str]:
+    """Каким завершился заказ, ушедший из активных: номер → completed / cancelled."""
+    return await asyncio.to_thread(_read_closed_orders, sessions, chat_id)
 
 
 def _download_all(
@@ -918,6 +1052,9 @@ __all__ = [
     "DELIVER_FILE_MAX",
     "MODERATION",
     "ORDERED",
+    "ORDER_PAGE_URL",
+    "ORDER_TABS",
+    "MyOrder",
     "OfferState",
     "REJECTED",
     "SENT",
@@ -928,10 +1065,13 @@ __all__ = [
     "offer_state",
     "parse_conversation",
     "parse_messages",
+    "parse_my_order",
     "parse_offer",
     "prepare_chat_message",
     "read_cabinet",
     "read_chat",
+    "read_closed_orders",
     "read_connects",
+    "read_my_orders",
     "send_chat_message",
 ]

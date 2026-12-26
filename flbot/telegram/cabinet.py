@@ -38,13 +38,16 @@ from flbot.platforms.kwork_cabinet import (
     STATE_TITLES,
     STOPPED,
     VIEWED,
+    Cabinet,
     ChatMessage,
     Conversation,
+    MyOrder,
     OfferState,
     fetch_files,
     prepare_chat_message,
     read_cabinet,
     read_chat,
+    read_closed_orders,
     send_chat_message,
 )
 from flbot.telegram.access import USERS_KEY
@@ -59,6 +62,8 @@ CHAT_OK_KV = "chat_ok"  # чат → отправка сообщения в ча
 DELIVERED_KV = "delivered"  # чат → {проект: когда работа ушла заказчику в чат}
 AUTOQUEUE_KV = "autoqueue"  # [[чат, биржа, id, когда]] — оформленные заказы, ждущие свободного слота
 WAITING_KV = "chat_waiting"  # чат → {заказчик: {"at", "reminded", "mid", "done"}} — см. _fresh_wait
+KORDERS_KV = "korders"  # чат → {номер заказа Kwork: tab, in_work, data_provided, title, login, price, since}
+ORDER_LINK_SEC = 15 * 60  # заказ в «Моих заказах» — из отклика, если отклик стал «Заказ создан» только что
 WAIT_REMIND_SEC = 3 * 3600  # заказчик ждёт ответа так долго — напомнить
 WAIT_REPEAT_SEC = 12 * 3600  # и повторять не чаще
 # 25 декабря 2026: на 33 отклика в чат написал один заказчик — и ответ ему ни разу не ушёл: бот принёс
@@ -81,9 +86,9 @@ DELIVERABLE = {"ready", "review"}  # работа закончена: её мо�
 SKIP_FOLDERS = {"__pycache__", ".venv", "node_modules", ".git", "_archives"}
 
 CABINET_HELLO = (
-    "👀 <b>Бот читает твой кабинет Kwork</b> — «Мои отклики» и чаты, раз в несколько минут, твоим "
-    "входом. Сообщения заказчиков приходят сюда с готовым ответом, о каждом отклике бот пишет, "
-    "что с ним стало. Личная пауза в «🎛 Режим» выключает и это."
+    "👀 <b>Бот читает твой кабинет Kwork</b> — «Мои отклики», «Мои заказы» и чаты, раз в несколько "
+    "минут, твоим входом. Сообщения заказчиков приходят сюда с готовым ответом, о каждом отклике и "
+    "заказе бот пишет, что с ним стало. Личная пауза в «🎛 Режим» выключает и это."
 )
 
 REPLY_SYSTEM = """Ты — фрилансер и отвечаешь заказчику в чате биржи Kwork. Пиши как живой человек: \
@@ -253,6 +258,7 @@ class CabinetMixin:
         self._chat_auto_fails: dict[int, int] = {}  # чат → сколько авто-ответов подряд не отправилось
         self._chat_auto_sending: set[tuple[int, str]] = set()  # (чат, заказчик) → ответ уходит прямо сейчас
         self._chat_answered: dict[tuple[int, str], str] = {}  # … → на какое сообщение заказчика отвечено
+        self._orders_warned: set[int] = set()  # чаты, о чьих непрочитавшихся заказах уже писали в журнал
         self._cabinet_round = 0  # каким по счёту был круг по кабинетам
 
     # --- кому и когда читать кабинет ---
@@ -328,7 +334,130 @@ class CabinetMixin:
             await self.db.kv_set(f"{OFFERS_KV}:{chat_id}", {})  # с пустым кабинетом — тоже один раз
             await self.say(chat_id, CABINET_HELLO)  # человек должен знать, что вход читает и кабинет
         await self.track_offers(chat_id, cabinet.offers)
+        try:
+            await self.track_orders(chat_id, cabinet)
+        except Exception:  # noqa: BLE001 — заказы не должны остановить чтение чатов
+            log.exception("«Мои заказы» Kwork не обработались у чата %s", chat_id)
         await self.track_chats(chat_id, cabinet.chats, cabinet.actor_id)
+
+    # --- «Мои заказы»: заказ пришёл, перешёл в работу, сдан, завершён ---
+
+    @staticmethod
+    def order_step(order: MyOrder) -> str:
+        """Что дальше по этому заказу на Kwork — словами самой биржи, где она их дала."""
+        if order.data_provided:
+            return "Работа сдана — ждёт проверки заказчиком."
+        if order.in_work:
+            return "Заказ в работе."
+        if order.button:
+            return f"На Kwork нажми «{esc(order.button)}» в заказе."
+        if order.button_inactive:
+            return f"На Kwork заказ пока ждёт: {esc(order.button_inactive)}."
+        return "На Kwork нажми «Приступаю к работе» в заказе."
+
+    async def order_announce(self, chat_id: int, order: MyOrder, kind: str) -> None:
+        """О заказе — в Telegram, со ссылкой на сам заказ: узнавать о заказах на сайте не нужно."""
+        title = esc(order.title[:70] or f"заказ Kwork №{order.id}")
+        link = f'<a href="{order.url}">🔗 Заказ на Kwork</a>'
+        if kind == "new":
+            text = f"🎉 <b>Новый заказ на Kwork</b> — «{title}»"
+            facts = []
+            if order.price:
+                facts.append(f"💰 {order.price:,.0f} ₽".replace(",", " "))
+            if order.time_left:
+                facts.append(f"🕐 {esc(order.time_left)}")
+            if facts:
+                text += "\n" + " · ".join(facts)
+            text += "\n" + self.order_step(order)
+        elif kind == "in_work":
+            text = f"🛠 <b>Заказ в работе</b> — «{title}»"
+        else:
+            text = (
+                f"📦 <b>Работа сдана</b> — «{title}»\nЗаказчик проверяет её на Kwork; после приёмки "
+                "деньги уходят на баланс."
+            )
+        await self.say(chat_id, f"{text}\n{link}")
+
+    async def track_orders(self, chat_id: int, cabinet: Cabinet) -> None:
+        """«Мои заказы» продавца: новый заказ, переход в работу, сдача и завершение приходят в
+        Telegram — в том числе по заказам, купленным через кворк: в «Моих откликах» их не видно.
+        Первое чтение — молчаливое: заказы, что уже были, не выдаются за новые."""
+        if cabinet.orders_error:
+            if chat_id not in self._orders_warned:  # о поломке — один раз за запуск, а не каждый круг
+                log.warning("«Мои заказы» Kwork не прочитались (чат %s): %s", chat_id, cabinet.orders_error)
+                self._orders_warned.add(chat_id)
+            return
+        self._orders_warned.discard(chat_id)
+        raw = await self.db.kv_get(f"{KORDERS_KV}:{chat_id}")
+        stored = raw if isinstance(raw, dict) else {}
+        notes = {key: note for key, note in stored.items() if isinstance(note, dict)}
+        known = {key: dict(note) for key, note in notes.items()}  # как было до этого круга
+        fresh = {key: dict(note) for key, note in notes.items()}  # копии: изменения видны при сравнении
+        first = not isinstance(raw, dict)  # кабинет читается впервые — прежних заказов не «новые»
+        # Заказ, оформленный из отклика, бот уже объявил строкой отклика («Заказчик оформил заказ») тем
+        # же кругом: второй раз о нём не говорят, а в разделе «Заказы в работе» карточка одна — от отклика.
+        linked = [
+            want_id
+            for want_id, record in (await self.offer_records(chat_id)).items()
+            if isinstance(record, dict)
+            and record.get("state") == ORDERED
+            and time.time() - float(record.get("since") or 0) < ORDER_LINK_SEC
+        ]
+        for order in sorted(cabinet.orders, key=lambda item: item.time):
+            before = known.get(order.id)
+            note = fresh.get(order.id)
+            if not isinstance(note, dict):
+                note = {"since": order.time or time.time()}
+            fresh[order.id] = note
+            if before is None:
+                if linked:
+                    note["want"] = linked.pop(0)
+                elif not first:
+                    await self.order_announce(chat_id, order, "new")
+            elif order.in_work and not before.get("in_work"):
+                await self.order_announce(chat_id, order, "in_work")
+            elif order.data_provided and not before.get("data_provided"):
+                await self.order_announce(chat_id, order, "provided")
+            note.update(
+                tab="active",
+                in_work=order.in_work,
+                data_provided=order.data_provided,
+                title=order.title[:120],
+                login=order.customer_login,
+                price=order.price,
+            )
+            note.pop("closed", None)
+        # Заказ, исчезнувший из активных, завершился или отменился: ищем его в тех списках —
+        # они читаются в полном круге; не читались — дочитаем сейчас.
+        alive = {order.id for order in cabinet.orders}
+        gone = [key for key, note in known.items() if key not in alive and not note.get("closed")]
+        gone = [] if first else gone
+        closed = dict(cabinet.orders_closed)
+        if gone and not closed:
+            closed = await read_closed_orders(self.sessions, chat_id)
+        for key in gone:
+            how = closed.get(key)
+            note = fresh.get(key)
+            if not how or not isinstance(note, dict):
+                continue  # не нашёлся — останется в списке до следующего полного круга
+            note["tab"], note["closed"] = how, True
+            title = esc(str(note.get("title") or f"заказ Kwork №{key}")[:70])
+            if how == "cancelled":
+                await self.say(chat_id, f"✗ <b>Заказ отменён</b> — «{title}»")
+            else:
+                await self.say(
+                    chat_id,
+                    f"✅ <b>Заказ выполнен</b> — «{title}»\nДеньги — на балансе Kwork; вывод — на сайте.",
+                )
+        if first and cabinet.orders:
+            count = len(cabinet.orders)
+            await self.say(
+                chat_id,
+                f"🛒 На Kwork у тебя {count} {_plural(count, 'заказ', 'заказа', 'заказов')} в работе — "
+                "они в «🧑‍💻 Заказы в работе», об изменениях напишу сюда.",
+            )
+        if first or fresh != known:
+            await self.db.kv_set(f"{KORDERS_KV}:{chat_id}", fresh)
 
     async def cabinet_failed(self, chat_id: int, error: str, problems: list | None) -> None:
         """Кабинет не читается (само чтение уже пробовало трижды): счёт кругов, владельцу — сводка.
