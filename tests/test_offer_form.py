@@ -188,6 +188,34 @@ def test_offer_button_must_be_visible_and_not_about_the_customer():
     assert browser._find_offer_button(order).inner_text() == "Предложить услугу"
 
 
+def test_closed_orders_button_for_the_customer_is_not_an_offer_button():
+    """26.12.2026: заказ закрылся раньше автоотправки, и на его месте Kwork показал ту же по стилю
+    кнопку заказчика «Опубликовать похожий проект» — бот нажал её и уехал в форму заказчика."""
+    closed = FakePage(
+        "https://kwork.ru/projects/3280790/view",
+        {
+            OFFER: [
+                element("Опубликовать похожий проект"),
+                element("Смотреть все проекты"),
+            ]
+        },
+    )
+    assert browser._find_offer_button(closed) is None
+    with pytest.raises(browser.OrderClosed):  # откликов на странице нет — заказ закрыт
+        browser._open_offer_form(closed)
+
+
+def test_customers_project_form_after_the_click_means_the_order_is_closed():
+    """Страховка: если после нажатия открылась форма заказчика, а не отклика, — заказ закрыт, а не
+    «форма не заполнилась»."""
+    page = FakePage(
+        "https://kwork.ru/new_project?id=1",
+        {OFFER: [element("Предложить услугу")]},
+    )
+    with pytest.raises(browser.OrderClosed):
+        browser._open_offer_form(page)
+
+
 def test_closed_order_is_recognised_by_the_silent_redirect():
     def opened(url):
         return SimpleNamespace(new_page=lambda: FakePage(url, {}), close=lambda: None)

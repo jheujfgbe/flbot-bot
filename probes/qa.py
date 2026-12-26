@@ -277,7 +277,14 @@ TEXT_LIMIT, CAPTION_LIMIT, CALLBACK_LIMIT = 4096, 1024, 64
 HTML_TAGS = frozenset(
     "a b blockquote code del em i ins pre s span strike strong tg-emoji tg-spoiler u".split()
 )
-AUTOMATION_WORDS = ("Молния", "Авто-отклики", "Авто-выполнение", "Авто-сдача", "🤖 Авто")
+AUTOMATION_WORDS = (
+    "Молния",
+    "Авто-отклики",
+    "Авто-выполнение",
+    "Авто-сдача",
+    "Авто-ответы в чате",
+    "🤖 Авто",
+)
 OWN_BUTTONS = (BTN_USERS, BTN_MODE, BTN_LOGS)
 PERSONA_BUTTONS = (BTN_PERSONA, BTN_PERSONA_DONE, "/persona")
 

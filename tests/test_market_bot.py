@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 from flbot.config import ROOT, Env, load_config
 from flbot.core.filters import FilterEngine
@@ -20,6 +21,7 @@ from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_market import ANSWER, SAMPLE, Scripted
 from tests.test_model_patience import quick_waits
+from tests.test_subscription import assert_well_formed
 from tests.test_tz_files import TOKEN, Click, FakeBot, Note, callbacks
 
 SETTINGS_PATH = ROOT / "config" / "settings.yaml"
@@ -371,6 +373,26 @@ async def test_publish_all_button_needs_kwork_login_and_waiting_kworks(tmp_path,
     click = Click(1, "kw:go:all")
     await app.cb_market(click)
     assert click.answers == ["Ждущих кворков нет"] and not calls and not app.bot.sent
+
+
+async def test_waiting_kworks_are_named_on_the_home_screen(tmp_path, monkeypatch):
+    """Одиннадцать придуманных кворков простояли две недели: на «Главном» о них не было строки."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch, login=False)
+
+    async def advice(chat_id: int):
+        return SimpleNamespace(title="Совет")
+
+    monkeypatch.setattr(app, "assistant_step", advice)
+    text, _muted = await app.home_text(1)
+    assert "Кворки" not in text
+    await three_waiting(db)
+    text, _muted = await app.home_text(1)
+    assert "🛒 Кворки: 3 кворка ждут решения — открой «🛒 Кворки»" in text  # без входа на Kwork
+    await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
+    text, _muted = await app.home_text(1)
+    assert "открой «🛒 Кворки» → «✅ Поставить все на Kwork»" in text
+    assert_well_formed([text])
+    assert bot_module._kworks(11) == "11 кворков" and bot_module._kworks(1) == "1 кворк"
 
 
 SIBLINGS = (

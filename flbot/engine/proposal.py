@@ -661,9 +661,28 @@ def _shingles(text: str, size: int = 6) -> list[tuple[str, ...]]:
 # Без этого модель, честно исполняя правило, копирует его словами образца — и бракуется (проба
 # 2026-12-12: три письма из двенадцати). Остальное из образцов копировать нельзя.
 _WELCOME = (("сегодня",), ("вечеру",), ("рабочую",), ("тестов",), ("после", "заказа"))
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_CHAT_WORDS = re.compile(r"напиш|пиш|обращай|обсуд")
+
+
+def _next_step(sentence: str) -> bool:
+    """Предложение — последний шаг для заказчика: «оформляйте заказ», «напишите в чат», «обсудим
+    в чате». Это формула правила, и модель пишет её словами образца."""
+    lowered = sentence.lower()
+    return "оформл" in lowered or ("чат" in lowered and bool(_CHAT_WORDS.search(lowered)))
+
+
+def _without_next_step(text: str) -> str:
+    """Текст без предложений последнего шага — где бы они ни стояли. Журнал 26 декабря: «Если план
+    понятен — оформляйте заказ, начну сразу» стояло отдельной строкой перед «Что-то иначе —
+    напишите в чат», в другом письме — в строке к цене («Цена — 8 000 ₽. Если план понятен…»), и
+    почти каждое письмо уходило на две-три лишние попытки модели."""
+    return "\n".join(part for part in _SENTENCE_END.split(text) if not _next_step(part))
+
+
 _EXAMPLE_SHINGLES = frozenset(
     shingle
-    for shingle in _shingles(EXAMPLES)
+    for shingle in _shingles(_without_next_step(EXAMPLES))
     if not any(all(word in shingle for word in words) for words in _WELCOME)
 )
 
@@ -672,14 +691,16 @@ def copied_from_examples(reply: str) -> str:
     """Первая фраза из образцов, перекочевавшая в письмо, — или ''. Маленькая модель тянется
     копировать пример, особенно когда заказ похож на него.
 
-    Последний шаг — «оформляйте заказ», «напишите в чат» или короткий вопрос — не считается: это
-    формула, и модель пишет её словами правила. В пробе 2026-12-25 шесть писем из десяти браковались
-    за «…6 000 ₽. Если план понятен — оформляйте заказ», три не прошли и с третьего раза.
+    Последний шаг — «оформляйте заказ», «напишите в чат» — не считается, где бы он ни стоял, и
+    короткий вопрос последней строкой тоже: это формы правила, а не чужие слова. В пробе 2026-12-25
+    шесть писем из десяти браковались за «…6 000 ₽. Если план понятен — оформляйте заказ», три не
+    прошли и с третьего раза.
     """
     lines = reply.strip().splitlines()
-    if len(lines) > 1 and (lines[-1].rstrip().endswith("?") or _NEXT_STEP.search(lines[-1])):
+    if len(lines) > 1 and lines[-1].rstrip().endswith("?"):
         lines = lines[:-1]
-    found = (shingle for shingle in _shingles("\n".join(lines)) if shingle in _EXAMPLE_SHINGLES)
+    text = _without_next_step("\n".join(lines))
+    found = (shingle for shingle in _shingles(text) if shingle in _EXAMPLE_SHINGLES)
     return next((" ".join(shingle) for shingle in found), "")
 
 

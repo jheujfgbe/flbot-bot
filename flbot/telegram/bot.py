@@ -573,6 +573,7 @@ AUTO_SWITCHES = {
     "auto_jobs": "Авто-выполнение ТЗ",
     "auto_delivery": "Авто-сдача",
     "lightning": "Молния",
+    "auto_chat": "Авто-ответы в чате",
 }  # переключатели автоматики: поле AutoConfig → название в боте
 # Кто отправляет отклики сам: «Молния» — лучшие заказы в любом режиме, кроме паузы;
 # «Авто-отклики» — все подходящие, но только в режиме «Авто»
@@ -599,7 +600,15 @@ AUTO_ON = {
         "⚡ Молния включена: лучшие заказы бот отправляет сам за пару минут, до {limit} в сутки, "
         "о каждом пишет."
     ),
+    "auto_chat": (
+        "💬 Авто-ответы в чате включены: когда заказчик пишет тебе первым, бот сам отправляет ему "
+        "готовый ответ в чат Kwork — в любом режиме, кроме паузы. Текст ответа приходит сюда до "
+        "отправки. Со ссылкой, телефоном или переходом в другой мессенджер ответ не уйдёт — его "
+        "пришлю тебе. После двух неудач подряд переключатель выключится сам."
+    ),
 }
+# Что работает в любом режиме, кроме паузы: про режим «Авто» предупреждать не нужно
+ANY_MODE = ("lightning", "auto_chat")
 JOB_ICONS = {
     "running": "⏳",
     "waiting": "⏸",
@@ -639,6 +648,17 @@ def _orders(count: int) -> str:
         word = "заказа"
     else:
         word = "заказов"
+    return f"{count} {word}"
+
+
+def _kworks(count: int) -> str:
+    """«1 кворк», «2 кворка», «5 кворков»."""
+    if count % 10 == 1 and count % 100 != 11:
+        word = "кворк"
+    elif count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}:
+        word = "кворка"
+    else:
+        word = "кворков"
     return f"{count} {word}"
 
 
@@ -1133,6 +1153,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                 f" · 📦 авто-сдача: {'вкл' if auto.auto_delivery else 'выкл'}"
             )
         sending = await self.auto_line(chat_id)
+        if await self.automation_for(chat_id) and (await self.person_auto(chat_id)).auto_chat:
+            switches += " · 💬 авто-ответы в чате: вкл"
         counts = {status: await self.db.count_orders(status) for status in ("passed", "skipped", "new")}
         jobs = {status: await self.db.job_count(status) for status in ("running", "ready", "review")}
         paused_by_owner = self.paused and not self.is_owner(chat_id)
@@ -1157,6 +1179,11 @@ class BotApp(SectionsMixin, CabinetMixin):
 
     async def cmd_help(self, message: Message) -> None:
         is_owner = self.is_owner(message.chat.id)
+        own_words = "Свои слова — «✏️ Своими словами»."
+        if await self.automation_for(message.chat.id):
+            own_words += (
+                " Включи «💬 Авто-ответы в чате» в «🎛 Режим» — готовый ответ будет уходить заказчику сам."
+            )
         text = (
             "❓ <b>Как пользоваться</b>\n\n"
             "🏠 <b>Главное</b> — что ждёт тебя сейчас: открытые заказы, что готово к отклику, "
@@ -1183,7 +1210,7 @@ class BotApp(SectionsMixin, CabinetMixin):
             "«🎓 Новичку».\n"
             "💬 <b>Чаты Kwork</b> — заказчик написал в чате или оформил заказ из твоего отклика — "
             "сообщение приходит сюда с готовым ответом: «📤 Отправить ответ» уносит его в чат на "
-            "Kwork (самый первый — со снимком). Свои слова — «✏️ Своими словами».\n"
+            f"Kwork (самый первый — со снимком). {own_words}\n"
             "💬 <b>Чат с заказчиком</b> — раздел: все переписки в одном месте, кто ждёт ответа — "
             "сверху, с тем, как долго ждёт; написать можно и первым.\n"
             "🧑‍💻 <b>Заказы в работе</b> — раздел: что заказчики оформили из твоих откликов и твои "
@@ -1204,9 +1231,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         if not is_owner:
             text += (
                 "\n🎛 <b>Режим</b> — твой личный: ✋ ручной, 🤖 авто и ⏸ пауза. Переключатели включают "
-                "авто-отклики, авто-выполнение ТЗ (после того как заказчик оформит заказ), авто-сдачу "
-                "и «Молнию» — бот действует от твоего имени, с твоего входа на биржу, на твой риск: "
-                "правила бирж запрещают программы-автоматизаторы.\n"
+                "авто-отклики, авто-выполнение ТЗ (после того как заказчик оформит заказ), авто-сдачу, "
+                "авто-ответы в чате и «Молнию» — бот действует от твоего имени, с твоего входа на "
+                "биржу, на твой риск: правила бирж запрещают программы-автоматизаторы.\n"
             )
         if self.paid and not is_owner:
             text += (
@@ -1220,7 +1247,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 + (
                     "🎛 <b>Режим</b> — ✋ ручной / 🤖 авто / ⏸ пауза. Переключатели под ними — что бот "
                     "делает сам от твоего имени: 📋 авто-отклики, 🛠 авто-выполнение ТЗ (после того как "
-                    "заказчик оформит заказ), 📦 авто-сдача, ⚡ Молния "
+                    "заказчик оформит заказ), 📦 авто-сдача, 💬 авто-ответы в чате, ⚡ Молния "
                     "(лучшие заказы — за пару минут, в любом режиме).\n"
                     if await self.automation_for(message.chat.id)
                     else "🎛 <b>Режим</b> — ✋ ручной / ⏸ пауза. Автоматика в платном боте — у "
@@ -1538,7 +1565,10 @@ class BotApp(SectionsMixin, CabinetMixin):
             "отправленного кнопкой.\n"
             f"⚡ <b>Молния</b> — лучшие заказы (⭐ от {auto.lightning_min_fit}/10, ясное ТЗ, до "
             f"{auto.lightning_max_offers} откликов у заказа) бот отправляет сам за пару минут в любом "
-            f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n\n"
+            f"режиме, кроме паузы, до {auto.max_daily_replies} в сутки, о каждом пишет.\n"
+            "💬 <b>Авто-ответы в чате</b> — заказчик написал тебе первым: бот сам отправляет ему "
+            "готовый ответ в чат Kwork, текст ответа приходит сюда. Работает в любом режиме, кроме "
+            "паузы; после двух неудач подряд выключается сам.\n\n"
             "Авто-отправка берёт только заказы, замеченные только что, и идёт с твоего входа на биржу. "
             "Правила бирж запрещают программы-автоматизаторы — риск блокировки аккаунта на тебе. "
             "Сообщения заказчиков приходят сюда с готовым ответом — ответ уходит кнопкой."
@@ -1680,9 +1710,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         if value:
             # Что именно теперь будет делать бот от имени этого человека — он должен прочесть.
             text = AUTO_ON[field].format(limit=auto.max_daily_replies, hourly=AUTO_HOURLY)
-            if field in ("lightning", "auto_replies"):
+            if field in ("lightning", "auto_replies", "auto_chat"):
                 text += " Правила бирж запрещают программы-автоматизаторы — риск блокировки на тебе."
-            if field != "lightning" and await self.person_mode(chat_id) != "auto":
+            if field not in ANY_MODE and await self.person_mode(chat_id) != "auto":
                 text += " Переключатель заработает в режиме «Авто»."
             if not await self.can_send("kwork", chat_id):  # всё это идёт с его входа на Kwork
                 text += " Сначала передай вход на Kwork — панель «🌐 Биржи»."
@@ -3283,6 +3313,12 @@ class BotApp(SectionsMixin, CabinetMixin):
             else "✍️ Готовых к отправке нет — нажми «✍️ отклик» у заказа, черновик пишется минуту."
         )
         lines.append(f"📤 Твои отклики: {len(await self.replied_keys(chat_id))}")
+        # Придуманные кворки ждут его кнопки: без строки на «Главном» одиннадцать кворков стояли
+        # с 12 декабря и человек о них не вспоминал.
+        kworks = len(await self.market_waiting(KW, chat_id))
+        if kworks:
+            step = " → «✅ Поставить все на Kwork»" if await self.can_send("kwork", chat_id) else ""
+            lines.append(f"🛒 Кворки: {_kworks(kworks)} ждут решения — открой «🛒 Кворки»{step}")
         waiting = len(await self.waiting_of(chat_id))
         if waiting:
             lines.append(f"💬 Ждут ответа заказчики: {_orders(waiting)} — открой «💬 Чат с заказчиком»")
@@ -6735,10 +6771,8 @@ class BotApp(SectionsMixin, CabinetMixin):
             # Владельцу платного бота автоматика не положена: сохранившиеся режим «авто» и
             # переключатели не действуют — его кабинет на Kwork ведёт основной бот.
             self.config.mode = "manual" if self.config.mode == "auto" else self.config.mode
-            self.config.auto.auto_replies = False
-            self.config.auto.auto_jobs = False
-            self.config.auto.auto_delivery = False
-            self.config.auto.lightning = False
+            for field in AUTO_SWITCHES:
+                setattr(self.config.auto, field, False)
         notes = [await self.switch_owner_replies_on(), await self.switch_owner_full_auto()]
         self.owner_replies_note = "\n\n".join(note for note in notes if note)
 

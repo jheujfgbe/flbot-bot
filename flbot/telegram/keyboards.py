@@ -176,6 +176,12 @@ def mode_keyboard(mode: str, auto: AutoConfig | None) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=f"💬 Авто-ответы в чате: {_on_off(auto.auto_chat)}",
+                    callback_data="cfg:auto_chat",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=f"🔌 Коннекты Kwork: по {_pace(auto.connects_pace)} в день",
                     callback_data="cfg:pace",
                 )

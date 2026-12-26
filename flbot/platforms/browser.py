@@ -467,6 +467,12 @@ class ConnectsExhausted(OfferBlocked):
 OFFER_BUTTON = ".projects-offer-btn:not(.want-card__open-review)"
 OFFER_FALLBACKS = ("button:has-text('Предложить услугу')", "a:has-text('Предложить услугу')")
 REVIEW_WORDS = ("отзыв", "жалоб")  # кнопки про заказчика, а не про заказ
+# Кнопкой отклика считается только та, что зовёт предложить услугу. 26.12.2026 заказ закрылся раньше
+# автоотправки: на его месте Kwork показывает ту же по стилю кнопку заказчика «Опубликовать похожий
+# проект» (/new_project?id=…) — бот нажал её, попал в форму заказчика «Создание проекта» и написал
+# человеку, что «форма не заполнилась», хотя откликов на странице просто не было.
+OFFER_WORDS = ("предложи", "откликн")
+PROJECT_COPY_PART = "/new_project"  # форма заказчика «Создание проекта» — не форма отклика
 # Так Kwork встречает того, кто не вошёл: окно регистрации вместо формы предложения.
 AUTH_WALL = ("чтобы отправить свое предложение", "чтобы откликнуться", "необходимо авторизоватьс")
 
@@ -590,7 +596,11 @@ def _find_offer_button(page):
                 text = (locator.inner_text(timeout=2_000) or "").lower()
             except Exception:  # noqa: BLE001 — элемент мог исчезнуть или быть скрытым
                 continue
-            if text and not any(word in text for word in REVIEW_WORDS):
+            if (
+                text
+                and any(word in text for word in OFFER_WORDS)
+                and not any(word in text for word in REVIEW_WORDS)
+            ):
                 return locator
     return None
 
@@ -639,6 +649,9 @@ def _open_offer_form(page) -> None:
     except Exception:  # noqa: BLE001 — не дождались страницы формы: разберёмся ниже по полям
         pass
     page.wait_for_timeout(2_500)
+    if PROJECT_COPY_PART in page.url:
+        # Открылась форма заказчика, а не отклика: кнопка была не та (заказ для откликов закрыт).
+        raise OrderClosed(_screenshot(page, "kwork-closed"))
     asked_to_login = any(part in page.url for part in ("/login", "/register"))
     if asked_to_login or any(_visible_text(page, mark) for mark in AUTH_WALL):
         raise SessionError(AUTH_LOST)

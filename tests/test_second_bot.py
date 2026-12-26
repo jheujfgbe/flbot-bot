@@ -200,7 +200,7 @@ async def test_paid_bot_gives_users_the_same_automation_and_the_owner_none(tmp_p
         assert "ведёт основной бот" in shown[0][0] and "Молния" not in shown[0][0]
         assert_well_formed([shown[0][0]])
 
-        # подписчик: всё как в основном боте — «Авто» и четыре переключателя, по умолчанию выключены
+        # подписчик: всё как в основном боте — «Авто» и пять переключателей, по умолчанию выключены
         await approve(db, 5, MINE)
         assert await app.automation_for(5)
         assert callbacks(await app.mode_panel(5)) == [
@@ -211,6 +211,7 @@ async def test_paid_bot_gives_users_the_same_automation_and_the_owner_none(tmp_p
             "cfg:auto_jobs",
             "cfg:auto_delivery",
             "cfg:lightning",
+            "cfg:auto_chat",
             "cfg:pace",
             "cfg:price",
         ]
@@ -227,6 +228,7 @@ async def test_paid_bot_gives_users_the_same_automation_and_the_owner_none(tmp_p
             "auto_jobs": True,
             "auto_delivery": False,
             "lightning": False,
+            "auto_chat": False,
             "connects_pace": 3,
             "price_level": "top",
         }
