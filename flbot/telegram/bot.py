@@ -3317,8 +3317,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         # с 12 декабря и человек о них не вспоминал.
         kworks = len(await self.market_waiting(KW, chat_id))
         if kworks:
-            step = " → «✅ Поставить все на Kwork»" if await self.can_send("kwork", chat_id) else ""
-            lines.append(f"🛒 Кворки: {_kworks(kworks)} ждут решения — открой «🛒 Кворки»{step}")
+            step = " — поставь всех кнопкой ниже" if await self.can_send("kwork", chat_id) else ""
+            where = "" if step else " — открой «🛒 Кворки»"
+            lines.append(f"🛒 Кворки: {_kworks(kworks)} ждут решения{where}{step}")
         waiting = len(await self.waiting_of(chat_id))
         if waiting:
             lines.append(f"💬 Ждут ответа заказчики: {_orders(waiting)} — открой «💬 Чат с заказчиком»")
@@ -3340,8 +3341,9 @@ class BotApp(SectionsMixin, CabinetMixin):
     async def cmd_home(self, message: Message) -> None:
         text, muted = await self.home_text(message.chat.id)
         # Сводка приходит вечером сама, но владельцу доступна и в любой момент — за кнопкой.
-        # На кнопках разделов — сколько там сейчас ждёт человека.
+        # На кнопках разделов — сколько там сейчас ждёт человека; ждущие кворки ставятся отсюда же.
         items = await self.inwork_items(message.chat.id)
+        kworks = len(await self.market_waiting(KW, message.chat.id))
         await message.answer(
             text,
             reply_markup=home_keyboard(
@@ -3350,6 +3352,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 waiting=len(await self.waiting_of(message.chat.id)),
                 inwork=len(items),
                 side=sum(item.platform == SIDE for item in items),
+                publish=kworks if await self.can_send("kwork", message.chat.id) else 0,
             ),
         )
 
@@ -3373,6 +3376,8 @@ class BotApp(SectionsMixin, CabinetMixin):
             await self.show_chats(chat_id, answer)
         elif action == "side":
             await self.show_side(chat_id, answer)
+        elif action == "publish":  # «✅ Поставить все на Kwork» — прямо с «Главного»
+            await self.publish_all(chat_id, answer=answer)
         elif action == "summary":
             if self.is_owner(chat_id):
                 await answer(await self.summary_text())
@@ -5704,17 +5709,7 @@ class BotApp(SectionsMixin, CabinetMixin):
             await self.make_market(kind, chat_id)
             return
         if kind is KW and action == "go" and item_id == "all":  # «✅ Поставить все на Kwork»
-            if not await self.can_send("kwork", chat_id):
-                await callback.answer("Сначала передай вход на Kwork — панель «🌐 Биржи»", show_alert=True)
-            elif chat_id in self._market_busy:
-                await callback.answer(
-                    "Форма уже заполняется — подожди, сейчас пришлю снимки", show_alert=True
-                )
-            elif not await self.market_waiting(KW, chat_id):
-                await callback.answer("Ждущих кворков нет", show_alert=True)
-            else:
-                await callback.answer("Ставлю на Kwork по очереди…")
-                await self.publish_waiting(chat_id)
+            await self.publish_all(chat_id, callback=callback)
             return
         items = await self.market_items(kind, chat_id)
         item = items.get(item_id)
@@ -5905,6 +5900,28 @@ class BotApp(SectionsMixin, CabinetMixin):
             except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
                 log.warning("не ушёл вопрос о подтверждении публикации", exc_info=True)
         await self.say(chat_id, esc(result.text) + label)
+
+    async def publish_all(
+        self, chat_id: int, *, callback: CallbackQuery | None = None, answer=None
+    ) -> None:
+        """«✅ Поставить все на Kwork» — одна очередь с двух мест: панель «🛒 Кворки» и «🏠 Главное».
+        callback — нажатие кнопки (ответ всплывашкой); answer — шлёт сообщением: кнопка была на
+        «Главном», и её экран перерисовывать не нужно."""
+        if not await self.can_send("kwork", chat_id):
+            problem = "Сначала передай вход на Kwork — панель «🌐 Биржи»"
+        elif chat_id in self._market_busy:
+            problem = "Форма уже заполняется — подожди, сейчас пришлю снимки"
+        elif not await self.market_waiting(KW, chat_id):
+            problem = "Ждущих кворков нет"
+        else:
+            if callback is not None:
+                await callback.answer("Ставлю на Kwork по очереди…")
+            await self.publish_waiting(chat_id)
+            return
+        if callback is not None:
+            await callback.answer(problem, show_alert=True)
+        elif answer is not None:
+            await answer(problem)
 
     async def publish_waiting(self, chat_id: int) -> int:
         """Кворки, ждущие решения, — на Kwork по очереди, после одного «✅ Поставить все».

@@ -260,6 +260,8 @@ DANGEROUS += ("chat:send:", "chat:go:", "chat:draft:", "chat:own:", "deliver:", 
 DANGEROUS += ("ses:phone:", "ses:ph:")
 # …и «▶️ Выполнить» стороннего ТЗ: запускает работу исполнителя.
 DANGEROUS += ("sec:side:run",)
+# …и «✅ Поставить все на Kwork» с «🏠 Главное»: та же публикация кворков, что и «kw:go:».
+DANGEROUS += ("home:publish",)
 CHAT_ROUTES = (
     "chat:send:customer",
     "chat:draft:customer",

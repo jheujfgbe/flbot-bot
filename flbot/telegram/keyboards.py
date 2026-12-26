@@ -567,12 +567,20 @@ def _counted(title: str, count: int, word: str = "") -> str:
 
 
 def home_keyboard(
-    notify_paused: bool, *, summary: bool = False, waiting: int = 0, inwork: int = 0, side: int = 0
+    notify_paused: bool,
+    *,
+    summary: bool = False,
+    waiting: int = 0,
+    inwork: int = 0,
+    side: int = 0,
+    publish: int = 0,
 ) -> InlineKeyboardMarkup:
     """Кнопки экрана «🏠 Главное». summary — кнопка «📊 Сводка за день» (у владельца): вечерняя
     сводка приходит сама, а эту можно попросить в любой момент. waiting, inwork, side — сколько
     заказчиков ждут ответа, заказов в работе и сторонних заданий в работе: числа стоят на кнопках
-    разделов."""
+    разделов. publish — столько придуманных кворков ждут решения: тогда здесь же, одним касанием,
+    кнопка «✅ Поставить все на Kwork» — без захода в «🛒 Кворки» (26.12.2026, просьба владельца
+    «чтобы можно было не выходить из ТГ и делать всё оттуда»)."""
     notify = InlineKeyboardButton(
         text="🔔 Уведомления (пауза)" if notify_paused else "🔔 Уведомления",
         callback_data="home:notify",
@@ -594,6 +602,14 @@ def home_keyboard(
         ],
         [InlineKeyboardButton(text=_counted(BTN_SIDE, side), callback_data="home:side")],
     ]
+    if publish:
+        sections.append(
+            [
+                InlineKeyboardButton(
+                    text=f"✅ Поставить все на Kwork ({publish})", callback_data="home:publish"
+                )
+            ]
+        )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

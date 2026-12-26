@@ -21,6 +21,7 @@ from flbot.telegram import bot as bot_module
 from flbot.telegram.bot import BotApp
 from tests.test_market import ANSWER, SAMPLE, Scripted
 from tests.test_model_patience import quick_waits
+from tests.test_sessions_transfer import FakeCallback
 from tests.test_subscription import assert_well_formed
 from tests.test_tz_files import TOKEN, Click, FakeBot, Note, callbacks
 
@@ -388,10 +389,30 @@ async def test_waiting_kworks_are_named_on_the_home_screen(tmp_path, monkeypatch
     await three_waiting(db)
     text, _muted = await app.home_text(1)
     assert "🛒 Кворки: 3 кворка ждут решения — открой «🛒 Кворки»" in text  # без входа на Kwork
+    note = Note(1, "🏠 Главное")
+    await app.cmd_home(note)
+    assert "home:publish" not in callbacks(note.sheets[0])  # и кнопки ставки нет
     await db.kv_set(f"{bot_module.SESSIONS_KV}:1", {"kwork": True})
     text, _muted = await app.home_text(1)
-    assert "открой «🛒 Кворки» → «✅ Поставить все на Kwork»" in text
+    assert "🛒 Кворки: 3 кворка ждут решения — поставь всех кнопкой ниже" in text
     assert_well_formed([text])
+    note = Note(1, "🏠 Главное")
+    await app.cmd_home(note)
+    home = callbacks(note.sheets[0])
+    assert home[home.index("home:side") + 1] == "home:publish"  # строкой сразу после трёх разделов
+    labels = [button.text for row in note.sheets[0].inline_keyboard for button in row]
+    assert "✅ Поставить все на Kwork (3)" in labels
+    # …и нажатие ставит ту же очередь, что и кнопка с панели «🛒 Кворки»
+    queued: list[int] = []
+
+    async def publish_waiting(chat_id: int) -> int:
+        queued.append(chat_id)
+        return 3
+
+    monkeypatch.setattr(app, "publish_waiting", publish_waiting)
+    click = FakeCallback(1, "home:publish")
+    await app.cb_home(click)
+    assert queued == [1] and not app.bot.sent  # сами кворки уходят снимками, лишних слов нет
     assert bot_module._kworks(11) == "11 кворков" and bot_module._kworks(1) == "1 кворк"
 
 
