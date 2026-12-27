@@ -367,6 +367,9 @@ AUTOPUB_KV = "autopub"  # вид:чат → {at, tries, last}: когда пов
 # Запись переживает перезапуск: 27.12.2026 каждый новый прогон про это забывал, снова открывал
 # форму (в кабинете владельца прибавлялся черновик) и снова задавал тот же вопрос.
 UNCONFIRMED_KV = "market_unconfirmed"
+UNCLEAR_KV = "market_unclear"  # вид:чат → {id: когда}: биржа не подтвердила публикацию непонятно чем.
+# Авто-очередь такой кворк (пример) пропускает, пока человек не ответит или не пройдут сутки, —
+# остальные идут дальше: 27.12.2026 один непонятный кворк держал всю очередь владельца часами.
 UNCONFIRMED_REMIND_SEC = 6 * 3600  # без ответа «получилось?» — напомнить через столько
 UNCONFIRMED_AGAIN_SEC = 12 * 3600  # …и не чаще раза во столько
 UNCONFIRMED_EXPIRE_SEC = 24 * 3600  # без ответа столько — «не получилось»: очередь пробует снова
@@ -375,7 +378,7 @@ UNCONFIRMED_EXPIRE_SEC = 24 * 3600  # без ответа столько — «�
 # пакеты, которые рубрике не положены (publisher ставит таким кворк вторым заходом одним пакетом).
 FIXED_CAPTIONS = ("не менее 35% текста", "пакеты недоступны")
 PUBLISH_FIX_KV = "publish_fix"  # метка последней правки постановки: после неё повторы не ждут
-PUBLISH_FIX = "2026-12-27 отказ пакетов до ухода со страницы"
+PUBLISH_FIX = "2026-12-27 очередь не стоит на одном"
 
 
 def _cause_fixed(result) -> bool:
@@ -6071,16 +6074,23 @@ class BotApp(SectionsMixin, CabinetMixin):
         создание, форма изменилась, вход пропал — останавливается: решает человек, остальные ждут.
 
         auto — то же самое без кнопки человека, с включёнными «Авто-кворками»: в конце сказано, что
-        неудачу бот повторит сам. previous — текст прошлой ошибки: та же причина снова — коротко,
-        без вступления, снимков и повторных рассказов о близнецах.
+        неудачу бот повторит сам, а очередь на одном кворке не стоит: у которого своя причина —
+        пробуются следующие (та же причина и у следующего — неполадка общая, стоп), которого биржа
+        не подтвердила непонятно чем — ждёт ответа человека («получилось?»). previous — текст
+        прошлой ошибки: та же причина снова — коротко, без вступления, снимков и повторных
+        рассказов о близнецах.
         """
-        placed, stopped, twins, failure = 0, False, 0, ""
+        placed, stopped, twins, held, failure = 0, False, 0, 0, ""
+        first_failure = ""  # первая причина сбоя в этом кругу: повторилась у следующего — стоп
+        questions: list[tuple[str, str, str]] = []  # (id, текст, подпись): вопросы — в конце круга
         quiet = bool(previous)
         self._market_busy.add(chat_id)
         try:
             await self._mark_on_exchange(chat_id)  # уже на бирже — не ставить второй раз
             waiting = await self.market_waiting(KW, chat_id)
             total = len(waiting)
+            unclear = await self._unclear_ids(KW, chat_id) if auto else {}
+            unclear_ids = self._held_ids(KW, chat_id, unclear) if auto else set()
             if not quiet:
                 await self.say(
                     chat_id, (KWORKS_AUTO_PUBLISHING if auto else KWORKS_PUBLISHING).format(count=total)
@@ -6098,6 +6108,9 @@ class BotApp(SectionsMixin, CabinetMixin):
                 items = await self.market_items(KW, chat_id)  # перечитать: могли поправить или убрать
                 item = items.get(item_id)
                 if item is None or item.get("sent"):
+                    continue
+                if item_id in unclear_ids:
+                    held += 1  # ждёт ответа человека — очередь идёт дальше
                     continue
                 made = self.market_object(KW, item)
                 twin = kwork_twin(made, on_exchange)
@@ -6126,17 +6139,28 @@ class BotApp(SectionsMixin, CabinetMixin):
                     await self.send_shots(chat_id, result)
                 label = f"\n\n🛒 «{esc(made.title[:60])}»"
                 if not result.ok:
-                    stopped = True
                     failure = result.text
                     if result.unconfirmed and not _cause_fixed(result):
                         await self._keep_unconfirmed(chat_id, KW, item_id, result)
+                        if auto:
+                            await self._hold_unclear(KW, chat_id, item_id)
+                            questions.append((item_id, result.text, label))
+                            continue  # этот ждёт ответа человека — остальные ставятся дальше
+                        stopped = True
                         await self.bot.send_message(
                             chat_id,
                             esc(result.text) + label + "\n\nЗагляни в кабинет на Kwork: получилось?",
                             reply_markup=placed_answer_keyboard(KW.prefix, item_id),
                         )
                     else:
+                        stopped = True
                         await self.say(chat_id, self._failure_words(result.text, previous, "Ставить") + label)
+                        if not auto:
+                            break
+                        if first_failure == result.text:
+                            break  # та же причина и у следующего: неполадка общая, дальше не идём
+                        first_failure = first_failure or result.text
+                        continue  # у этого кворка своя причина — остальные тоже пробуем
                     break
                 items = await self.market_items(KW, chat_id)
                 if item_id in items:
@@ -6148,18 +6172,17 @@ class BotApp(SectionsMixin, CabinetMixin):
                 await asyncio.sleep(random.uniform(*PUBLISH_GAP))  # перед следующим — как человек
             unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == KW.key
             # Не поставленные — и тот, на котором остановился, — остаются ждать; близнецы не в счёт:
-            # они не поставятся и в следующий раз.
-            left = total - placed - twins
-            retry = auto and stopped and not unconfirmed  # сбой: бот повторит сам
-            short = stopped and not unconfirmed and previous == failure  # о сбое уже сказали одной строкой
+            # они не поставятся и в следующий раз. Ждущие ответа человека — тоже не в счёте.
+            waiting_human = held + len(questions)
+            left = total - placed - twins - waiting_human
+            retry = auto and stopped  # сбой: бот повторит сам — вопросы «получилось?» очередь не держат
+            short = stopped and previous == failure  # о сбое уже сказали одной строкой
             outcome = PublishOutcome(placed, twins, stopped, unconfirmed, failure)
+            text = ""
             if stopped and left < 2:
                 if retry and not short:
-                    await self.say(chat_id, AUTOPUB_RETRY, reply_markup=self.menu(chat_id))
-                return outcome
-            if stopped:
-                if unconfirmed and auto:
-                    return outcome  # вопрос «получилось?» должен остаться нижним сообщением
+                    text = AUTOPUB_RETRY
+            elif stopped:
                 text = (
                     f"Остальные ({left}) тоже ставлю сам — когда Kwork снова ответит."
                     if retry
@@ -6167,15 +6190,21 @@ class BotApp(SectionsMixin, CabinetMixin):
                 ) + (f"\n\n{AUTOPUB_RETRY}" if retry else "")
                 if twins:
                     text += "\n\n" + KWORKS_TWINS.format(count=twins)
-            elif not placed and twins:
-                text = KWORKS_ONLY_TWINS.format(count=twins)
+            elif not placed and (twins or questions):
+                text = KWORKS_ONLY_TWINS.format(count=twins) if twins else ""
             else:
-                text = KWORKS_PUBLISHED.format(placed=placed, total=total - twins)
+                text = KWORKS_PUBLISHED.format(placed=placed, total=total - twins - waiting_human)
                 if twins:
                     text += "\n\n" + KWORKS_TWINS.format(count=twins)
             # Итог — когда не молчаливый повтор; сбой с новой причиной — с итогом, даже если повтор
-            if (stopped and not short) or (not stopped and not quiet):
+            if text and ((stopped and not short) or (not stopped and not quiet)):
                 await self.say(chat_id, text, reply_markup=self.menu(chat_id))
+            for asked_id, words, label in questions:  # вопрос «получилось?» — нижним сообщением
+                await self.bot.send_message(
+                    chat_id,
+                    esc(words) + label + "\n\nЗагляни в кабинет на Kwork: получилось?",
+                    reply_markup=placed_answer_keyboard(KW.prefix, asked_id),
+                )
         finally:
             self._market_busy.discard(chat_id)
         return outcome
@@ -6184,13 +6213,17 @@ class BotApp(SectionsMixin, CabinetMixin):
         """Примеры работ, ждущие решения, — в портфолио Kwork по очереди, без кнопки человека.
 
         Каждый загружается и сохраняется как по кнопкам «📤 Заполнить форму» и «✅ Сохранить», только
-        без паузы между ними. На первой неясности останавливается: Kwork не закрыл окно — решает
-        человек («получилось?»), форма изменилась или не отвечает — бот повторит сам позже.
+        без паузы между ними. На первой неясности останавливается: форма изменилась или не отвечает —
+        бот повторит сам позже. Пример, который Kwork не подтвердил непонятно чем, очередь не держит:
+        он ждёт ответа человека («получилось?»), остальные сохраняются дальше.
         previous — текст прошлой ошибки: та же причина снова — коротко и без снимков.
         """
         waiting = await self.market_waiting(PF, chat_id)
-        total, placed, stopped, failure = len(waiting), 0, False, ""
+        total, placed, stopped, held, failure = len(waiting), 0, False, 0, ""
+        first_failure = ""  # первая причина сбоя в этом кругу: повторилась у следующего — стоп
+        questions: list[tuple[str, str, str]] = []  # (id, текст, подпись): вопросы — в конце круга
         quiet = bool(previous)
+        unclear_ids = self._held_ids(PF, chat_id, await self._unclear_ids(PF, chat_id))
         self._market_busy.add(chat_id)
         try:
             if not quiet:
@@ -6199,6 +6232,9 @@ class BotApp(SectionsMixin, CabinetMixin):
                 items = await self.market_items(PF, chat_id)  # перечитать: могли поправить или убрать
                 item = items.get(item_id)
                 if item is None or item.get("sent"):
+                    continue
+                if item_id in unclear_ids:
+                    held += 1  # ждёт ответа человека — очередь идёт дальше
                     continue
                 made = self.market_object(PF, item)
                 label = f"\n\n🖼 «{esc(made.title[:60])}»"
@@ -6211,22 +6247,19 @@ class BotApp(SectionsMixin, CabinetMixin):
                 if not quiet:
                     await self.send_shots(chat_id, result)
                 if not result.ok:
-                    stopped = True
                     failure = result.text
                     if result.unconfirmed and not _cause_fixed(result):
                         await self._keep_unconfirmed(chat_id, PF, item_id, result)
-                        try:
-                            await self.bot.send_message(
-                                chat_id,
-                                esc(result.text) + label + "\n\nЗагляни в портфолио на Kwork: получилось?",
-                                reply_markup=placed_answer_keyboard(PF.prefix, item_id),
-                            )
-                        except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
-                            log.warning("не ушёл вопрос о подтверждении примера", exc_info=True)
-                    else:
-                        words = self._failure_words(result.text, previous, "Сохранить")
-                        await self.say(chat_id, words + label)
-                    break
+                        await self._hold_unclear(PF, chat_id, item_id)
+                        questions.append((item_id, result.text, label))
+                        continue  # этот ждёт ответа человека — остальные сохраняются дальше
+                    stopped = True
+                    words = self._failure_words(result.text, previous, "Сохранить")
+                    await self.say(chat_id, words + label)
+                    if first_failure == result.text:
+                        break  # та же причина и у следующего: неполадка общая, дальше не идём
+                    first_failure = first_failure or result.text
+                    continue  # у этого примера своя причина — остальные тоже пробуем
                 items = await self.market_items(PF, chat_id)
                 if item_id in items:
                     items[item_id]["sent"] = time.time()
@@ -6235,16 +6268,25 @@ class BotApp(SectionsMixin, CabinetMixin):
                 await self.say(chat_id, esc(result.text) + label)
                 await asyncio.sleep(random.uniform(*PUBLISH_GAP))  # перед следующим — как человек
             unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == PF.key
-            short = stopped and not unconfirmed and previous == failure  # о сбое уже сказали одной строкой
-            if stopped and unconfirmed:
-                text = ""  # вопрос «получилось?» остаётся нижним сообщением
-            elif stopped:
-                text = f"Остальные ({total - placed}) ждут своей очереди.\n\n{AUTOPUB_RETRY}"
+            short = stopped and previous == failure  # о сбое уже сказали одной строкой
+            if stopped:
+                text = f"Остальные ({total - placed - held - len(questions)}) ждут своей очереди."
+                text += f"\n\n{AUTOPUB_RETRY}"
             else:
-                text = SAMPLES_AUTO_PUBLISHED.format(placed=placed, total=total) if placed else ""
+                left = total - held - len(questions)
+                text = SAMPLES_AUTO_PUBLISHED.format(placed=placed, total=left) if placed else ""
             # Итог — когда не молчаливый повтор; сбой с новой причиной — с итогом, даже если повтор
             if text and not (short or (quiet and not stopped)):
                 await self.say(chat_id, text, reply_markup=self.menu(chat_id))
+            for asked_id, words, label in questions:  # вопрос «получилось?» — нижним сообщением
+                try:
+                    await self.bot.send_message(
+                        chat_id,
+                        esc(words) + label + "\n\nЗагляни в портфолио на Kwork: получилось?",
+                        reply_markup=placed_answer_keyboard(PF.prefix, asked_id),
+                    )
+                except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
+                    log.warning("не ушёл вопрос о подтверждении примера", exc_info=True)
         finally:
             self._market_busy.discard(chat_id)
         return PublishOutcome(placed, 0, stopped, unconfirmed, failure)
@@ -6280,6 +6322,41 @@ class BotApp(SectionsMixin, CabinetMixin):
                 "asked": time.time(),
             },
         )
+
+    async def _unclear_ids(self, kind: MarketKind, chat_id: int) -> dict[str, float]:
+        """Что авто-очередь пропускает: биржа не подтвердила публикацию непонятно чем, ответ — за
+        человеком. Сутки прошло — пробуем снова."""
+        key = f"{UNCLEAR_KV}:{kind.key}:{chat_id}"
+        saved = await self.db.kv_get(key, {})
+        saved = saved if isinstance(saved, dict) else {}
+        fresh: dict[str, float] = {}
+        for item_id, when in saved.items():
+            try:
+                stamp = float(when or 0)
+            except (TypeError, ValueError):
+                stamp = 0.0
+            if 0 < time.time() - stamp < UNCONFIRMED_EXPIRE_SEC:
+                fresh[str(item_id)] = stamp
+        if fresh != saved:
+            await self.db.kv_set(key, fresh)
+        return fresh
+
+    async def _hold_unclear(self, kind: MarketKind, chat_id: int, item_id: str) -> None:
+        held = await self._unclear_ids(kind, chat_id)
+        held[item_id] = time.time()
+        await self.db.kv_set(f"{UNCLEAR_KV}:{kind.key}:{chat_id}", held)
+
+    async def _release_unclear(self, kind: MarketKind, chat_id: int, item_id: str) -> None:
+        held = await self._unclear_ids(kind, chat_id)
+        if item_id in held:
+            del held[item_id]
+            await self.db.kv_set(f"{UNCLEAR_KV}:{kind.key}:{chat_id}", held)
+
+    def _held_ids(self, kind: MarketKind, chat_id: int, unclear: dict) -> set[str]:
+        """Кого авто-очередь не трогает: непонятные ей и тот, о чём сейчас спрошено человека."""
+        pending = self._market_unconfirmed.get(chat_id)
+        asked = {pending[1]} if pending is not None and pending[0] == kind.key else set()
+        return set(unclear) | asked
 
     async def restore_market_questions(self) -> None:
         """Вопросы «получилось?», на которые человек не успел ответить до перезапуска, — снова
@@ -6389,9 +6466,9 @@ class BotApp(SectionsMixin, CabinetMixin):
     async def autopublish_round(self) -> None:
         """Один круг: у кого включены «Авто-кворки» / «Авто-примеры» и что-то ждёт — поставить.
 
-        Не мешает кнопкам (занятый формой чат пропускается) и не ставит дальше, пока человек не
-        ответил «получилось?» на неясный результат. Повтор после сбоя — в назначенное время; одни
-        близнецы в очереди — не повод спрашивать форму каждые две минуты.
+        Не мешает кнопкам (занятый формой чат пропускается). Непонятный результат («получилось?»)
+        ждёт ответа человека, но очередь не держит: ставится всё остальное. Повтор после сбоя — в
+        назначенное время; одни близнецы в очереди — не повод спрашивать форму каждые две минуты.
         """
         if self.paused or self.owner_id is None:
             return
@@ -6417,9 +6494,11 @@ class BotApp(SectionsMixin, CabinetMixin):
                     continue  # остались одни близнецы: о них уже сказано
                 pending = self._market_unconfirmed.get(chat_id)
                 if pending is not None and pending[0] == kind.key:
-                    if not await self._question_expired(chat_id, kind):
-                        await self._remind_unconfirmed(chat_id, kind, pending)
-                        continue  # ждём ответа «получилось?» — ставить дальше нельзя
+                    unclear = await self._unclear_ids(kind, chat_id)
+                    if all(item_id in unclear or item_id == pending[1] for item_id, _item in waiting):
+                        if not await self._question_expired(chat_id, kind):
+                            await self._remind_unconfirmed(chat_id, kind, pending)
+                            continue  # ждём ответа «получилось?» — ставить больше нечего
                 log.info(
                     "авто-постановка: %s, ждёт %d — ставлю%s",
                     kind.name,
@@ -6443,7 +6522,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         else:
             outcome = await self.publish_samples(chat_id, previous=previous)
         waiting = await self.market_waiting(kind, chat_id)
-        if not waiting or outcome.unconfirmed:
+        if not waiting or (outcome.unconfirmed and not outcome.stopped):
             await self.db.kv_delete(key)  # всё поставлено — или ждём ответа человека
             return
         tries = int(note.get("tries") or 0) + 1
@@ -6471,8 +6550,10 @@ class BotApp(SectionsMixin, CabinetMixin):
         chat_id = callback.from_user.id
         kept = self._market_unconfirmed.pop(chat_id, None)
         await self.db.kv_delete(f"{UNCONFIRMED_KV}:{chat_id}")  # вопрос снят — и после перезапуска
-        if action == "yes" and kept is not None:
-            if kind is KW and kept[2]:
+        # ответ получен — кворк снова в очереди, если он и правда не поставлен
+        await self._release_unclear(kind, chat_id, item_id)
+        if action == "yes":
+            if kind is KW and kept is not None and kept[1] == item_id and kept[2]:
                 phrase = learn_kwork_success(kept[2])
                 if phrase:
                     await self.db.kv_set(KW_SUCCESS_KV, phrase)
@@ -7271,6 +7352,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         for key in await self.db.kv_items(f"{UNCONFIRMED_KV}:"):
             await self.db.kv_delete(key)
             lifted += 1
+        for key in await self.db.kv_items(f"{UNCLEAR_KV}:"):
+            await self.db.kv_delete(key)
         self._market_unconfirmed.clear()
         await self.db.kv_set(PUBLISH_FIX_KV, PUBLISH_FIX)
         log.info(

@@ -146,22 +146,21 @@ async def test_a_failed_auto_publish_is_retried_later_and_told_briefly_the_secon
     )
     app.config.auto.auto_kworks = True
     await app.autopublish_round()
-    assert calls == [TITLES[0]]  # на первом сбое очередь остановилась
-    assert SLOW in app.bot.sent[-2] and "Парсер цен" not in "\n".join(app.bot.sent)
-    assert "Остальные (3) тоже ставлю сам" in app.bot.sent[-1] and "Попробую ещё раз сам" in (
-        app.bot.sent[-1]
-    )
+    assert calls == list(TITLES)  # сбой у первого — остальные за ним всё равно поставлены
+    assert any(SLOW in message for message in app.bot.sent)  # причина рассказана целиком
+    assert sum("заполняю форму" in message for message in app.bot.sent) == 3
+    assert "Попробую ещё раз сам" in app.bot.sent[-1]  # итог круга: неудачный — повтором
     note = await note_of(db)
     assert note["retry"] is True and note["tries"] == 1 and note["last"] == SLOW
     assert 0 < note["at"] - time.time() <= bot_module.AUTOPUB_DELAYS[0]
 
     app.bot.sent.clear()
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and app.bot.sent == []  # время повтора ещё не пришло
+    assert calls == list(TITLES) and app.bot.sent == []  # время повтора ещё не пришло
 
     await due(db)
     await app.autopublish_round()
-    assert calls == [TITLES[0], TITLES[0]] and len(app.bot.sent) == 1  # та же причина — коротко
+    assert calls == [*TITLES, TITLES[0]] and len(app.bot.sent) == 1  # та же причина — коротко
     assert "опять не вышло — та же причина" in app.bot.sent[0] and "Kwork отвечает медленно" in (
         app.bot.sent[0]
     )
@@ -172,10 +171,27 @@ async def test_a_failed_auto_publish_is_retried_later_and_told_briefly_the_secon
     monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
     await due(db)
     await app.autopublish_round()
-    assert calls == [TITLES[0], TITLES[0], *TITLES]  # Kwork ответил — поставлены все три
+    assert calls == [*TITLES, TITLES[0], TITLES[0]]  # Kwork ответил — последний на месте
     stored = await db.kv_get("kwork_drafts:1", {})
     assert all(stored[item_id]["sent"] for item_id in ids) and await note_of(db) is None
     assert app.bot.sent[-1].count(PLACED) == 1 and "Готово: поставлено" not in app.bot.sent[-1]
+    await db.close()
+
+
+async def test_auto_queue_stops_when_the_next_kwork_fails_for_the_same_reason(tmp_path, monkeypatch):
+    """Причина повторилась и у следующего кворка — неполадка общая (биржа не отвечает, вход пропал):
+    дальше очередь не идёт, повтор — по расписанию. Один лишний заход вместо девяти."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await three_waiting(db)
+    calls: list[str] = []
+    lost = PublishResult(False, "нет входа на Kwork — сессия не сработалась")
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: lost, TITLES[1]: lost}, calls))
+    app.config.auto.auto_kworks = True
+    await app.autopublish_round()
+    assert calls == [TITLES[0], TITLES[1]]  # третий не трогали
+    assert "Остальные (3) тоже ставлю сам" in app.bot.sent[-1]
+    note = await note_of(db)
+    assert note["retry"] is True and note["last"] == lost.text
     await db.close()
 
 
@@ -189,33 +205,44 @@ async def test_another_failure_after_a_quiet_one_is_told_in_full(tmp_path, monke
     app.config.auto.auto_kworks = True
     await db.kv_set(f"{bot_module.AUTOPUB_KV}:kwork:1", {"at": 0, "tries": 2, "last": SLOW})
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and changed.text in app.bot.sent[0]
+    assert calls == list(TITLES) and changed.text in app.bot.sent[0]
     assert "опять не вышло" not in "\n".join(app.bot.sent) and "Попробую ещё раз сам" in (
         app.bot.sent[-1]
     )
     await db.close()
 
 
-async def test_auto_publish_waits_for_the_person_when_kwork_did_not_confirm(tmp_path, monkeypatch):
-    """«Получилось?» — решает человек: пока он не ответил, бот не ставит ни этот кворк, ни следующие
-    (вдруг тот уже создан). Ответил «да» — очередь едет дальше."""
+async def test_an_unclear_kwork_waits_for_the_person_and_the_queue_goes_on(tmp_path, monkeypatch):
+    """«Получилось?» — решает человек: пока он не ответил, бот не трогает этот кворк (вдруг тот уже
+    создан) — но очередь не стоит, остальные ставятся. 27.12.2026 один непонятный кворк держал девять
+    ждущих до самого перезапуска. Ответил «нет» — кворк снова в очереди, «да» — отмечен."""
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     ids = await three_waiting(db)
+    held = f"{bot_module.UNCLEAR_KV}:kwork:1"
     calls: list[str] = []
     monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: UNCONFIRMED}, calls))
     app.config.auto.auto_kworks = True
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and "получилось?" in app.bot.sent[-1]
+    assert calls == list(TITLES)  # непонятный не держит очередь: за ним поставлены остальные
+    assert "получилось?" in app.bot.sent[-1]  # вопрос — нижним сообщением
     assert f"kw:yes:{ids[0]}" in callbacks(app.bot.markups[-1]) and await note_of(db) is None
+    assert list(await db.kv_get(held)) == [ids[0]]
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert not stored[ids[0]].get("sent") and stored[ids[1]]["sent"] and stored[ids[2]]["sent"]
+    sent = len(app.bot.sent)
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and len(app.bot.sent) == 3  # ждёт ответа, форму не будит
+    assert calls == list(TITLES) and len(app.bot.sent) == sent  # ждёт ответа, форму не будит
 
+    await app.cb_market(Click(1, f"kw:no:{ids[0]}"))
+    assert await db.kv_get(held) == {}  # «нет» — кворк снова в очереди
+    await app.autopublish_round()
+    assert calls == [*TITLES, TITLES[0]] and "получилось?" in app.bot.sent[-1]  # остальных не трогает
     monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
     await app.cb_market(Click(1, f"kw:yes:{ids[0]}"))
-    await app.autopublish_round()
-    assert calls == [TITLES[0], TITLES[1], TITLES[2]]
     stored = await db.kv_get("kwork_drafts:1", {})
-    assert all(stored[item_id]["sent"] for item_id in ids)
+    assert all(stored[item_id]["sent"] for item_id in ids) and await db.kv_get(held) == {}
+    await app.autopublish_round()
+    assert calls == [*TITLES, TITLES[0]] and 1 not in app._market_unconfirmed
     await db.close()
 
 
@@ -236,7 +263,7 @@ async def test_a_question_whose_cause_is_already_fixed_does_not_hold_the_queue(t
     app.config.auto.auto_kworks = True
     await app.autopublish_round()
     said = "".join(app.bot.sent)
-    assert calls == [TITLES[0]] and "получилось?" not in said and "Kwork не подтвердил" in said
+    assert calls == list(TITLES) and "получилось?" not in said and "Kwork не подтвердил" in said
     assert await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is None  # вопроса нет — очередь свободна
     assert 1 not in app._market_unconfirmed
     note = await note_of(db)
@@ -262,24 +289,25 @@ async def test_twins_left_alone_do_not_wake_the_form_every_round(tmp_path, monke
 async def test_an_unanswered_question_survives_a_restart(tmp_path, monkeypatch):
     """27.12.2026: каждый новый прогон бота забывал про вопрос «получилось?», снова открывал форму
     (в кабинете владельца от каждого прогона оставался черновик) и снова задавал тот же вопрос.
-    Теперь вопрос переживает перезапуск: форма не открывается, повторного вопроса нет, через
-    несколько часов молчания — одно напоминание с теми же кнопками. Ответ «нет» снимает вопрос."""
+    Теперь вопрос переживает перезапуск: спрошенный кворк бот не трогает, повторного вопроса нет,
+    через несколько часов молчания — одно напоминание с теми же кнопками. Ответ «нет» снимает
+    вопрос и возвращает кворк в очередь."""
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     ids = await three_waiting(db)
     calls: list[str] = []
     monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: UNCONFIRMED}, calls))
     app.config.auto.auto_kworks = True
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and "получилось?" in app.bot.sent[-1]
     asked = await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1")
     assert asked["kind"] == "kwork" and asked["id"] == ids[0] and asked["after"] == "Кворк создан"
+    assert calls == list(TITLES)  # остальные за это время поставлены
 
     again = BotApp(Env(telegram_bot_token=TOKEN), app.config, db, app.pipeline)  # тот же бот, новая память
     again.bot = FakeBot()
     again.owner_id = 1
     await again.restore_market_questions()
     await again.autopublish_round()
-    assert calls == [TITLES[0]] and again.bot.sent == []  # форму не открывал, вопроса не задавал
+    assert calls == list(TITLES) and again.bot.sent == []  # форму не открывал, вопроса не задавал
     assert 1 in again._market_unconfirmed
 
     await db.kv_set(
@@ -290,12 +318,13 @@ async def test_an_unanswered_question_survives_a_restart(tmp_path, monkeypatch):
     assert "Жду ответа" in again.bot.sent[-1] and f"kw:yes:{ids[0]}" in callbacks(again.bot.markups[-1])
     again.bot.sent.clear()
     await again.autopublish_round()
-    assert again.bot.sent == [] and calls == [TITLES[0]]  # второе напоминание — только через полсутка
+    assert again.bot.sent == [] and calls == list(TITLES)  # второе напоминание — только через полсутка
 
     await again.cb_market(Click(1, f"kw:no:{ids[0]}"))
     assert 1 not in again._market_unconfirmed and await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is None
+    assert await db.kv_get(f"{bot_module.UNCLEAR_KV}:kwork:1") == {}  # кворк снова в очереди
     await again.autopublish_round()
-    assert calls == [TITLES[0], TITLES[0]]  # «нет» — очередь пробует снова
+    assert calls == [*TITLES, TITLES[0]]  # «нет» — очередь пробует снова
     await db.close()
 
 
@@ -362,20 +391,18 @@ async def test_an_unanswered_question_expires_after_a_day(tmp_path, monkeypatch)
     monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: UNCONFIRMED}, calls))
     app.config.auto.auto_kworks = True
     await app.autopublish_round()
-    assert calls == [TITLES[0]]
+    assert calls == list(TITLES)
     saved = await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1")
-    await db.kv_set(
-        f"{bot_module.UNCONFIRMED_KV}:1",
-        {**saved, "asked": time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC + 600},
-    )
+    soon = time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC + 600  # до суток ещё десять минут
+    await db.kv_set(f"{bot_module.UNCONFIRMED_KV}:1", {**saved, "asked": soon})
+    await db.kv_set(f"{bot_module.UNCLEAR_KV}:kwork:1", {saved["id"]: soon})
     await app.autopublish_round()
-    assert calls == [TITLES[0]] and 1 in app._market_unconfirmed  # ещё не сутки
-    await db.kv_set(
-        f"{bot_module.UNCONFIRMED_KV}:1",
-        {**saved, "asked": time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC - 60},
-    )
+    assert calls == list(TITLES) and 1 in app._market_unconfirmed  # ещё не сутки
+    old = time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC - 60
+    await db.kv_set(f"{bot_module.UNCONFIRMED_KV}:1", {**saved, "asked": old})
+    await db.kv_set(f"{bot_module.UNCLEAR_KV}:kwork:1", {saved["id"]: old})
     await app.autopublish_round()
-    assert calls == [TITLES[0], TITLES[0]]  # вопрос снят — пробует снова
+    assert calls == [*TITLES, TITLES[0]]  # вопрос снят — пробует снова
     assert await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is not None  # и снова ждёт ответа
     await db.close()
 
@@ -437,15 +464,33 @@ async def test_a_sample_that_did_not_save_is_retried_too(tmp_path, monkeypatch):
     monkeypatch.setattr(bot_module, "save_sample", saving({SAMPLES[0]: broken}, saves))
     app.config.auto.auto_samples = True
     await app.autopublish_round()
-    assert saves == [SAMPLES[0]] and broken.text in app.bot.sent[-2]
-    assert "Остальные (2) ждут своей очереди." in app.bot.sent[-1] and "Попробую ещё раз сам" in (
+    assert saves == list(SAMPLES) and any(broken.text in message for message in app.bot.sent)
+    assert "Остальные (1) ждут своей очереди." in app.bot.sent[-1] and "Попробую ещё раз сам" in (
         app.bot.sent[-1]
     )
     note = await note_of(db, "sample")
     assert note["retry"] is True and note["last"] == broken.text
     await due(db, "sample")
     await app.autopublish_round()
-    assert saves == [SAMPLES[0], SAMPLES[0]] and "опять не вышло" in app.bot.sent[-1]
+    assert saves == [*SAMPLES, SAMPLES[0]] and "опять не вышло" in app.bot.sent[-1]
+    await db.close()
+
+
+async def test_an_unclear_sample_does_not_hold_the_other_samples(tmp_path, monkeypatch):
+    """То же для примеров: окно не закрылось понятным образом — этот пример ждёт ответа человека,
+    следующий сохраняется."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await two_waiting_samples(db)
+    calls: list[str] = []
+    unclear = PublishResult(False, "Kwork не подтвердил сохранение примера", unconfirmed=True)
+    monkeypatch.setattr(bot_module, "save_sample", saving({SAMPLES[0]: unclear}, calls))
+    app.config.auto.auto_samples = True
+    await app.autopublish_round()
+    assert calls == list(SAMPLES) and "получилось?" in app.bot.sent[-1]
+    assert len(await db.kv_get(f"{bot_module.UNCLEAR_KV}:sample:1")) == 1
+    sent = len(app.bot.sent)
+    await app.autopublish_round()
+    assert calls == list(SAMPLES) and len(app.bot.sent) == sent  # ждёт ответа, окно не открывает
     await db.close()
 
 
