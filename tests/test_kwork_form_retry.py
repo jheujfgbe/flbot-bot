@@ -4,6 +4,8 @@ TimeoutError», и одиннадцать кворков владельца ос
 
 from __future__ import annotations
 
+import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +44,12 @@ class Page:
         self.locator = lambda selector: Locator(selector)
 
     def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def on(self, event: str, handler) -> None:  # слушатель ответа на сохранение — настоящей страницы нет
+        pass
+
+    def remove_listener(self, event: str, handler) -> None:
         pass
 
     def evaluate(self, *args):
@@ -249,3 +257,172 @@ def test_kwork_invented_before_rubrics_goes_into_the_native_one():
     nowhere = SimpleNamespace(evaluate=lambda *_args: [], wait_for_timeout=lambda *_ms: None)
     with pytest.raises(pub.FormProblem, match="не нашлась подрубрика «Пение»"):
         pub.find_rubric(nowhere, "Пение")
+
+
+# --- после «Готово»: что ответила биржа и что написала на форме (прогон #189, 27.12.2026, 02:13 МСК) ---
+
+
+class Answer:
+    """Ответ Kwork на сохранение кворка."""
+
+    def __init__(self, status=200, kind="application/json", body: str = "") -> None:
+        self.status = status
+        self.headers = {"content-type": kind}
+        self.url = "https://kwork.ru/save_kwork"
+        self.body = body or '{"success":false,"errors":{"description":"Заполните описание"}}'
+
+    def text(self) -> str:
+        return self.body
+
+
+class AfterPage(Page):
+    """Страница после «Готово»: биржа ответила отказом и написала почему, со страницы не ушла.
+    late — через сколько пауз страницы приходит ответ (0 — сразу по клику). По запросу читается
+    кабинет продавца: в нём есть (или нет) кворк с тем же названием."""
+
+    def __init__(
+        self,
+        *,
+        answer: Answer | None,
+        captions: str = "Заполните описание",
+        footer: str = "",
+        on_exchange: bool = False,
+        late: int = 0,
+    ) -> None:
+        # не через Page.__init__: он подменяет locator своей страницей, закрывающей форму
+        self.shots: list[str] = []
+        self.answer, self.captions, self.footer = answer, captions, footer
+        self.on_exchange, self.late = on_exchange, late
+        self.listeners: list = []
+        self.visited: list[str] = []
+        self.paused = 0
+
+    def on(self, event: str, handler) -> None:
+        assert event == "response"
+        self.listeners.append(handler)
+
+    def remove_listener(self, event: str, handler) -> None:
+        self.listeners.remove(handler)
+
+    def goto(self, url: str, **_kwargs) -> None:
+        self.visited.append(url)
+
+    def wait_for_timeout(self, ms: int) -> None:
+        self.paused += 1
+        if self.answer is not None and self.late and self.paused == self.late:
+            for handler in list(self.listeners):
+                handler(self.answer)
+
+    def locator(self, selector: str):
+        page = self
+
+        class Locator:
+            @property
+            def first(self):
+                return self
+
+            def nth(self, _index):
+                return self
+
+            def count(self) -> int:
+                if selector == pub.FORM_ERRORS:
+                    return int(bool(page.captions))
+                if selector == pub.FOOTER_ERROR:
+                    return int(bool(page.footer))
+                return int(selector == pub.DONE_BUTTON)
+
+            def inner_text(self) -> str:
+                return page.captions if selector == pub.FORM_ERRORS else page.footer
+
+            def click(self, timeout=None) -> None:
+                assert selector == pub.DONE_BUTTON
+                if page.answer is not None and not page.late:
+                    for handler in list(page.listeners):
+                        handler(page.answer)
+
+        return Locator()
+
+    def evaluate(self, js: str, arg=None):
+        if js == pub.CABINET_GROUPS_JS:
+            assert self.visited == [pub.MANAGE_URL], "кабинет читается только после перехода в него"
+            title = "Бот для консультаций" if self.on_exchange else "Другая услуга"
+            return json.dumps({"active": {"posts": [{"gtitle": title, "url": "/kwork/1"}]}})
+        return ""
+
+
+def test_refused_save_is_told_with_the_words_of_the_exchange(monkeypatch, form, caplog):
+    """27.12.2026: в журнале осталось «Kwork не подтвердил создание кворка» — подписи самой биржи
+    обрезались, и причину было не найти. Теперь отказ читается: подписи у полей и рядом с кнопкой —
+    человеку, ответ биржи (статус, тип, слова об ошибке, без идентификаторов) — в журнал."""
+    caplog.set_level(logging.INFO, logger="flbot.market.publisher")
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    answer = Answer(
+        status=200,
+        body='{"success":false,"errors":{"title":["Не более 12345678 знаков"]},"kwork":{"id":9876543}}',
+    )
+    page = AfterPage(answer=answer, captions="Не более 12345678 знаков", footer="Попробуйте ещё раз")
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert not result.ok and result.unconfirmed
+    # человеку — как есть
+    assert "\nПодписи биржи: Не более 12345678 знаков; Попробуйте ещё раз" in result.text
+    assert result.note.startswith("HTTP 200, application/json") and "success: False" in result.note
+    assert "Не более <n> знаков" in result.note and "12345678" not in result.note and "9876543" not in (
+        result.note
+    )
+    assert page.visited == [pub.MANAGE_URL]  # сверился с кабинетом
+    assert page.listeners == []  # слушатель ответа снят
+    words = " | ".join(record.getMessage() for record in caplog.records)
+    assert "подписи: Не более <n> знаков" in words and "12345678" not in words  # журнал публичный
+
+
+def test_blocked_save_is_recognised_by_the_answer_of_the_exchange(monkeypatch):
+    """Биржа (или её защита) ответила не JSON, а страницей — в журнале её заголовок."""
+    note = pub._response_note(
+        Answer(
+            status=403,
+            kind="text/html; charset=utf-8",
+            body="<html><head><title>Доступ ограничен</title></head><body>…</body></html>",
+        )
+    )
+    assert note.startswith("HTTP 403, text/html") and "заголовок страницы: Доступ ограничен" in note
+    broken = Answer(body="not json at all 12345678")
+    assert pub._response_note(broken).endswith("не JSON: not json at all <n>")
+    created = Answer(body='{"success":true,"kwork":{"id":12345678}}')
+    assert pub._response_note(created).endswith("success: true")
+
+
+def test_the_page_is_not_left_while_the_save_is_in_flight(monkeypatch, form):
+    """Подписи на форме появились сразу, а ответ биржи — нет: со страницы уходить нельзя, запрос
+    сохранения оборвётся. Ждём ответа, и только потом сверяемся с кабинетом."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    page = AfterPage(answer=Answer(), late=3)
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert page.paused >= 3 and page.visited == [pub.MANAGE_URL]
+    assert result.note.startswith("HTTP 200") and "Заполните описание" in result.text
+
+
+def test_kwork_found_in_the_seller_cabinet_counts_as_placed(monkeypatch, form):
+    """Биржа не написала «создан» понятными словами, а в кабинете услуга уже стоит — поставлен,
+    и спрашивать человека не о чем."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    page = AfterPage(answer=Answer(), captions="", on_exchange=True)
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.ok and result.text.startswith("✅ Кворк поставлен") and page.visited == [pub.MANAGE_URL]
+
+
+def test_no_answer_at_all_is_waited_for_and_then_the_cabinet_is_checked(monkeypatch, form):
+    """Ответа на «Готово» нет совсем — ждём до срока, затем кабинет; вопрос остаётся человеком."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "DONE_TIMEOUT_MS", 300)
+    page = AfterPage(answer=None, captions="")
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.unconfirmed and result.note == "ответа на сохранение не было"
+    assert page.paused >= 2 and page.visited == [pub.MANAGE_URL]

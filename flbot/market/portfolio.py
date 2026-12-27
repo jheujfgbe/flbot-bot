@@ -41,6 +41,28 @@ OPTIONS_JS = """
 (index) => [...document.querySelectorAll('#app-portfolio-modal-edit .selects-categories .v-select')[index]
   .querySelectorAll('ul[role=listbox] li')].map(n => ({id: n.id, text: (n.innerText || '').trim()}))
 """
+SELECTS_JS = "#app-portfolio-modal-edit .selects-categories .v-select"
+# Варианты появляются в списке только когда он открыт, и не в тот же миг. Открытый список узнаётся
+# по классу «vs--open», выбранное — по надписи в самом поле.
+OPENED_JS = f"(index) => !!document.querySelectorAll('{SELECTS_JS}')[index]?.classList.contains('vs--open')"
+SELECTED_JS = f"""
+(index) => [...document.querySelectorAll('{SELECTS_JS}')[index]?.querySelectorAll('.vs__selected') || []]
+  .map(n => (n.innerText || '').trim()).join(' ')
+"""
+# Клик по рамке списка может не пройти, а открыть его можно и событием — прямо в рамку: список
+# открывается по mousedown (проверено на живой странице 27.12.2026).
+MOUSEDOWN_JS = f"""
+(index) => {{ const frame = document.querySelectorAll('{SELECTS_JS}')[index]
+  ?.querySelector('.vs__dropdown-toggle');
+  if (!frame) return false; frame.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true,
+  view: window}})); return true; }}
+"""
+OPTION_JS = """
+(id) => { const option = document.getElementById(id); if (option) option.click(); return !!option; }
+"""
+OPTION_WAIT_MS = 15_000  # сколько всего ждать варианты списка: с сервера окно отвечает не сразу
+POLL_MS = 300  # пауза между проверками списка и поля
+CHOICE_WAIT_SEC = 5  # сколько ждать, что выбранный вариант встанет в поле
 
 ATTRIBUTES_JS = """
 () => [...document.querySelectorAll('#app-portfolio-modal-edit .portfolio-upload-modal__attributes')]
@@ -69,16 +91,79 @@ def _errors(page) -> str:
     return "; ".join(dict.fromkeys(line for line in lines if line))[:400]
 
 
+def _wait_options(page, index: int, ms: int) -> list[dict]:
+    """Варианты списка — как появятся, иначе пусто по истечении ms."""
+    deadline = time.monotonic() + ms / 1000
+    while True:
+        try:
+            options = page.evaluate(OPTIONS_JS, index)
+        except Exception:  # noqa: BLE001 — окно могло перестроиться
+            options = []
+        if options or time.monotonic() >= deadline:
+            return options
+        page.wait_for_timeout(POLL_MS)
+
+
+def _open_list(page, index: int, name: str) -> list[dict]:
+    """Открыть список рубрик и дождаться вариантов.
+
+    Сначала — как человек, кликом по рамке; список так и не открылся — событием прямо в рамку,
+    затем стрелкой. 27 декабря 2026 с сервера через секунду после клика список оказался пуст, и бот
+    решил, что биржа переименовала рубрики: примеры тогда не ставились ни у кого. Пустой список —
+    не «нет рубрики», а «не дождался»: об этом и сказано, и авто-постановка повторит позже."""
+    try:
+        page.locator(SELECTS_JS).nth(index).locator(".vs__dropdown-toggle").click(timeout=10_000)
+    except Exception as exc:  # noqa: BLE001 — клик не прошёл: открываем событием
+        log.warning("список «%s»: клик по рамке не прошёл — открываю событием: %s", name, str(exc)[:200])
+    options = _wait_options(page, index, OPTION_WAIT_MS // 3)
+    if not options:
+        page.evaluate(MOUSEDOWN_JS, index)
+        options = _wait_options(page, index, OPTION_WAIT_MS // 3)
+    if not options:
+        try:
+            page.locator(SELECTS_JS).nth(index).locator(".vs__open-indicator").first.click(timeout=5_000)
+        except Exception as exc:  # noqa: BLE001 — и стрелка не вышла: скажем, что список не открылся
+            log.warning("список «%s»: стрелка не нажалась: %s", name, str(exc)[:200])
+        options = _wait_options(page, index, OPTION_WAIT_MS // 3)
+    if not options:
+        raise FormProblem(
+            f"Список «{name}» на Kwork не открылся — окно примера отвечает медленно. Попробую ещё раз.",
+            _screenshot(page, "portfolio"),
+        )
+    return options
+
+
+def _choose(page, index: int, option: dict, wanted: str) -> bool:
+    """Выбрать вариант и убедиться, что он встал в поле: кликом, не вышло — событием в вариант."""
+    for step in ("click", "event"):
+        if step == "click":
+            try:
+                page.locator(f"#{option['id']}").first.click(timeout=10_000)
+            except Exception as exc:  # noqa: BLE001 — клик не прошёл: выбираем событием
+                log.warning("вариант «%s»: клик не прошёл — выбираю событием: %s", wanted, str(exc)[:200])
+                continue
+        else:
+            page.evaluate(OPTION_JS, option["id"])
+        deadline = time.monotonic() + CHOICE_WAIT_SEC
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(POLL_MS)
+            try:
+                shown = _norm(page.evaluate(SELECTED_JS, index))
+            except Exception:  # noqa: BLE001 — окно могло перестроиться
+                shown = ""
+            if shown == _norm(option["text"]):
+                return True
+    return False
+
+
 def _pick(page, index: int, wanted: str, name: str) -> str:
-    """Выбрать в списке (родительская рубрика — 0, подрубрика — 1) вариант с таким названием."""
-    selects = page.locator(CATEGORY_SELECTS)
-    if selects.count() <= index:
+    """Выбрать в списке (родительская рубрика — 0, подрубрика — 1) вариант с таким названием —
+    и проверить, что выбор встал в поле."""
+    if page.locator(CATEGORY_SELECTS).count() <= index:
         raise FormProblem(
             f"На Kwork не открылся список «{name}» — страница изменилась.", _screenshot(page, "portfolio")
         )
-    selects.nth(index).locator(".vs__dropdown-toggle").click(timeout=10_000)
-    page.wait_for_timeout(900)
-    options = page.evaluate(OPTIONS_JS, index)
+    options = _open_list(page, index, name)
     exact = [o for o in options if o["text"] == wanted]
     choice = (exact or [o for o in options if wanted.lower() in o["text"].lower()] or [None])[0]
     if choice is None:
@@ -86,8 +171,12 @@ def _pick(page, index: int, wanted: str, name: str) -> str:
             f"На Kwork нет рубрики «{wanted}» — возможно, биржа переименовала рубрики.",
             _screenshot(page, "portfolio"),
         )
-    page.locator(f"#{choice['id']}").first.click(timeout=10_000)
-    page.wait_for_timeout(1_300)
+    if not _choose(page, index, choice, wanted):
+        raise FormProblem(
+            f"Рубрика «{wanted}» в списке не выбирается — Kwork отвечает медленно. Попробую ещё раз.",
+            _screenshot(page, "portfolio"),
+        )
+    page.wait_for_timeout(1_000)
     return choice["text"]
 
 

@@ -32,6 +32,18 @@ def connects_unread(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def cabinet_unread(monkeypatch):
+    """Перед постановкой кворков бот сверяется с кабинетом продавца на Kwork — в проверках настоящий
+    браузер не нужен: сверки «нет». Тест, которому она нужна, подменяет её своей
+    (tests/test_auto_publish.py)."""
+
+    async def unread(self, chat_id):
+        return None
+
+    monkeypatch.setattr(BotApp, "exchange_titles", unread)
+
+
+@pytest.fixture(autouse=True)
 async def tidy_loop(monkeypatch):
     """Каждый тест оставляет после себя чистый цикл: открытые за тест базы закрываются, пока цикл
     работает, и фоновые задачи бота останавливаются.

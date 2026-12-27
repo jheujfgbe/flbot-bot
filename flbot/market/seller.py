@@ -58,6 +58,12 @@ def _int(value: object) -> int:
         return 0
 
 
+def title_key(title: object) -> str:
+    """Название услуги для сверки «тот же кворк или другой»: без регистра и лишних пробелов, по
+    первым 80 знакам — кабинет показывает названия обрезанными."""
+    return " ".join(str(title or "").casefold().split())[:80]
+
+
 def _days(count: int) -> str:
     """«2 дня», «1 день», «5 дней» — согласование с числом."""
     if count % 10 == 1 and count % 100 != 11:

@@ -287,12 +287,20 @@ class Box:
     def nth(self, index: int):
         return self
 
+    def evaluate(self, js: str, arg=None):  # клик событием — то же, что щелчок
+        assert js == pub.CLICK_ELEMENT_JS
+        self.click()
+        return None
+
     def wait_for(self, state="visible", timeout=None) -> None:
         self.page.log.append(("wait", self.selector, state))
         if state == "hidden" and not self.page.modal_closes:
             raise TimeoutError("окно не закрылось")
         if state == "visible" and self.page.no_modal:
-            raise TimeoutError("окна нет")
+            if "js-bundle-item__field_add-custom" not in "".join(
+                entry[1] for entry in self.page.log if entry[0] == "evaluate"
+            ):
+                raise TimeoutError("окна нет")  # клик не дошёл — событием окно откроется
 
 
 class Page:

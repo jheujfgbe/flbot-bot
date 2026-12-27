@@ -127,7 +127,7 @@ from flbot.market.publisher import (
     restore_kwork_success,
 )
 from flbot.market.samples import SampleWork, draft_sample
-from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks
+from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks, title_key
 from flbot.models import PRICE_LEVELS, Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
@@ -363,6 +363,12 @@ OWNER_REPLIES_KV = "owner_replies_on"  # бот уже один раз вклю�
 OWNER_FULL_AUTO_KV = "owner_full_auto_on"  # …и один раз — полную автоматизацию: режим «Авто» и «Авто-сдачу»
 OWNER_EVERYTHING_KV = "owner_everything_on"  # …и один раз — всё остальное: чат, кворки, примеры, уведомления
 AUTOPUB_KV = "autopub"  # вид:чат → {at, tries, last}: когда повторить авто-постановку и о чём уже сказали
+# чат → {kind, id, after, asked, reminded}: публикацию биржа не подтвердила, ждём ответа человека.
+# Запись переживает перезапуск: 27.12.2026 каждый новый прогон про это забывал, снова открывал
+# форму (в кабинете владельца прибавлялся черновик) и снова задавал тот же вопрос.
+UNCONFIRMED_KV = "market_unconfirmed"
+UNCONFIRMED_REMIND_SEC = 6 * 3600  # без ответа «получилось?» — напомнить через столько
+UNCONFIRMED_AGAIN_SEC = 12 * 3600  # …и не чаще раза во столько
 # Коннекты Kwork — месячный запас откликов аккаунта: у новичка 30, каждое предложение заказчику
 # стоит один, докупить их нельзя, норма возобновляется раз в 30 дней. В декабре 2026 запас ушёл
 # за десять дней, и с 10-го по 22-е отклик с аккаунта не уходил ни сам, ни кнопкой — а бот писал
@@ -797,6 +803,14 @@ class PublishOutcome:
 def _sentence(text: str) -> str:
     """Первое предложение текста, недлинно — для журнала и короткого повтора о той же ошибке."""
     return re.split(r"(?<=[.!?])\s", text.strip(), maxsplit=1)[0][:140]
+
+
+def _brief(text: str, limit: int = 480) -> str:
+    """Текст одной строкой до limit знаков — в журнал целиком: 27 декабря 2026 первая неудачная
+    постановка с сервера оставила в журнале только общее «не подтвердил создание», а подпись самой
+    биржи («Подписи биржи: …») оказалась за обрезкой — по ней и надо было искать причину. Длинные
+    числа — идентификаторы биржи — в публичный журнал не попадают."""
+    return re.sub(r"\d{7,}", "<n>", re.sub(r"\s+", " ", text or "").strip())[:limit]
 
 
 def make_archive(folder: Path) -> Path | None:
@@ -5994,7 +6008,7 @@ class BotApp(SectionsMixin, CabinetMixin):
             await self.say(chat_id, esc(result.text) + label)
             return
         if result.unconfirmed:
-            self._market_unconfirmed[chat_id] = (kind.key, item_id, result.after_text)
+            await self._keep_unconfirmed(chat_id, kind, item_id, result)
             try:
                 await self.bot.send_message(
                     chat_id,
@@ -6035,19 +6049,21 @@ class BotApp(SectionsMixin, CabinetMixin):
 
         Каждый ставится как по кнопкам «📦 Заполнить форму» и «✅ Готово», только без паузы между
         ними: снимки и результат приходят в чат после каждого. Кворк, который повторяет уже стоящий
-        на бирже, не ставится и остаётся ждать решения человека. На первой неясности — Kwork не
-        подтвердил создание, форма изменилась, вход пропал — останавливается: решает человек,
-        остальные ждут своих кнопок.
+        на бирже, не ставится и остаётся ждать решения человека; кворк, который уже стоит на бирже
+        под своим названием, отмечается поставленным. На первой неясности — Kwork не подтвердил
+        создание, форма изменилась, вход пропал — останавливается: решает человек, остальные ждут.
 
         auto — то же самое без кнопки человека, с включёнными «Авто-кворками»: в конце сказано, что
         неудачу бот повторит сам. previous — текст прошлой ошибки: та же причина снова — коротко,
         без вступления, снимков и повторных рассказов о близнецах.
         """
-        waiting = await self.market_waiting(KW, chat_id)
-        total, placed, stopped, twins, failure = len(waiting), 0, False, 0, ""
+        placed, stopped, twins, failure = 0, False, 0, ""
         quiet = bool(previous)
         self._market_busy.add(chat_id)
         try:
+            await self._mark_on_exchange(chat_id)  # уже на бирже — не ставить второй раз
+            waiting = await self.market_waiting(KW, chat_id)
+            total = len(waiting)
             if not quiet:
                 await self.say(
                     chat_id, (KWORKS_AUTO_PUBLISHING if auto else KWORKS_PUBLISHING).format(count=total)
@@ -6096,7 +6112,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                     stopped = True
                     failure = result.text
                     if result.unconfirmed:
-                        self._market_unconfirmed[chat_id] = (KW.key, item_id, result.after_text)
+                        await self._keep_unconfirmed(chat_id, KW, item_id, result)
                         await self.bot.send_message(
                             chat_id,
                             esc(result.text) + label + "\n\nЗагляни в кабинет на Kwork: получилось?",
@@ -6180,7 +6196,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                     stopped = True
                     failure = result.text
                     if result.unconfirmed:
-                        self._market_unconfirmed[chat_id] = (PF.key, item_id, result.after_text)
+                        await self._keep_unconfirmed(chat_id, PF, item_id, result)
                         try:
                             await self.bot.send_message(
                                 chat_id,
@@ -6225,15 +6241,92 @@ class BotApp(SectionsMixin, CabinetMixin):
     @staticmethod
     def _log_published(what: str, result, chat_id: int, auto: bool = False) -> None:
         """Каждая попытка — строкой в журнал: 26.12.2026 неудачная постановка кворка не оставила
-        следа, и по журналу было не понять, что именно увидел человек. Только слова бота — без
-        названий кворков: журнал публичный."""
-        log.info(
-            "%s %s (чат %s%s)",
-            what.lower(),
-            "поставлен" if result.ok else "не поставлен: " + _sentence(result.text or "неизвестно"),
-            chat_id,
-            ", сам" if auto else "",
+        следа, и по журналу было не понять, что именно увидел человек. Только слова бота и подписи
+        самой биржи — без названий кворков: журнал публичный."""
+        said = "поставлен" if result.ok else "не поставлен: " + _brief(result.text or "неизвестно")
+        if not result.ok and getattr(result, "note", ""):
+            said += f" [{_brief(result.note, 300)}]"
+        log.info("%s %s (чат %s%s)", what.lower(), said, chat_id, ", сам" if auto else "")
+
+    async def _keep_unconfirmed(self, chat_id: int, kind: MarketKind, item_id: str, result) -> None:
+        """Биржа не подтвердила публикацию: запомнить, о чём спрашиваем человека, — в памяти и в базе.
+        Перезапуск бота не должен ни забыть вопрос, ни открыть форму снова."""
+        self._market_unconfirmed[chat_id] = (kind.key, item_id, result.after_text)
+        await self.db.kv_set(
+            f"{UNCONFIRMED_KV}:{chat_id}",
+            {
+                "kind": kind.key,
+                "id": item_id,
+                "after": result.after_text[:2000],
+                "asked": time.time(),
+            },
         )
+
+    async def restore_market_questions(self) -> None:
+        """Вопросы «получилось?», на которые человек не успел ответить до перезапуска, — снова
+        в памяти: очередь этого вида ждёт его ответа, а не начинает ставить заново."""
+        for key, saved in (await self.db.kv_items(f"{UNCONFIRMED_KV}:")).items():
+            tail = key.rsplit(":", 1)[-1]
+            if isinstance(saved, dict) and tail.isdigit():
+                self._market_unconfirmed[int(tail)] = (
+                    str(saved.get("kind") or ""),
+                    str(saved.get("id") or ""),
+                    str(saved.get("after") or ""),
+                )
+
+    async def _remind_unconfirmed(self, chat_id: int, kind: MarketKind, pending: tuple) -> None:
+        """Вопрос «получилось?» без ответа: через несколько часов напомнить — кнопки под прежним
+        сообщением уехали вверх. Одно напоминание, пока человек не ответит (или через полсутка)."""
+        key = f"{UNCONFIRMED_KV}:{chat_id}"
+        saved = await self.db.kv_get(key, {})
+        now = time.time()
+        if not isinstance(saved, dict):
+            return
+        if now - float(saved.get("asked") or now) < UNCONFIRMED_REMIND_SEC:
+            return
+        if now - float(saved.get("reminded") or 0) < UNCONFIRMED_AGAIN_SEC:
+            return
+        await self.db.kv_set(key, {**saved, "reminded": now})
+        what = "поставить кворк на Kwork" if kind is KW else "сохранить пример в портфолио Kwork"
+        try:
+            await self.bot.send_message(
+                chat_id,
+                f"⏳ Жду ответа: получилось ли {what}? Если нет — повторю сам.",
+                reply_markup=placed_answer_keyboard(kind.prefix, pending[1]),
+            )
+        except Exception:  # noqa: BLE001 — напоминание не критично, очередь ждёт и без него
+            log.warning("не ушло напоминание о вопросе «получилось?»", exc_info=True)
+
+    async def exchange_titles(self, chat_id: int) -> set[str] | None:
+        """Названия услуг, которые уже стоят на бирже, — из кабинета продавца. None — не прочитался."""
+        kworks = await asyncio.to_thread(read_seller_kworks, self.sessions, chat_id)
+        if isinstance(kworks, str):
+            log.info("кабинет продавца перед постановкой не прочитался: %s", _sentence(kworks))
+            return None
+        return {title_key(kwork.title) for kwork in kworks}
+
+    async def _mark_on_exchange(self, chat_id: int) -> None:
+        """Ждущие кворки, которые уже стоят на бирже, — отметить поставленными, не открывая форму.
+
+        Сверка с кабинетом перед каждой постановкой: кворк мог уйти на биржу руками из черновика
+        или в прошлом прогоне, который перезапуск прервал, — второй такой же кворк бирже не нужен."""
+        items = await self.market_items(KW, chat_id)
+        waiting = {
+            item_id: self.market_object(KW, item)
+            for item_id, item in items.items()
+            if isinstance(item, dict) and not item.get("sent")
+        }
+        if not waiting:
+            return
+        titles = await self.exchange_titles(chat_id)
+        if not titles:
+            return
+        placed = [item_id for item_id, made in waiting.items() if title_key(made.title) in titles]
+        for item_id in placed:
+            items[item_id]["sent"] = time.time()
+            log.info("кворк уже стоит на бирже (сверка с кабинетом продавца) — отмечен поставленным")
+        if placed:
+            await self.market_save(KW, chat_id, items)
 
     # --- авто-постановка: придуманное уходит на Kwork без кнопки человека ---
 
@@ -6285,6 +6378,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                     continue  # остались одни близнецы: о них уже сказано
                 pending = self._market_unconfirmed.get(chat_id)
                 if pending is not None and pending[0] == kind.key:
+                    await self._remind_unconfirmed(chat_id, kind, pending)
                     continue  # ждём ответа «получилось?» — ставить дальше нельзя
                 log.info(
                     "авто-постановка: %s, ждёт %d — ставлю%s",
@@ -6336,6 +6430,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         """«Всё получилось?» после нажатия: да — запомним и отметим, нет — остаётся в черновиках."""
         chat_id = callback.from_user.id
         kept = self._market_unconfirmed.pop(chat_id, None)
+        await self.db.kv_delete(f"{UNCONFIRMED_KV}:{chat_id}")  # вопрос снят — и после перезапуска
         if action == "yes" and kept is not None:
             if kind is KW and kept[2]:
                 phrase = learn_kwork_success(kept[2])
@@ -7265,6 +7360,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 self.owner_replies_note = ""
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
         restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
+        await self.restore_market_questions()  # «получилось?» без ответа — очередь этого вида ждёт
         self.spawn(self.sender_loop())  # «Молния» и авто-отклики — в обеих копиях бота, у каждого свои
         self.spawn(self.connects_startup())  # коннекты владельца: если кончились — сказать сразу
         self.spawn(self.cabinet_loop())  # отклики и чаты Kwork: своим ходом, скан не тормозит

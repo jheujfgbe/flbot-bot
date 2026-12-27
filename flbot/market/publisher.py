@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -25,6 +26,8 @@ from flbot.market.drafts import (
     PLATFORM_LIMIT,
     TYPE_PARENT,
 )
+from flbot.market.seller import GROUPS_JS as CABINET_GROUPS_JS
+from flbot.market.seller import MANAGE_URL, parse_groups, title_key
 from flbot.platforms.browser import (
     AUTH_LOST,
     HOWTO,
@@ -56,7 +59,14 @@ EDITORS = "div.trumbowyg-editor:visible"
 INSTRUCTION_MARK = "Чтобы выполнить"  # в заглушке редактора «От покупателя нужно»
 FORM_VIEWPORT = {"width": 1280, "height": 1500}
 STEP_TIMEOUT_MS = 40_000  # «Продолжить» сохраняет черновик — переход небыстрый
-DONE_TIMEOUT_MS = 25_000
+# Сколько ждать ответа на «Готово». Уходить со страницы раньше, чем Kwork ответит, нельзя — запрос
+# сохранения оборвётся; 27 декабря 2026 с сервера ответ пришёл с подписью об ошибке меньше чем за
+# две секунды, и какая она была, в журнале не осталось: теперь подписи и ответ читаются целиком.
+DONE_TIMEOUT_MS = 60_000
+SAVE_WATCH = "save_kwork"  # запрос, которым форма отдаёт кворк бирже
+FOOTER_ERROR = ".kwork-save-step__footer-error-wrapper:visible"  # общая ошибка — рядом с «Готово»
+BUTTON_WORDS = frozenset({"Готово", "Сохранение", "Продолжить", "Далее"})
+CABINET_DATA_SEC = 20  # сколько ждать список услуг в кабинете продавца
 # Ожидание одного действия на форме. 25 декабря 2026 первый настоящий заход с сервера оборвался на
 # «Форма заполнялась с ошибкой: TimeoutError», и одиннадцать кворков владельца остались ждать: с
 # сервера за пределами России Kwork отвечает медленнее, чем с домашнего компьютера, где форма
@@ -168,6 +178,7 @@ class PublishResult:
     needs_confirm: bool = False  # форма заполнена и ждёт «✅ Готово»
     unconfirmed: bool = False  # «Готово» нажали, а ответ биржи не распознан — решает человек
     after_text: str = ""  # текст страницы после нажатия — по нему учатся надписи биржи
+    note: str = ""  # чем биржа ответила на сохранение — для журнала, словами самой биржи
 
 
 def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
@@ -269,6 +280,88 @@ def _form_errors(page) -> str:
     except Exception:  # noqa: BLE001 — страница могла перестроиться
         return ""
     return "; ".join(line for line in lines if line)[:500]
+
+
+def _footer_error(page) -> str:
+    """Ошибка сохранения, которую Kwork пишет не у поля, а рядом с кнопкой «Готово»."""
+    try:
+        found = page.locator(FOOTER_ERROR)
+        lines = [
+            _norm(line)
+            for i in range(found.count())
+            for line in found.nth(i).inner_text().splitlines()
+        ]
+    except Exception:  # noqa: BLE001 — страница могла перестроиться
+        return ""
+    return "; ".join(line for line in dict.fromkeys(lines) if line and line not in BUTTON_WORDS)[:300]
+
+
+def _response_note(response) -> str:
+    """Чем Kwork ответил на сохранение: статус, тип тела и слова об ошибке — без идентификаторов
+    и без данных кворка (в журнале они ни к чему)."""
+    try:
+        kind = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+        note = f"HTTP {response.status}, {kind or 'без типа'}"
+        if "json" in kind:
+            note += _json_note(response.text()[:6000])
+        elif "html" in kind:
+            title = re.search(r"<title[^>]*>(.*?)</title>", response.text()[:5000], re.I | re.S)
+            note += "; заголовок страницы: " + (_norm(title.group(1))[:80] if title else "нет")
+    except Exception as exc:  # noqa: BLE001 — тело могло не дойти
+        note += f"; тело не прочиталось ({exc.__class__.__name__})"
+    return note
+
+
+def _json_note(body: str) -> str:
+    """Из ответа биржи — только «успех/не успех» и слова об ошибке из обычных ключей."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return "; не JSON: " + re.sub(r"\d{7,}", "<n>", _norm(body))[:200]
+    if not isinstance(data, dict):
+        return ""
+    if data.get("success"):
+        return "; success: true"
+    said: list[str] = [f"success: {data['success']}"] if "success" in data else []
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value[:8]:
+                walk(item)
+        elif value is not None and not isinstance(value, bool):
+            said.append(re.sub(r"\d{7,}", "<n>", str(value))[:160])
+
+    for key in ("errors", "error", "message", "error_text", "msg"):
+        if key in data:
+            walk(data[key])
+    return "; " + " | ".join(dict.fromkeys(said))[:500]
+
+
+def _placed_in_cabinet(page, title: str):
+    """Стоит ли кворк с таким названием среди услуг продавца — сверка в кабинете после «Готово».
+
+    Биржа не подтвердила создание понятными словами — заглянем в список услуг: кворк там есть,
+    значит поставлен, и спрашивать человека не о чем. Кабинет не открылся — None: решает человек,
+    как и раньше."""
+    wanted = title_key(title)
+    if not wanted:
+        return None
+    raw, deadline = None, time.monotonic() + CABINET_DATA_SEC
+    try:
+        page.goto(MANAGE_URL, wait_until="domcontentloaded", timeout=60_000)
+        while raw in (None, "null") and time.monotonic() < deadline:
+            raw = page.evaluate(CABINET_GROUPS_JS)
+            if raw in (None, "null"):
+                page.wait_for_timeout(1_000)
+    except Exception as exc:  # noqa: BLE001 — кабинет не открылся: вопрос остаётся человеку
+        log.warning("кабинет продавца после «Готово» не прочитался: %s", str(exc)[:200])
+        return None
+    if raw in (None, "null"):
+        return None
+    return next((made for made in parse_groups(raw) if title_key(made.title) == wanted), None)
 
 
 def _click_next(page) -> None:
@@ -488,6 +581,8 @@ OPTION_MODAL = ".add-package-extra-modal"
 OPTION_NAME = 'input[placeholder="Введите название опции"]'
 OPTION_HINT = 'input[placeholder="Введите подсказку для покупателя"]'
 OPTION_SAVE = "button.kw-button--green"
+OPEN_MODAL_MS = 10_000  # сколько ждать окно опции после клика, прежде чем открыть его событием
+CLICK_ELEMENT_JS = "element => element.click()"
 BUNDLE_KEY = {"standard": "Standard", "medium": "Medium", "premium": "Premium"}
 
 CHECKED_JS = "(selector) => document.querySelector(selector)?.checked ?? null"
@@ -533,7 +628,13 @@ def _add_option(page, name: str, hint: str) -> None:
     add.first.scroll_into_view_if_needed(timeout=ACTION_TIMEOUT_MS)
     add.first.click(timeout=ACTION_TIMEOUT_MS)
     modal = page.locator(OPTION_MODAL)
-    modal.locator(".k-modal-content").first.wait_for(state="visible", timeout=ACTION_TIMEOUT_MS)
+    content = modal.locator(".k-modal-content").first
+    try:
+        content.wait_for(state="visible", timeout=OPEN_MODAL_MS)
+    except Exception:  # noqa: BLE001 — клик не дошёл: 27.12.2026 с сервера окно так и не открылось
+        log.warning("окно «Добавление опции» после клика не открылось — открываю событием")
+        add.first.evaluate(CLICK_ELEMENT_JS)
+        content.wait_for(state="visible", timeout=ACTION_TIMEOUT_MS)
     modal.locator(OPTION_NAME).click(timeout=ACTION_TIMEOUT_MS)
     page.keyboard.type(name, delay=25)
     for attempt_hint in (hint, ""):
@@ -835,36 +936,60 @@ def _complete_form(
         return PublishResult(
             False, "На форме нет кнопки «Готово» — страница изменилась.", _shot_at(page, "kwork-form", None)
         )
+    answers: list = []
+
+    def _answered(response) -> None:
+        if SAVE_WATCH in response.url:
+            answers.append(response)
+
+    page.on("response", _answered)
     done.first.click(timeout=ACTION_TIMEOUT_MS)
     deadline = time.monotonic() + DONE_TIMEOUT_MS / 1000
     while time.monotonic() < deadline:
         page.wait_for_timeout(1_500)
-        if _kwork_created(page) or _form_errors(page):
+        if _kwork_created(page):
             break
+        # Ждём ответа на сохранение, а не первой подписи: со страницы после клика уходить нельзя,
+        # пока запрос в пути, — он оборвётся. Ответ пришёл с подписью — читаем, что написано.
+        if answers and (_form_errors(page) or _footer_error(page)):
+            break
+    page.remove_listener("response", _answered)
     sessions.remember(context, page, "kwork", chat_id, source)
-    if _kwork_created(page):
+    if _kwork_created(page):  # дальше страница уйдёт в кабинет — сверять можно только до этого
         return PublishResult(
             True,
             "✅ Кворк поставлен: теперь он проходит модерацию Kwork.",
             _shot_at(page, "kwork-done", None),
         )
-    problems = _form_errors(page)
     try:
         after = re.sub(r"\s+", " ", page.evaluate("() => document.body.innerText"))[:8000]
     except Exception:  # noqa: BLE001
         after = ""
+    said = "; ".join(part for part in (_form_errors(page), _footer_error(page)) if part)[:600]
+    shot = _shot_at(page, "kwork-after", FOOTER_ERROR if _footer_error(page) else None)
+    note = "; ".join(_response_note(answer) for answer in answers[-2:]) or "ответа на сохранение не было"
+    log.warning(  # журнал публичный: длинные числа — идентификаторы биржи — не пишем
+        "форма кворка: после «Готово» создания не видно — %s%s",
+        note,
+        f"; подписи: {re.sub(r'\d{7,}', '<n>', said)}" if said else "",
+    )
+    placed = _placed_in_cabinet(page, draft.title)
+    if placed is not None:
+        log.info("кворк нашёлся в кабинете продавца (группа «%s») — считаю поставленным", placed.group)
+        return PublishResult(True, "✅ Кворк поставлен: теперь он проходит модерацию Kwork.")
     text = (
         "Kwork не подтвердил создание кворка — и я ничего не отметил как поставленное. "
         "Заполненное сохранено в «Черновиках»: загляни в «Мои кворки» на Kwork."
     )
-    if problems:
-        text += f"\nПодписи биржи: {problems}"
+    if said:
+        text += f"\nПодписи биржи: {said}"
     return PublishResult(
         False,
         text,
-        _shot_at(page, "kwork-after", None),
+        shot,
         unconfirmed=True,
         after_text=after,
+        note=note,
     )
 
 

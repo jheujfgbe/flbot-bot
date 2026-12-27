@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 from flbot.config import Env
@@ -12,6 +13,7 @@ from flbot.db import Database
 from flbot.market.publisher import PublishResult
 from flbot.market.samples import SampleWork
 from flbot.telegram import bot as bot_module
+from flbot.telegram.bot import BotApp
 from tests.test_market_bot import (
     PLACED,
     SIBLINGS,
@@ -23,7 +25,7 @@ from tests.test_market_bot import (
 )
 from tests.test_sessions_transfer import TOKEN, FakeCallback, make_app
 from tests.test_subscription import assert_well_formed
-from tests.test_tz_files import Click, callbacks
+from tests.test_tz_files import Click, FakeBot, callbacks
 
 SAVED = "✅ Пример сохранён в портфолио."
 SAMPLES = ("Пример: бот записи для барбершопа", "Пример: парсер цен в таблицу")
@@ -230,6 +232,95 @@ async def test_twins_left_alone_do_not_wake_the_form_every_round(tmp_path, monke
         await app.autopublish_round()
     assert len(calls) == 2 and len(app.bot.sent) == said  # одни близнецы: о них сказано один раз
     await db.close()
+
+
+async def test_an_unanswered_question_survives_a_restart(tmp_path, monkeypatch):
+    """27.12.2026: каждый новый прогон бота забывал про вопрос «получилось?», снова открывал форму
+    (в кабинете владельца от каждого прогона оставался черновик) и снова задавал тот же вопрос.
+    Теперь вопрос переживает перезапуск: форма не открывается, повторного вопроса нет, через
+    несколько часов молчания — одно напоминание с теми же кнопками. Ответ «нет» снимает вопрос."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: UNCONFIRMED}, calls))
+    app.config.auto.auto_kworks = True
+    await app.autopublish_round()
+    assert calls == [TITLES[0]] and "получилось?" in app.bot.sent[-1]
+    asked = await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1")
+    assert asked["kind"] == "kwork" and asked["id"] == ids[0] and asked["after"] == "Кворк создан"
+
+    again = BotApp(Env(telegram_bot_token=TOKEN), app.config, db, app.pipeline)  # тот же бот, новая память
+    again.bot = FakeBot()
+    again.owner_id = 1
+    await again.restore_market_questions()
+    await again.autopublish_round()
+    assert calls == [TITLES[0]] and again.bot.sent == []  # форму не открывал, вопроса не задавал
+    assert 1 in again._market_unconfirmed
+
+    await db.kv_set(
+        f"{bot_module.UNCONFIRMED_KV}:1",
+        {**asked, "asked": time.time() - bot_module.UNCONFIRMED_REMIND_SEC - 60},
+    )
+    await again.autopublish_round()
+    assert "Жду ответа" in again.bot.sent[-1] and f"kw:yes:{ids[0]}" in callbacks(again.bot.markups[-1])
+    again.bot.sent.clear()
+    await again.autopublish_round()
+    assert again.bot.sent == [] and calls == [TITLES[0]]  # второе напоминание — только через полсутка
+
+    await again.cb_market(Click(1, f"kw:no:{ids[0]}"))
+    assert 1 not in again._market_unconfirmed and await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is None
+    await again.autopublish_round()
+    assert calls == [TITLES[0], TITLES[0]]  # «нет» — очередь пробует снова
+    await db.close()
+
+
+async def test_kwork_that_is_already_on_the_exchange_is_not_placed_twice(tmp_path, monkeypatch):
+    """Кворк мог уйти на биржу руками из черновика или в прошлом прогоне: перед постановкой бот
+    сверяется с кабинетом продавца и такой кворк отмечает поставленным, не открывая форму.
+    Кабинет не прочитался — ставит как раньше, ничего не отмечая."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+
+    async def titles(self, chat_id):
+        return {bot_module.title_key(TITLES[1])}
+
+    monkeypatch.setattr(BotApp, "exchange_titles", titles)
+    app.config.auto.auto_kworks = True
+    await app.autopublish_round()
+    assert calls == [TITLES[0], TITLES[2]]  # второй уже стоит — форма под него не открывалась
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert all(stored[item_id]["sent"] for item_id in ids)
+    assert "Готово: поставлено 2 из 2" in app.bot.sent[-1]
+
+    calls.clear()
+    await three_waiting(db)
+
+    async def unread(self, chat_id):
+        return None
+
+    monkeypatch.setattr(BotApp, "exchange_titles", unread)
+    await app.autopublish_round()
+    assert len(calls) == 3
+    await db.close()
+
+
+def test_the_log_line_keeps_the_words_of_the_exchange(caplog):
+    """27.12.2026: в журнале осталось только «не подтвердил создание» — подписи самой биржи
+    обрезались. Теперь неудача пишется с подписями и ответом биржи, без её идентификаторов."""
+    caplog.set_level(logging.INFO, logger="flbot.telegram.bot")
+    result = PublishResult(
+        False,
+        "Kwork не подтвердил создание кворка — и я ничего не отметил.\nПодписи биржи: Не более 12345678",
+        note="HTTP 200, application/json; success: False | Не более 12345678",
+    )
+    BotApp._log_published("Кворк", result, 1, auto=True)
+    line = caplog.records[-1].getMessage()
+    assert "кворк не поставлен:" in line and "Подписи биржи: Не более <n>" in line and ", сам)" in line
+    assert "HTTP 200" in line and "success: False" in line and "12345678" not in line
+    assert BotApp._log_published("Пример", PublishResult(True, "✅ Пример сохранён в портфолио."), 1) is None
+    assert "пример поставлен" in caplog.records[-1].getMessage()
 
 
 async def test_a_sample_that_did_not_save_is_retried_too(tmp_path, monkeypatch):
