@@ -684,3 +684,44 @@ def test_advance_to_done_stops_at_save_or_repeated_step(steps):
     page = Page()
     pub._advance_to_done(page)
     assert page.index == len(steps) - 1
+
+
+def test_step_four_attaches_only_configured_examples(monkeypatch, tmp_path):
+    steps = iter(["3", "4", "5"])
+    calls = []
+
+    class Page:
+        def locator(self, selector):
+            assert selector == pub.DONE_BUTTON
+            return self
+
+        def count(self):
+            return 0
+
+        def evaluate(self, js):
+            return next(steps)
+
+    monkeypatch.setattr(pub, "_click_next", lambda page: calls.append("next"))
+    monkeypatch.setattr(pub, "_attach_site_examples", lambda page, folder: calls.append(folder))
+    pub._advance_to_done(Page(), tmp_path)
+    assert calls == ["next", tmp_path, "next", "next"]
+
+
+@pytest.mark.parametrize("value", ["2/5", "5/5", "1/3", ""])
+def test_never_overwrite_portfolio_or_guess_an_unknown_limit(tmp_path, value):
+    class Page:
+        def get_by_text(self, pattern):
+            assert pattern.search("Загружено работ: ")
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        def is_visible(self):
+            return True
+
+        def inner_text(self):
+            return "Загружено работ: " + value
+
+    pub._attach_site_examples(Page(), tmp_path)

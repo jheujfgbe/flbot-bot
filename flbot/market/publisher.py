@@ -233,6 +233,7 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
                 "cms": cms,
                 "язык разработки": "PHP" if cms == "Wordpress" else "JavaScript",
                 "интерфейс на javascript": "Да",
+                "фреймворк php": "Без фреймворка",
                 "фреймворк javascript": "Без фреймворка",
                 "используется css": "Да",
                 "фреймворк css": "Без фреймворка",
@@ -1142,7 +1143,60 @@ AFTER_FILL = (
 )
 
 
-def _advance_to_done(page) -> None:
+def _attach_site_examples(page, folder: Path) -> None:
+    """Портфолио внутри конкретного кворка. Не трогаем заполненные вручную подборки."""
+    from flbot.market import portfolio as pf
+
+    examples = [
+        ("sever", "Туры по Карелии"),
+        ("forma", "Гончарная студия"),
+        ("pulse", "Беговой клуб"),
+        ("orbits", "Афиша планетария"),
+        ("buro", "Бюро архитектуры"),
+    ]
+    counter = page.get_by_text(re.compile(r"Загружено работ\s*:")).first
+    if not counter.is_visible():
+        return
+
+    def count():
+        found = re.search(r"(\d+)\s*/\s*5\b", counter.inner_text())
+        return int(found[1]) if found else None
+
+    if count() != 0:
+        return
+    if not all((folder / (name + ".png")).is_file() for name, _ in examples):
+        raise FormProblem("Для портфолио нужны все пять снимков учебных сайтов.")
+    for n, (name, label) in enumerate(examples, 1):
+        page.get_by_text("Добавить работу", exact=True).first.click(timeout=12000)
+        title = page.locator(pf.TITLE_FIELD).first
+        title.wait_for(state="visible", timeout=15000)
+        title.fill("Учебный пример — " + label)
+        pf._upload(page, (folder / (name + ".png")).resolve())
+        ready = page.locator(pf.SAVE_BUTTON + ":not(.kw-button--inactive):not(.kw-button--waiting)").first
+        for _ in range(50):
+            page.wait_for_timeout(500)
+            error = pf._errors(page)
+            if error:
+                raise FormProblem(f"Портфолио: {error}")
+            if ready.is_visible() and page.locator(pf.MEDIA_CARDS).count():
+                break
+        else:
+            raise FormProblem("Не готова обложка учебного примера «" + label + "».")
+        pf._press_save(page)
+        if page.evaluate(pf.MODAL_OPEN_JS):
+            raise FormProblem("Не удалось сохранить пример: " + (pf._errors(page) or label))
+        for _ in range(20):
+            if n == 5 and page.get_by_text("Отлично! Можете добавить еще!", exact=True).first.is_visible():
+                break
+            if counter.is_visible() and count() == n:
+                break
+            page.wait_for_timeout(500)
+        else:
+            raise FormProblem("Kwork не подтвердил сохранение примера «" + label + "».")
+        log.info("Кворк: прикреплено учебных примеров %d/5", n)
+
+
+def _advance_to_done(page, site_examples=None) -> None:
     """После цены могут оставаться портфолио и ответы на вопросы."""
     seen = set()
     for _ in range(3):
@@ -1152,6 +1206,8 @@ def _advance_to_done(page) -> None:
         if not step or step in seen:
             return
         seen.add(step)
+        if step == "4" and site_examples:
+            _attach_site_examples(page, site_examples)
         _click_next(page)
 
 
@@ -1182,7 +1238,12 @@ def _complete_form(
             tuple(shot for shot in shots[1:] if shot),
             needs_confirm=True,
         )
-    _step(page, "переход к кнопке «Готово»", _advance_to_done)
+    folder = None
+    if getattr(draft, "category", "") == "Создание сайта" and chat_id == getattr(
+        sessions, "site_examples_owner", None
+    ):
+        folder = getattr(sessions, "site_examples", None)
+    _step(page, "переход к кнопке «Готово»", _advance_to_done, folder)
     done = page.locator(DONE_BUTTON)
     if not done.count():
         return PublishResult(

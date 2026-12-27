@@ -214,6 +214,8 @@ class Sessions:
     """Вход, проверка и открытие сессий бирж. Сессия своя у каждого пользователя."""
 
     def __init__(self, token: str = "") -> None:
+        self.site_examples_owner: int | None = None
+        self.site_examples: Path | None = None
         self.token = token  # им шифуются файлы сессий
         self._windows: dict[str, subprocess.Popen] = {}
         self._source: dict[str, str] = {}  # какой источник входа последний сработал

@@ -7489,6 +7489,11 @@ class BotApp(SectionsMixin, CabinetMixin):
     async def run(self, registry, poll_interval_sec: int, poll_jitter_sec: int) -> None:
         self.registry = registry
         self.owner_id = await self.db.kv_get(OWNER_KEY)
+        # Только личная копия и только явно настроенная папка владельца.
+        examples = os.environ.get("FLBOT_SITE_EXAMPLES", "").strip()
+        if examples and self.owner_id and not self.paid:
+            self.sessions.site_examples_owner = self.owner_id
+            self.sessions.site_examples = Path(examples)
         self.registry.set_owner(self.owner_id)  # чей вход годится для общих лент бирж
         await self.restore_state()
         await self.adopt_legacy_persona()
