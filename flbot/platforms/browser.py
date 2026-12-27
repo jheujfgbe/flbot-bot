@@ -913,6 +913,7 @@ def _run_offer_page(
         if isinstance(opened, str):
             return SendResult(False, opened)
         source, context, page = opened
+        submit_attempted = False
         try:
             missing, note = _fill_form(page, comment, price, days, title)
             if missing:
@@ -932,6 +933,7 @@ def _run_offer_page(
                     _form_screenshot(page, f"kwork-{order_id}-ready"),
                     needs_confirm=True,
                 )
+            submit_attempted = True  # ошибка самой кнопки тоже не гарантирует, что отклик не ушёл
             page.locator("button").filter(has_text=SUBMIT_BUTTON).last.click(timeout=10_000)
             if _wait_for_sent(page):
                 sessions.remember(context, page, platform, chat_id, source)
@@ -955,13 +957,17 @@ def _run_offer_page(
                 after_text=after[:8000],
             )
         except Exception as exc:  # noqa: BLE001 — наверх текстом и снимком
+            text = f"Ошибка во время отправки: {exc.__class__.__name__}"
+            if submit_attempted:
+                text += ". Проверь «Мои отклики» на Kwork: кнопка могла уже сработать."
             return SendResult(
-                False,
-                f"Ошибка во время отправки: {exc.__class__.__name__}",
-                _form_screenshot(page, "kwork-error"),
+                False, text, _form_screenshot(page, "kwork-error"), unconfirmed=submit_attempted
             )
         finally:
-            stack.close()
+            try:
+                stack.close()
+            except Exception:  # noqa: BLE001 — закрытие окна не отменяет результат кнопки
+                log.warning("не удалось закрыть браузер отклика", exc_info=True)
 
 
 async def prepare_offer(

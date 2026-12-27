@@ -561,7 +561,8 @@ async def test_lightning_asks_the_owner_when_kwork_did_not_confirm(tmp_path, mon
         await app.auto_send(1, item, "lightning")
         assert app._auto_fails.get(1, 0) == 0  # вопрос хозяину — не неудача
         assert not await app.replied_keys(1)
-        await app.cb_sent_answer(FakeCallback(1, "sentok:kwork:1"))
+        token = app._unconfirmed[(1, "kwork", "1")][0]
+        await app.cb_sent_answer(FakeCallback(1, f"sentok:{token}"))
         assert ("kwork", "1") in await app.replied_keys(1)
         assert (await app.stats.snapshot())["today"]["auto"] == 1  # заслуга «Молнии», не человека
         assert app.replies_left(1, "kwork") == app.config.auto.max_daily_replies - 1
@@ -651,7 +652,8 @@ async def test_the_very_first_reply_is_shown_before_it_goes(tmp_path, monkeypatc
         await app.cb_send(FakeCallback(1, "send:kwork:1"))
         # снимок и подтверждение; цена — середина бюджета
         assert prepared == [(REPLY, 7500, 2)] and submitted == []
-        await app.cb_send_go(FakeCallback(1, "sendgo:kwork:1"))
+        token = app._pending_send[1]["token"]
+        await app.cb_send_go(FakeCallback(1, f"sendgo:{token}"))
         assert submitted == [REPLY]
         assert (await app.stats.snapshot())["today"]["sent"] == 1
         assert "Отправка проверена" in app.bot.sent[-1] and "одним касанием" in app.bot.sent[-1]

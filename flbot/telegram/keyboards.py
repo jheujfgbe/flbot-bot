@@ -703,12 +703,13 @@ def logs_keyboard() -> InlineKeyboardMarkup:
 
 def confirm_send_keyboard(key: str) -> InlineKeyboardMarkup:
     """Шаг 2 отправки отклика: форма заполнена и снят скриншот — ждём подтверждения."""
-    key = fit_key("sendgo:", key)
+    confirm = fit_key("sendgo:", key)
+    cancel = fit_key("sendcancel:", key)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Подтвердить отправку", callback_data=f"sendgo:{key}"),
-                InlineKeyboardButton(text="❌ Отмена", callback_data="noop"),
+                InlineKeyboardButton(text="✅ Подтвердить отправку", callback_data=f"sendgo:{confirm}"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data=f"sendcancel:{cancel}"),
             ]
         ]
     )

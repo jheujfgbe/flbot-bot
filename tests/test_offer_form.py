@@ -537,6 +537,23 @@ def test_submit_presses_exactly_the_offer_button(monkeypatch, no_browser):
     assert ("click", "button", "Предложить") in page.actions  # а не «Предложить услугу» и не «Окей!»
 
 
+def test_browser_failure_after_click_is_ambiguous_and_not_a_retryable_error(monkeypatch, no_browser):
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("соединение оборвалось")
+
+    monkeypatch.setattr(browser, "_wait_for_sent", interrupted)
+    page = form_page()
+    result = run_offer(monkeypatch, page, submit=True)
+    assert not result.sent and result.unconfirmed and "Мои отклики" in result.text
+    assert ("click", "button", "Предложить") in page.actions
+
+    monkeypatch.setattr(browser, "_fill_form", interrupted)
+    page = form_page()
+    result = run_offer(monkeypatch, page, submit=True)
+    assert not result.sent and not result.unconfirmed
+    assert ("click", "button", "Предложить") not in page.actions
+
+
 def test_form_kwork_did_not_accept_is_explained_by_its_own_captions(monkeypatch, no_browser):
     page = form_page()
     page.elements[browser.FORM_ERRORS] = [element("Стоимость может быть от 2 000 руб. до 30 000 руб.")]

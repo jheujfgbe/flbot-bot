@@ -367,6 +367,7 @@ AUTOPUB_KV = "autopub"  # вид:чат → {at, tries, last}: когда пов
 # Запись переживает перезапуск: 27.12.2026 каждый новый прогон про это забывал, снова открывал
 # форму (в кабинете владельца прибавлялся черновик) и снова задавал тот же вопрос.
 UNCONFIRMED_KV = "market_unconfirmed"
+REPLY_UNCONFIRMED_KV = "reply_unconfirmed"
 UNCLEAR_KV = "market_unclear"  # вид:чат → {id: когда}: биржа не подтвердила публикацию непонятно чем.
 # Авто-очередь такой кворк (пример) пропускает, пока человек не ответит или не пройдут сутки, —
 # остальные идут дальше: 27.12.2026 один непонятный кворк держал всю очередь владельца часами.
@@ -959,8 +960,10 @@ class BotApp(SectionsMixin, CabinetMixin):
         # (чат, биржа, id): биржа не подтвердила автоотправку — ждём ответа человека
         self._auto_unconfirmed: set[tuple[int, str, str]] = set()
         self._pending_send: dict[int, dict] = {}  # чат -> отклик, форму по которому показали и ждут «✅»
-        # чат -> (заказ, чем ответила биржа), который биржа отправку не подтвердила
-        self._unconfirmed: dict[int, tuple[str, SendResult]] = {}
+        self._manual_sends: set[int] = set()  # чат: кнопка отклика уже обрабатывается
+        self._cancelled_replies: set[tuple[int, str, str]] = set()
+        # (чат, биржа, id) -> (одноразовый номер вопроса, ответ биржи)
+        self._unconfirmed: dict[tuple[int, str, str], tuple[str, SendResult]] = {}
         self._alerted: dict[str, str] = {}  # биржа -> ошибка, о которой владельцу уже рассказали
         # чат → (биржа, id заказа, когда вошёл): чьё ТЗ человек правит, пока не нажал «Готово»
         self._tz_mode: dict[int, tuple[str, str, float]] = {}
@@ -1140,6 +1143,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         dp.callback_query(F.data.startswith(("text:", "hide:")))(self.cb_card_action)
         dp.callback_query(F.data.startswith("send:"))(self.cb_send)
         dp.callback_query(F.data.startswith("sendgo:"))(self.cb_send_go)
+        dp.callback_query(F.data.startswith("sendcancel:"))(self.cb_send_cancel)
         dp.callback_query(F.data.startswith("run:"))(self.cb_run)
         dp.callback_query(F.data.startswith("tz:"))(self.cb_tz)
         dp.callback_query(F.data.startswith(("tzdone:", "tzreset:")))(self.cb_tz_done)
@@ -3056,6 +3060,17 @@ class BotApp(SectionsMixin, CabinetMixin):
         """Сколько секунд ещё стоит авто-отправка этого человека на бирже; 0 — не стоит."""
         return max(0.0, self._cooldown.get((chat_id, platform), 0.0) - time.monotonic())
 
+    def reply_reserved(self, chat_id: int, platform: str, external_id: str) -> bool:
+        """Не отправлять автоматически, пока человек решает судьбу этого отклика."""
+        key = (chat_id, platform, external_id)
+        pending = self._pending_send.get(chat_id)
+        return (
+            chat_id in self._manual_sends
+            or (pending is not None and pending["key"] == key[1:])
+            or key in self._unconfirmed
+            or key in self._cancelled_replies
+        )
+
     async def auto_act(self, chat_id: int, item: Processed) -> str | None:
         """Решает, отправлять ли отклик за этого человека самому, и ставит заказ в очередь.
 
@@ -3070,6 +3085,7 @@ class BotApp(SectionsMixin, CabinetMixin):
             or self.paused
             or not await self.served(chat_id)  # подписка кончилась — за него ничего не уходит
             or key in self._queued
+            or self.reply_reserved(*key)
             or order.platform not in SEND_PLATFORMS
             or not await self.can_send(order.platform, chat_id)
         ):
@@ -3099,6 +3115,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         window = self.registry.fresh_window(order.platform) if self.registry else None
         if window is None or window > AUTO_FRESH_SEC:
             return None  # биржу давно не читали: заказ мог висеть часами
+        if key in self._queued or self.reply_reserved(*key):
+            return None  # пока проверяли, человек открыл форму
         self._queued.add(key)
         self._outbox.put_nowait((chat_id, item, sender))
         return sender
@@ -3177,6 +3195,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         platform, external_id = item.order.platform, item.order.external_id
         title = PLATFORM_TITLES.get(platform, platform)
         key = (platform, external_id)
+        if self.reply_reserved(chat_id, *key):
+            return
         order = await self.db.get_order(platform, external_id)
         if order is None or self.pipeline.gone(order) or key in await self.replied_keys(chat_id):
             return  # закрылся, пока ждал, или человек уже отправил сам
@@ -3207,6 +3227,8 @@ class BotApp(SectionsMixin, CabinetMixin):
             await self.auto_failed(
                 chat_id, item, sender, problem or "не получилось подготовить текст отклика"
             )
+            return
+        if self.reply_reserved(chat_id, *key) or key in await self.replied_keys(chat_id):
             return
         self._last_auto = time.monotonic()
         result = await self.send_offer(chat_id, order, stored["text"])
@@ -5051,23 +5073,72 @@ class BotApp(SectionsMixin, CabinetMixin):
             if state and state.get("refill"):
                 text += f" Пополнение — {state['refill']}: тогда отклик снова уйдёт."
         if result.unconfirmed:
-            self._unconfirmed[chat_id] = (f"{order.platform}:{order.external_id}", result)
+            key = (chat_id, order.platform, order.external_id)
+            kept = self._unconfirmed.get(key)
+            token = kept[0] if kept is not None and kept[1] is result else uuid.uuid4().hex
+            self._unconfirmed[key] = (token, result)
+            # Сервер перезапускается: отсутствие ответа человека не разрешает повторную отправку.
+            await self.db.kv_set(
+                f"{REPLY_UNCONFIRMED_KV}:{chat_id}:{order.platform}:{order.external_id}",
+                {"token": token, "text": result.text, "after": result.after_text,
+                 "auto": key in self._auto_unconfirmed},
+            )
             try:
                 await self.bot.send_message(
-                    chat_id, text, reply_markup=sent_answer_keyboard(f"{order.platform}:{order.external_id}")
+                    chat_id, text, reply_markup=sent_answer_keyboard(token)
                 )
                 return
             except Exception:  # noqa: BLE001 — кнопки не критичны, текст важнее
                 log.warning("не ушёл вопрос о подтверждении отправки", exc_info=True)
         await self.say(chat_id, text)
 
+    async def restore_reply_questions(self) -> None:
+        """Неподтверждённые отклики не повторяем после перезапуска."""
+        for saved_key, saved in (await self.db.kv_items(f"{REPLY_UNCONFIRMED_KV}:")).items():
+            parts = saved_key.split(":", 3)
+            if len(parts) != 4 or not parts[1].isdigit() or not isinstance(saved, dict):
+                continue
+            if not saved.get("token"):
+                continue
+            key = (int(parts[1]), parts[2], parts[3])
+            self._unconfirmed[key] = (
+                str(saved["token"]),
+                SendResult(False, str(saved.get("text") or "Биржа не подтвердила отправку"),
+                           unconfirmed=True, after_text=str(saved.get("after") or "")),
+            )
+            if saved.get("auto"):
+                self._auto_unconfirmed.add(key)
+
+    async def _guard_reply_action(self, callback: CallbackQuery, handler) -> None:
+        """Два нажатия одной кнопки не должны дважды отправить отклик или посчитать коннект."""
+        chat_id = callback.from_user.id
+        if chat_id in self._manual_sends:
+            await callback.answer("Уже обрабатываю отклик, дождись результата", show_alert=True)
+            return
+        self._manual_sends.add(chat_id)
+        try:
+            await handler(callback)
+        finally:
+            self._manual_sends.discard(chat_id)
+
     async def cb_sent_answer(self, callback: CallbackQuery) -> None:
         """«Ушёл ли отклик?» — биржа не подтвердила, решает тот, кто видит свой кабинет."""
-        action, platform, external_id = (callback.data or "").split(":", 2)
+        await self._guard_reply_action(callback, self._cb_sent_answer)
+
+    async def _cb_sent_answer(self, callback: CallbackQuery) -> None:
+        action, token = (callback.data or "").split(":", 1)
         chat_id = callback.from_user.id
-        kept = self._unconfirmed.get(chat_id)
-        if action == "sentok" and kept is not None and kept[0] == f"{platform}:{external_id}":
-            auto = (chat_id, platform, external_id) in self._auto_unconfirmed
+        key = next(
+            (key for key, kept in self._unconfirmed.items() if key[0] == chat_id and kept[0] == token),
+            None,
+        )
+        if key is None:
+            await callback.answer("Этот вопрос уже закрыт или устарел", show_alert=True)
+            return
+        _, platform, external_id = key
+        kept = self._unconfirmed[key]
+        auto = key in self._auto_unconfirmed
+        if action == "sentok":
             phrase = learn_success(kept[1].after_text)
             if phrase:
                 await self.db.kv_set(SEND_PROOF_KV, phrase)
@@ -5084,12 +5155,15 @@ class BotApp(SectionsMixin, CabinetMixin):
                 text += f" Теперь подтверждение Kwork узнаю по надписи «{esc(phrase)}»."
             else:
                 text += " Как Kwork подтверждает отправку, я не понял — в следующий раз снова спрошу."
-            await callback.answer("Отмечено как отправленный")
+            answer = "Отмечено как отправленный"
         else:
             text = "Понял: отклик не ушёл. Нажми «📤» ещё раз, когда захочешь отправить."
-            await callback.answer("Понял, не отправлено")
-        self._unconfirmed.pop(chat_id, None)
-        self._auto_unconfirmed.discard((chat_id, platform, external_id))
+            self._cancelled_replies.add(key)
+            answer = "Понял, не отправлено"
+        await self.db.kv_delete(f"{REPLY_UNCONFIRMED_KV}:{chat_id}:{platform}:{external_id}")
+        self._unconfirmed.pop(key, None)
+        self._auto_unconfirmed.discard(key)
+        await callback.answer(answer)
         if isinstance(callback.message, Message):
             try:
                 await callback.message.edit_text(text)
@@ -5100,6 +5174,9 @@ class BotApp(SectionsMixin, CabinetMixin):
 
     async def cb_send(self, callback: CallbackQuery) -> None:
         """«📤»: отправить отклик — одним касанием или через снимок формы и подтверждение."""
+        await self._guard_reply_action(callback, self._cb_send)
+
+    async def _cb_send(self, callback: CallbackQuery) -> None:
         chat_id = callback.from_user.id
         _, platform, external_id = (callback.data or "").split(":", 2)
         if not await self.can_send(platform, chat_id):
@@ -5123,61 +5200,123 @@ class BotApp(SectionsMixin, CabinetMixin):
         if (platform, external_id) in await self.replied_keys(chat_id):
             await callback.answer("Отклик по этому заказу уже отправлен", show_alert=True)
             return
-        if (chat_id, platform, external_id) in self._queued:
+        key = (chat_id, platform, external_id)
+        if key in self._unconfirmed:
+            await callback.answer("Сначала ответь, ушёл ли предыдущий отклик", show_alert=True)
+            await self.report_send(chat_id, order, self._unconfirmed[key][1])
+            return
+        if key in self._queued:
             await callback.answer(
                 "Уже отправляю сам — перед откликом выдерживаю паузу, отчёт придёт через несколько минут",
                 show_alert=True,
             )
             return
+        self._cancelled_replies.discard(key)  # человек снова явно нажал отправку
         await callback.answer("Готовлю текст отклика…")
         async with self.waiting_for_model(chat_id):
             stored, problem = await self.draft_for_send(order, chat_id)
         if stored is None:
             await self.say(chat_id, problem or "Нет черновика — нажми «✍️ Написать отклик»")
             return
+        current = await self.db.get_order(platform, external_id)
+        if current is None or self.pipeline.gone(current):
+            await self.say(chat_id, CLOSED_ANSWER)
+            return
+        if (platform, external_id) in await self.replied_keys(chat_id):
+            await self.say(chat_id, "Отклик по этому заказу уже отправлен")
+            return
+        order = current
         if await self.oneshot(chat_id):
+            self._pending_send.pop(chat_id, None)
             await callback.answer("Отправляю…")
             result = await self.send_offer(chat_id, order, stored["text"])
             await self.send_shot(chat_id, result)
             await self.report_send(chat_id, order, result)
             return
         await callback.answer("Заполняю форму на бирже…")
+        price = order.offer_price(await self.price_level(chat_id))
+        days = await self.offer_days(order, chat_id)
         result = await prepare_offer(
-            self.sessions,
-            platform,
-            chat_id,
-            external_id,
-            stored["text"],
-            order.offer_price(await self.price_level(chat_id)),
-            await self.offer_days(order, chat_id),
-            order.title,
+            self.sessions, platform, chat_id, external_id, stored["text"], price, days, order.title
         )
         label = f" — «{esc(order.title[:70])}»"
         await self.send_shot(chat_id, result)
         if result.needs_confirm:
-            self._pending_send[chat_id] = {"key": (platform, external_id), "text": stored["text"]}
+            token = uuid.uuid4().hex
+            self._pending_send[chat_id] = {
+                "key": (platform, external_id), "text": stored["text"], "token": token,
+                "price": price, "days": days, "title": order.title,
+            }
             await self.bot.send_message(
-                chat_id,
-                esc(result.text) + label,
-                reply_markup=confirm_send_keyboard(f"{platform}:{external_id}"),
+                chat_id, esc(result.text) + label, reply_markup=confirm_send_keyboard(token)
             )
         else:
             await self.say(chat_id, esc(result.text) + label)
 
     async def cb_send_go(self, callback: CallbackQuery) -> None:
         """«✅ Подтвердить»: шаг 2 — повторить заполнение тем же текстом и нажать отправку."""
+        await self._guard_reply_action(callback, self._cb_send_go)
+
+    async def cb_send_cancel(self, callback: CallbackQuery) -> None:
+        await self._guard_reply_action(callback, self._cb_send_cancel)
+
+    async def _cb_send_cancel(self, callback: CallbackQuery) -> None:
         chat_id = callback.from_user.id
-        _, platform, external_id = (callback.data or "").split(":", 2)
+        token = (callback.data or "").split(":", 1)[1]
         pending = self._pending_send.get(chat_id)
+        if pending is None or pending["token"] != token:
+            await callback.answer("Подтверждение уже устарело", show_alert=True)
+            return
+        self._pending_send.pop(chat_id)
+        self._cancelled_replies.add((chat_id, *pending["key"]))
+        await callback.answer("Отправка отменена")
+
+    async def _cb_send_go(self, callback: CallbackQuery) -> None:
+        chat_id = callback.from_user.id
+        token = (callback.data or "").split(":", 1)[1]
+        pending = self._pending_send.get(chat_id)
+        if pending is None or pending["token"] != token:
+            await callback.answer("Подтверждение устарело — нажми «📤» ещё раз", show_alert=True)
+            return
+        platform, external_id = pending["key"]
+        key = (chat_id, platform, external_id)
         order = await self.db.get_order(platform, external_id)
-        if pending is None or pending["key"] != (platform, external_id) or order is None:
+        if order is None or self.pipeline.gone(order):
+            self._pending_send.pop(chat_id)
+            await callback.answer(CLOSED_ANSWER, show_alert=True)
+            return
+        if (platform, external_id) in await self.replied_keys(chat_id):
+            self._pending_send.pop(chat_id)
+            await callback.answer("Отклик по этому заказу уже отправлен", show_alert=True)
+            return
+        if key in self._unconfirmed or key in self._queued:
+            await callback.answer("Сначала дождись результата предыдущей отправки", show_alert=True)
+            return
+        if not await self.can_send(platform, chat_id) or (
+            platform == "kwork" and await self.connects_gone(chat_id)
+        ):
+            self._pending_send.pop(chat_id)
+            await callback.answer("Проверь вход на биржу и остаток коннектов", show_alert=True)
+            return
+        stored = await self.db.get_proposal(platform, external_id, str(chat_id))
+        if (
+            stored is None or stored["text"] != pending["text"]
+            or order.offer_price(await self.price_level(chat_id)) != pending["price"]
+            or await self.offer_days(order, chat_id) != pending["days"]
+            or order.title != pending["title"]
+        ):
+            self._pending_send.pop(chat_id)
             await callback.answer(
-                "Подтверждение устарело — нажми «📤» ещё раз", show_alert=True
+                "Отклик изменился — нажми «📤», чтобы увидеть новый снимок", show_alert=True
             )
             return
+        # Одно подтверждение — одна попытка; после кнопки форму нельзя отправить повторно.
+        self._pending_send.pop(chat_id)
         await callback.answer("Отправляю…")
-        result = await self.send_offer(chat_id, order, pending["text"])
-        self._pending_send.pop(chat_id, None)
+        result = await submit_offer(
+            self.sessions, platform, chat_id, external_id, pending["text"],
+            pending["price"], pending["days"], pending["title"]
+        )
         await self.send_shot(chat_id, result)
         if isinstance(callback.message, Message):
             try:
@@ -7513,6 +7652,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 self.owner_replies_note = ""
         restore_success(await self.db.kv_get(SEND_PROOF_KV, ""))  # чем Kwork подтверждает отправку
         restore_kwork_success(await self.db.kv_get(KW_SUCCESS_KV, ""))  # …и создание кворка
+        await self.restore_reply_questions()
         await self.restore_market_questions()  # «получилось?» без ответа — очередь этого вида ждёт
         self.spawn(self.sender_loop())  # «Молния» и авто-отклики — в обеих копиях бота, у каждого свои
         self.spawn(self.connects_startup())  # коннекты владельца: если кончились — сказать сразу
