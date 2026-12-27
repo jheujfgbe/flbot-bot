@@ -26,8 +26,7 @@ VOLUME_MAX = 30  # знаков на «объём услуги»: «1 бот», 
 # быть написано на русском языке»). Своя планка выше биржевой: в коротком поле из двух слов одно
 # латинское уводит долю вниз.
 RUSSIAN_MIN = 0.5
-BRANDS = {  # как латинское название пишут в русских текстах; длинные раньше коротких, иначе
-    # «wordpress» узнался бы как «word»
+BRANDS = {  # как латинское название пишут в русских текстах
     "instagram": "Инстаграм",
     "wordpress": "Вордпресс",
     "telegram": "Телеграм",
@@ -40,8 +39,22 @@ BRANDS = {  # как латинское название пишут в русс�
     "excel": "Эксель",
     "tilda": "Тильда",
     "viber": "Вайбер",
+    "email": "Почта",
+    "html": "ХТМЛ",
     "word": "Ворд",
+    "crm": "СРМ",
+    "api": "АПИ",
+    "seo": "СЕО",
+    "smm": "СММ",
+    "pdf": "ПДФ",
+    "csv": "КСВ",
+    "sql": "СКЛ",
+    "erp": "ЕРП",
+    "ai": "ИИ",
 }
+# Короткие ключи узнаются только целым словом («ai» не трогает «aiogram»), длинные — и началом слова
+# («telegram» узнаёт «Telegram-бота»)
+BRAND_MIN_PREFIX = 5
 _TAIL_WORDS = (  # что остаётся висеть в конце после убранного латинского слова
     "на", "для", "под", "из", "со", "по", "от", "до", "в", "во", "с", "без", "и", "или",
 )
@@ -134,7 +147,8 @@ Slack | Discord | Kik | Email | SMS | WhatsApp | Другие>; иначе []>],
  "packages": {"standard": "<что входит в «Эконом» — базовый вариант услуги, 20–110 знаков, одна строка>",
               "medium": "<что добавляет «Стандарт» сверх «Эконом», 20–110 знаков>",
               "premium": "<что добавляет «Бизнес» сверх «Стандарт», 20–110 знаков>"},
- "options": [{"name": "<опция пакета, до 18 знаков>", "hint": "<подсказка покупателю, до 90 знаков>",
+ "options": [{"name": "<опция пакета, до 18 знаков, только по-русски, без латинских букв: биржа не \
+принимает смесь алфавитов>", "hint": "<подсказка покупателю, до 90 знаков, тоже только по-русски>",
               "in": [<пакеты, в которых входит: эконом | стандарт | бизнес>]},
              ... — ровно три опции лестницей: первая во всех трёх, вторая в «стандарт» и «бизнес», \
 третья только в «бизнес»]}
@@ -281,6 +295,44 @@ def russian_share(text: object) -> float:
     return cyrillic / (cyrillic + latin) if cyrillic + latin else 1.0
 
 
+def mixed_alphabets(text: object) -> bool:
+    """В тексте есть и русские, и латинские буквы."""
+    text = str(text or "")
+    return bool(_CYRILLIC_LETTER.search(text) and _LATIN_LETTER.search(text))
+
+
+def _brand(word: str) -> str | None:
+    key = re.sub(r"[^a-z]", "", word.lower())
+    for latin, russian in BRANDS.items():
+        if key in (latin, latin + "s") or (len(latin) >= BRAND_MIN_PREFIX and key.startswith(latin)):
+            return russian
+    return None
+
+
+def _latin_out(text: str) -> str:
+    """Бренды — по-русски, остальные латинские слова — вон, вместе с предлогами и союзами,
+    которые от них остались в конце."""
+    kept: list[str] = []
+    for word in text.split():
+        if not _LATIN_LETTER.search(word):
+            kept.append(word)  # число или русское слово — как есть
+            continue
+        brand = _brand(word)
+        if brand:
+            kept.append(re.sub(r"[A-Za-z]+", brand, word, count=1))
+            continue
+        rest = _LATIN_RUN.sub("", word).strip("-–—_")
+        if _CYRILLIC_LETTER.search(rest):
+            kept.append(rest)
+    text = _plain(" ".join(kept), 400)
+    while True:  # «1 скрипт на» — предлог или союз, оставшийся от убранного слова, тоже уходит
+        last = re.split(r"[\s\-–—]+", text)[-1].lower().strip(".,;:") if text else ""
+        if last not in _TAIL_WORDS:
+            break
+        text = re.sub(r"[\s\-–—]*\S+$", "", text)
+    return text.strip(" -–—,;:.")
+
+
 def russian_volume(value: object) -> str:
     """«Объём услуги» таким, каким его принимает биржа: не меньше половины букв — русские.
 
@@ -290,30 +342,34 @@ def russian_volume(value: object) -> str:
     text = _plain(value, 200).strip()
     if russian_share(text) >= RUSSIAN_MIN:
         return text[:VOLUME_MAX]
-    kept: list[str] = []
-    for word in text.split():
-        if not _LATIN_LETTER.search(word):
-            kept.append(word)  # число или русское слово — как есть
-            continue
-        key = re.sub(r"[^a-z]", "", word.lower())
-        brand = next((russian for latin, russian in BRANDS.items() if key.startswith(latin)), None)
-        if brand:
-            kept.append(re.sub(r"[A-Za-z]+", brand, word, count=1))
-            continue
-        rest = _LATIN_RUN.sub("", word).strip("-–—_")
-        if _CYRILLIC_LETTER.search(rest):
-            kept.append(rest)
-    text = _plain(" ".join(kept), 200)
-    while True:  # «1 скрипт на» — предлог или союз, оставшиеся от убранного слова, тоже уходят
-        last = re.split(r"[\s\-–—]+", text)[-1].lower().strip(".,;:") if text else ""
-        if last not in _TAIL_WORDS:
-            break
-        text = re.sub(r"[\s\-–—]*\S+$", "", text)
-    text = text.strip(" -–—,;:.")
+    text = _latin_out(text)
     if len(_CYRILLIC_LETTER.findall(text)) < 2 or russian_share(text) < RUSSIAN_MIN:
         count = re.match(r"\s*(\d+)", str(value or ""))
         return f"{count.group(1) if count else 1} услуга"
     return text[:VOLUME_MAX]
+
+
+def russian_option_text(value: object, limit: int, fallback: str = "") -> str:
+    """Название опции пакетов и подсказка к ней — без смеси алфавитов.
+
+    Проверка текста у биржи («checktext») не принимает в одном поле русские и латинские буквы
+    вместе: 27.12.2026 опция «Интеграция CRM» — «Необходимо исправить ошибки или опечатки в тексте.
+    (Многоязычность)», и окно опции не закрылось. Бренды пишутся по-русски («Интеграция СРМ»),
+    остальная латиница убирается; не осталось ничего — fallback. Целиком латинское слово смесь не
+    образует и остаётся как есть."""
+    text = _plain(value, 400).strip()
+    if not mixed_alphabets(text) and not any(_brand(word) for word in text.split()):
+        return _cut_by_word(text, limit)
+    text = _latin_out(text)
+    return _cut_by_word(text if _CYRILLIC_LETTER.search(text) else fallback, limit)
+
+
+def _cut_by_word(text: str, limit: int) -> str:
+    """До limit знаков — по слову, а не посередине слова."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    return (head.rsplit(" ", 1)[0] if " " in head else head).rstrip(" -–—,;:.")
 
 
 def clean_field(value: object) -> str:
@@ -385,6 +441,13 @@ class KworkOption:
         return self.levels[[item[0] for item in PACKAGES].index(key)]
 
 
+def _russian_option(option: KworkOption) -> KworkOption:
+    """Опция с названием и подсказкой без смеси алфавитов — как требует проверка текста биржи."""
+    name = russian_option_text(option.name, OPTION_NAME_MAX, "Опция")
+    hint = russian_option_text(option.hint, OPTION_HINT_MAX)
+    return option if (name, hint) == (option.name, option.hint) else replace(option, name=name, hint=hint)
+
+
 @dataclass(frozen=True)
 class KworkPackage:
     key: str  # standard / medium / premium
@@ -436,6 +499,8 @@ class KworkDraft:
     def __post_init__(self) -> None:
         # Объём — по-русски всегда: и кворкам, придуманным до этого правила, иначе биржа не примет
         self.volume = russian_volume(self.volume)
+        # Опции пакетов — без смеси алфавитов в названии и подсказке (проверка текста биржи)
+        self.options = tuple(_russian_option(option) for option in self.options)
 
     @property
     def seller_price(self) -> int:
@@ -579,7 +644,8 @@ PACKAGES_SYSTEM = """Ты помогаешь фрилансеру оформит
 {"packages": {"standard": "<что входит в «Эконом» — базовый вариант услуги, 20–110 знаков, одна строка>",
               "medium": "<что добавляет «Стандарт» сверх «Эконом», 20–110 знаков>",
               "premium": "<что добавляет «Бизнес» сверх «Стандарт», 20–110 знаков>"},
- "options": [{"name": "<опция пакета, до 18 знаков>", "hint": "<подсказка покупателю, до 90 знаков>",
+ "options": [{"name": "<опция пакета, до 18 знаков, только по-русски, без латинских букв: биржа не \
+принимает смесь алфавитов>", "hint": "<подсказка покупателю, до 90 знаков, тоже только по-русски>",
               "in": [<пакеты, в которых входит: эконом | стандарт | бизнес>]},
              ... — ровно три опции лестницей: первая во всех трёх, вторая в «стандарт» и «бизнес», \
 третья только в «бизнес»]}

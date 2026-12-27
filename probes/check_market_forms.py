@@ -63,7 +63,7 @@ DRAFT = KworkDraft(
     },
     options=(
         KworkOption("Инструкция", "Как запустить бота у себя", (True, True, True)),
-        KworkOption("Выгрузка в таблицу", "Заявки уходят в Google Таблицу", (False, True, True)),
+        KworkOption("Выгрузка в таблицу", "Заявки уходят в Гугл Таблицу", (False, True, True)),
         KworkOption("Запуск на сервере", "Бот работает круглосуточно", (False, False, True)),
     ),
 )

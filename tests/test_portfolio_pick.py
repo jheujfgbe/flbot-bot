@@ -1,7 +1,8 @@
-"""Список рубрик в окне примера работы: варианты появляются в нём только когда он открыт, и не сразу,
-а клик по рамке может не дойти до страницы (27 декабря 2026: с сервера список через секунду оказался
-пуст — бот решил, что «биржа переименовала рубрики», и примеры не ставились). Настоящий Kwork не
-нужен: страница — заглушка, которая помнит, что открылось и что выбрано."""
+"""Список рубрик в окне примера работы: варианты появляются в нём только когда он открыт, и не сразу
+(порой не всё сразу), а клик по рамке может не дойти до страницы (27 декабря 2026: с сервера список
+то был пуст, то открывался без нужной рубрики — бот решил, что «биржа переименовала рубрики», и
+примеры не ставились). Настоящий Kwork не нужен: страница — заглушка, которая помнит, что открылось
+и что выбрано, по каждому списку отдельно."""
 
 from __future__ import annotations
 
@@ -11,11 +12,10 @@ from flbot.market import portfolio as pf
 from flbot.market.publisher import FormProblem
 
 DEV = "Разработка и IT"
-OPTIONS = [
-    {"id": "vs-1__option-0", "text": "Дизайн"},
-    {"id": "vs-1__option-1", "text": DEV},
-    {"id": "vs-1__option-2", "text": "Тексты и переводы"},
-]
+DESIGN = {"id": "vs-1__option-0", "text": "Дизайн"}
+DEV_OPTION = {"id": "vs-1__option-1", "text": DEV}
+TEXTS = {"id": "vs-1__option-2", "text": "Тексты и переводы"}
+OPTIONS = [DESIGN, DEV_OPTION, TEXTS]
 
 
 class Box:
@@ -26,71 +26,97 @@ class Box:
     def first(self):
         return self
 
-    def nth(self, _index):
+    def nth(self, index):
+        self.index = index
         return self
 
     def locator(self, part: str):
-        return Box(self.page, f"{self.selector} {part}")
+        inner = Box(self.page, f"{self.selector} {part}")
+        inner.index = getattr(self, "index", 0)  # «первый .dropdown-toggle» — того списка, что выбрали nth
+        return inner
+
+    def count(self) -> int:
+        return len(self.page.lists) if self.selector == pf.SELECTS_JS else 1
 
     def click(self, timeout=None) -> None:
         page, selector = self.page, self.selector
+        index = getattr(self, "index", 0)
         if "dropdown-toggle" in selector:
-            page.open_list("клик по рамке", page.clicks_work)
+            page.open_list("клик по рамке", page.clicks_work, index)
         elif "open-indicator" in selector:
-            page.open_list("клик по стрелке", True)
+            page.open_list("клик по стрелке", True, index)
         elif selector.startswith("#"):
-            page.choose(selector[1:], "клик по варианту", page.clicks_work)
+            page.choose(selector[1:], "клик по варианту", page.clicks_work, page.current)
         else:
             raise AssertionError(f"не ждали щелчка по {selector}")
 
 
 class Page:
-    """Окно примера: список открывается (когда клики доходят — кликом, иначе только событием), варианты
-    появляются с задержкой в delay тактов после открытия; выбор встаёт в поле кликом по варианту
-    (когда клики доходят) или событием click в него."""
+    """Окно примера: списки открываются (когда клики доходят — кликом, иначе только событием),
+    варианты появляются с задержкой в delay тактов после открытия, а все сразу — через grow_at;
+    выбор встаёт в поле кликом по варианту (когда клики доходят) или событием click в него.
+    lists — варианты по номеру списка; иначе один список с OPTIONS."""
 
-    def __init__(self, *, options=OPTIONS, clicks_work=True, delay=2, opens=True, selects=True) -> None:
-        self.options, self.clicks_work, self.delay = options, clicks_work, delay
+    def __init__(
+        self,
+        *,
+        options=OPTIONS,
+        lists: dict | None = None,
+        clicks_work=True,
+        delay=2,
+        grow_at=0,
+        opens=True,
+        selects=True,
+    ) -> None:
+        self.lists = lists if lists is not None else {0: list(options)}
+        self.clicks_work, self.delay, self.grow_at = clicks_work, delay, grow_at
         self.opens, self.selects = opens, selects
-        self.clock, self.opened_at, self.selected = 0, None, ""
+        self.clock = 0
+        self.opened_at: dict[int, int] = {}
+        self.selected: dict[int, str] = {}
         self.log: list[str] = []
 
     def locator(self, selector: str):
-        page = self
-
-        class Counted(Box):
-            def count(self) -> int:
-                return 2 if selector == pf.CATEGORY_SELECTS else 1
-
-        return Counted(page, selector)
+        return Box(self, selector)
 
     def wait_for_timeout(self, ms: int) -> None:
         self.clock += 1
 
-    def open_list(self, how: str, works: bool) -> None:
+    def _options_of(self, index: int) -> list[dict]:
+        options = self.lists.get(index, [])
+        if self.grow_at and self.clock - self.opened_at.get(index, 0) < self.grow_at:
+            return options[:1]  # сначала приходит только первый вариант
+        return options
+
+    def open_list(self, how: str, works: bool, index: int) -> None:
         self.log.append(how if works else f"{how} — не дошёл")
         if works and self.opens:
-            self.opened_at = self.clock
+            self.opened_at.setdefault(index, self.clock)
+            self.current = index
 
-    def choose(self, option_id: str, how: str, works: bool = True) -> None:
+    def choose(self, option_id: str, how: str, works: bool, index: int) -> None:
         self.log.append(how if works else f"{how} — не дошёл")
         if works and self.selects:
-            self.selected = next(option["text"] for option in self.options if option["id"] == option_id)
+            names = [option["text"] for option in self._options_of(index) if option["id"] == option_id]
+            self.selected[index] = names[0]
 
     def evaluate(self, js: str, arg=None):
         if js == pf.OPTIONS_JS:
-            if self.opened_at is None or self.clock - self.opened_at < self.delay:
+            opened = self.opened_at.get(arg)
+            if opened is None or self.clock - opened < self.delay:
                 return []
-            return [dict(option) for option in self.options]
+            return [dict(option) for option in self._options_of(arg)]
         if js == pf.MOUSEDOWN_JS:
-            self.open_list("событие в рамку", True)
+            self.open_list("событие в рамку", True, arg)
             return True
         if js == pf.SELECTED_JS:
-            return self.selected
+            return self.selected.get(arg, "")
         if js == pf.OPTION_JS:
-            self.choose(arg, "событие в вариант")
+            self.choose(arg, "событие в вариант", True, self.current)
             return True
         raise AssertionError(f"не ждали такого скрипта: {js[:40]}")
+
+    current = 0  # в каком списке выбирают вариант событием — том, что открывали последним
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +131,7 @@ def quick_lists(monkeypatch):
 def test_list_opens_by_click_and_the_choice_is_checked():
     page = Page()
     assert pf._pick(page, 0, DEV, "Рубрика") == DEV
-    assert page.selected == DEV and page.log == ["клик по рамке", "клик по варианту"]
+    assert page.selected == {0: DEV} and page.log == ["клик по рамке", "клик по варианту"]
 
 
 def test_when_clicks_do_not_reach_the_page_the_list_opens_by_event_and_the_choice_too():
@@ -113,7 +139,7 @@ def test_when_clicks_do_not_reach_the_page_the_list_opens_by_event_and_the_choic
     остаётся событие прямо в элемент, и результат проверяется по надписи в поле."""
     page = Page(clicks_work=False)
     assert pf._pick(page, 0, DEV, "Рубрика") == DEV
-    assert page.selected == DEV
+    assert page.selected == {0: DEV}
     assert page.log == [
         "клик по рамке — не дошёл",
         "событие в рамку",
@@ -121,10 +147,19 @@ def test_when_clicks_do_not_reach_the_page_the_list_opens_by_event_and_the_choic
         "событие в вариант",
     ]
 
+
 def test_options_that_come_late_are_waited_for():
     page = Page(delay=12)  # варианты — только через двенадцать тактов (несколько секунд)
     assert pf._pick(page, 0, DEV, "Рубрика") == DEV
-    assert "событие в рамку" not in page.log and page.selected == DEV
+    assert "событие в рамку" not in page.log and page.selected == {0: DEV}
+
+
+def test_options_that_come_in_part_are_waited_for():
+    """Сервер 27.12.2026: список открылся, но нужной рубрики в нём в первую секунду не было —
+    она приходит позже остальных. Ждём её, а не объявляем «биржа переименовала рубрики»."""
+    page = Page(grow_at=30)
+    assert pf._pick(page, 0, DEV, "Рубрика") == DEV
+    assert page.log == ["клик по рамке", "клик по варианту"] and page.selected == {0: DEV}
 
 
 def test_list_that_never_opens_is_not_a_renamed_rubric():
@@ -135,10 +170,21 @@ def test_list_that_never_opens_is_not_a_renamed_rubric():
     assert page.log == ["клик по рамке", "событие в рамку", "клик по стрелке"]
 
 
-def test_really_missing_rubric_is_still_reported_as_renamed():
-    page = Page(options=[{"id": "vs-1__option-0", "text": "Дизайн"}])
-    with pytest.raises(FormProblem, match="переименовала"):
-        pf._pick(page, 0, DEV, "Рубрика")
+def test_really_missing_rubric_is_reported_as_renamed_with_what_the_list_had():
+    """Рубрики правда нет — в сообщении перечислено, что было в списке: по журналу видно, что
+    увидела страница (сервер 27.12.2026: «нет рубрики» без единого слова о списке)."""
+    page = Page()
+    with pytest.raises(FormProblem, match="переименовала.*в списке: Дизайн; Разработка и IT") as caught:
+        pf._pick(page, 0, "Пение", "Рубрика")
+    assert "Пение" in caught.value.args[0]
+    assert page.log == ["клик по рамке"]  # список открыт — нужную рубрику ждали до конца, не переоткрывая
+
+
+def test_rubric_is_looked_up_in_the_other_list_when_the_exchange_swapped_them():
+    page = Page(lists={0: [DESIGN], 1: [DEV_OPTION, TEXTS]})
+    assert pf._pick(page, 0, DEV, "Рубрика") == DEV
+    assert page.log == ["клик по рамке", "клик по рамке", "клик по варианту"]
+    assert page.selected == {1: DEV}
 
 
 def test_choice_that_does_not_register_is_reported():

@@ -44,7 +44,7 @@ PACKAGED = {
         },
         {
             "name": "Выгрузка в таблицу",
-            "hint": "Заявки уходят в Google Таблицу",
+            "hint": "Заявки уходят в Гугл Таблицу",
             "in": ["стандарт", "бизнес"],
         },
         {"name": "Запуск на сервере", "hint": "Бот работает круглосуточно", "in": ["бизнес"]},
@@ -450,7 +450,7 @@ def test_packages_are_filled_in_the_order_of_the_exchange(no_shots):
     assert ticks == [("tick", [[True, True, True], [False, True, True], [False, False, True]])]
     added = [entry[2] for entry in page.log if entry[0] == "type" and "input[placeholder" in str(entry[1])]
     assert added == ["Инструкция", "Как запустить бота у себя", "Выгрузка в таблицу",
-                     "Заявки уходят в Google Таблицу", "Запуск на сервере", "Бот работает круглосуточно"]
+                     "Заявки уходят в Гугл Таблицу", "Запуск на сервере", "Бот работает круглосуточно"]
 
 
 def test_errors_of_the_exchange_about_packages_are_a_form_problem(no_shots):

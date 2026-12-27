@@ -95,45 +95,62 @@ def _errors(page) -> str:
     return "; ".join(dict.fromkeys(line for line in lines if line))[:400]
 
 
-def _wait_options(page, index: int, ms: int) -> list[dict]:
-    """Варианты списка — как появятся, иначе пусто по истечении ms."""
-    deadline = time.monotonic() + ms / 1000
+def _match(options: list[dict], wanted: str) -> dict | None:
+    """Вариант с таким названием: точно, иначе — содержащий название; нет — None."""
+    exact = [o for o in options if o["text"] == wanted]
+    return (exact or [o for o in options if wanted.lower() in o["text"].lower()] or [None])[0]
+
+
+def _wait_options_until(page, index: int, stop: float, wanted: str = "") -> list[dict]:
+    """Варианты списка — как появятся (а с названием wanted — как появится оно), иначе что есть
+    к моменту stop. Список может прийти не сразу и не сразу целиком: поэтому непустой список без
+    нужного варианта не считается ответом — ждём до конца срока."""
+    options: list = []
     while True:
         try:
             options = page.evaluate(OPTIONS_JS, index)
         except Exception:  # noqa: BLE001 — окно могло перестроиться
             options = []
-        if options or time.monotonic() >= deadline:
+        if options and (not wanted or _match(options, wanted)):
+            return options
+        if time.monotonic() >= stop:
             return options
         page.wait_for_timeout(POLL_MS)
 
 
-def _open_list(page, index: int, name: str) -> list[dict]:
-    """Открыть список рубрик и дождаться вариантов.
+def _open_list(page, index: int, name: str, wanted: str = "") -> list[dict]:
+    """Открыть список рубрик и дождаться вариантов (с названием wanted — его самого).
 
     Сначала — как человек, кликом по рамке; список так и не открылся — событием прямо в рамку,
-    затем стрелкой. 27 декабря 2026 с сервера через секунду после клика список оказался пуст, и бот
-    решил, что биржа переименовала рубрики: примеры тогда не ставились ни у кого. Пустой список —
-    не «нет рубрики», а «не дождался»: об этом и сказано, и авто-постановка повторит позже."""
-    try:
-        page.locator(SELECTS_JS).nth(index).locator(".vs__dropdown-toggle").click(timeout=10_000)
-    except Exception as exc:  # noqa: BLE001 — клик не прошёл: открываем событием
-        log.warning("список «%s»: клик по рамке не прошёл — открываю событием: %s", name, str(exc)[:200])
-    options = _wait_options(page, index, OPTION_WAIT_MS // 3)
-    if not options:
-        page.evaluate(MOUSEDOWN_JS, index)
-        options = _wait_options(page, index, OPTION_WAIT_MS // 3)
-    if not options:
+    затем стрелкой. 27 декабря 2026 с сервера список то был пуст, то открывался без нужной рубрики,
+    и бот решил, что биржа переименовала рубрики: примеры тогда не ставились ни у кого. Теперь
+    нужный вариант ждёт до конца срока, а пустой список — это «не дождался», а не «нет рубрики»:
+    об этом и сказано, и авто-постановка повторит позже. Список так и не открылся — []."""
+    budget = OPTION_WAIT_MS / 3000  # пустому списку — треть срока на каждый способ открыть
+    deadline = time.monotonic() + OPTION_WAIT_MS / 1000
+    frame = lambda how: page.locator(SELECTS_JS).nth(index).locator(how).first  # noqa: E731
+    ways = (
+        ("клик по рамке", lambda: frame(".vs__dropdown-toggle").click(timeout=10_000)),
+        ("событие в рамку", lambda: page.evaluate(MOUSEDOWN_JS, index)),
+        ("клик по стрелке", lambda: frame(".vs__open-indicator").click(timeout=5_000)),
+    )
+    options: list[dict] = []
+    for how, opener in ways:
         try:
-            page.locator(SELECTS_JS).nth(index).locator(".vs__open-indicator").first.click(timeout=5_000)
-        except Exception as exc:  # noqa: BLE001 — и стрелка не вышла: скажем, что список не открылся
-            log.warning("список «%s»: стрелка не нажалась: %s", name, str(exc)[:200])
-        options = _wait_options(page, index, OPTION_WAIT_MS // 3)
-    if not options:
-        raise FormProblem(
-            f"Список «{name}» на Kwork не открылся — окно примера отвечает медленно. Попробую ещё раз.",
-            _screenshot(page, "portfolio"),
-        )
+            opener()
+        except Exception as exc:  # noqa: BLE001 — этот способ не вышел: пробуем следующий
+            log.warning("список «%s»: %s не прошёл: %s", name, how, str(exc)[:200])
+            continue
+        found = _wait_options_until(page, index, min(deadline, time.monotonic() + budget), wanted)
+        options = found or options
+        if not options:
+            log.warning("список «%s» после «%s» остался пустым", name, how)
+            continue
+        if wanted and not _match(options, wanted):
+            # варианты есть, нужного нет: список открыт — другим способом его открывать нечего,
+            # событие его и закроет; ждём нужный до конца срока
+            options = _wait_options_until(page, index, deadline, wanted) or options
+        break
     return options
 
 
@@ -162,26 +179,46 @@ def _choose(page, index: int, option: dict, wanted: str) -> bool:
 
 def _pick(page, index: int, wanted: str, name: str) -> str:
     """Выбрать в списке (родительская рубрика — 0, подрубрика — 1) вариант с таким названием —
-    и проверить, что выбор встал в поле."""
-    if page.locator(CATEGORY_SELECTS).count() <= index:
+    и проверить, что выбор встал в поле.
+
+    В своём списке варианта нет — заглянем и в остальные: вдруг биржа поменяла порядок списков.
+    Нет нигде — сказано, что за варианты были, а не только «биржа переименовала рубрики»."""
+    count = page.locator(SELECTS_JS).count()
+    if count <= index:
         raise FormProblem(
             f"На Kwork не открылся список «{name}» — страница изменилась.", _screenshot(page, "portfolio")
         )
-    options = _open_list(page, index, name)
-    exact = [o for o in options if o["text"] == wanted]
-    choice = (exact or [o for o in options if wanted.lower() in o["text"].lower()] or [None])[0]
-    if choice is None:
+    seen: list[str] = []
+    for number in [index, *(other for other in range(count) if other != index)]:
+        options = _open_list(page, number, name, wanted)
+        seen += [o["text"] for o in options if o["text"] and o["text"] not in seen]
+        choice = _match(options, wanted)
+        if choice is None:
+            continue
+        if number != index:
+            log.warning(
+                "рубрика «%s» нашлась в списке №%d, а не №%d — биржа поменяла порядок списков",
+                wanted,
+                number,
+                index,
+            )
+        if not _choose(page, number, choice, wanted):
+            raise FormProblem(
+                f"Рубрика «{wanted}» в списке не выбирается — Kwork отвечает медленно. Попробую ещё раз.",
+                _screenshot(page, "portfolio"),
+            )
+        page.wait_for_timeout(1_000)
+        return choice["text"]
+    if not seen:
         raise FormProblem(
-            f"На Kwork нет рубрики «{wanted}» — возможно, биржа переименовала рубрики.",
+            f"Список «{name}» на Kwork не открылся — окно примера отвечает медленно. Попробую ещё раз.",
             _screenshot(page, "portfolio"),
         )
-    if not _choose(page, index, choice, wanted):
-        raise FormProblem(
-            f"Рубрика «{wanted}» в списке не выбирается — Kwork отвечает медленно. Попробую ещё раз.",
-            _screenshot(page, "portfolio"),
-        )
-    page.wait_for_timeout(1_000)
-    return choice["text"]
+    shown = "; ".join(text[:28] for text in seen[:8])
+    raise FormProblem(
+        f"На Kwork нет рубрики «{wanted}» — возможно, биржа переименовала рубрики (в списке: {shown}).",
+        _screenshot(page, "portfolio"),
+    )
 
 
 def _fill_attributes(page, wanted: str) -> None:

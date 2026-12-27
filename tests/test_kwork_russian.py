@@ -11,8 +11,10 @@ from flbot.market.drafts import (
     RUSSIAN_MIN,
     SYSTEM,
     KworkDraft,
+    KworkOption,
     from_answer,
     kwork_problems,
+    russian_option_text,
     russian_share,
     russian_volume,
 )
@@ -66,5 +68,27 @@ def test_a_field_with_too_much_latin_is_reported_before_the_exchange_sees_it():
     assert russian_share(DESC) > 0.9 and russian_share(INSTR) > 0.9
 
 
+def test_option_names_and_hints_do_not_mix_alphabets():
+    """27.12.2026, сервер: окно опции не закрылось — «Необходимо исправить ошибки или опечатки в
+    тексте. (Многоязычность)»: в опции «Интеграция CRM» смешивались русский и латиница. Проверка
+    текста у биржи строже, чем правило 35%: в названии и подсказке — один алфавит."""
+    mixed = KworkOption("Интеграция CRM", "Связь бота с вашей CRM для заказов", (False, True, True))
+    latin = KworkOption("Email", "Отправка файла на почту", (False, False, True))
+    clean = KworkOption("Инструкция", "Как запустить бота у себя", (True, True, True))
+    draft = KworkDraft(options=(mixed, latin, clean))
+    assert [(option.name, option.hint) for option in draft.options] == [
+        ("Интеграция СРМ", "Связь бота с вашей СРМ для заказов"),
+        ("Почта", "Отправка файла на почту"),
+        ("Инструкция", "Как запустить бота у себя"),
+    ]
+    ladders = [(False, True, True), (False, False, True), (True, True, True)]
+    assert [option.levels for option in draft.options] == ladders  # где какая опция входит — не тронуто
+    assert russian_option_text("Logo Pro", 18, "Опция") == "Logo Pro"  # целиком латинское — не смесь
+    assert russian_option_text("AI-модуль", 18, "Опция") == "ИИ-модуль"
+    assert russian_option_text("Настройка Qwerty", 18, "Опция") == "Настройка"  # неизвестное слово выпало
+    assert russian_option_text("Выгрузка в Google Таблицу", 100) == "Выгрузка в Гугл Таблицу"
+
+
 def test_the_model_is_told_to_keep_the_volume_russian():
     assert "объём одной услуги, до 30 знаков, по-русски и без латинских букв" in SYSTEM
+    assert "опция пакета, до 18 знаков, только по-русски, без латинских букв" in SYSTEM
