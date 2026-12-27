@@ -369,6 +369,12 @@ AUTOPUB_KV = "autopub"  # вид:чат → {at, tries, last}: когда пов
 UNCONFIRMED_KV = "market_unconfirmed"
 UNCONFIRMED_REMIND_SEC = 6 * 3600  # без ответа «получилось?» — напомнить через столько
 UNCONFIRMED_AGAIN_SEC = 12 * 3600  # …и не чаще раза во столько
+UNCONFIRMED_EXPIRE_SEC = 24 * 3600  # без ответа столько — «не получилось»: очередь пробует снова
+# Подписи биржи, причину которых эта версия уже поправила: такой вопрос бот снимает сам, не дожидаясь
+# человека. 27.12.2026 — «1 Telegram-бот» в поле объёма (правило 35% русских букв, см. drafts).
+FIXED_CAPTIONS = ("не менее 35% текста",)
+PUBLISH_FIX_KV = "publish_fix"  # метка последней правки постановки: после неё повторы не ждут
+PUBLISH_FIX = "2026-12-27 объём по-русски"
 # Коннекты Kwork — месячный запас откликов аккаунта: у новичка 30, каждое предложение заказчику
 # стоит один, докупить их нельзя, норма возобновляется раз в 30 дней. В декабре 2026 запас ушёл
 # за десять дней, и с 10-го по 22-е отклик с аккаунта не уходил ни сам, ни кнопкой — а бот писал
@@ -6267,12 +6273,32 @@ class BotApp(SectionsMixin, CabinetMixin):
         в памяти: очередь этого вида ждёт его ответа, а не начинает ставить заново."""
         for key, saved in (await self.db.kv_items(f"{UNCONFIRMED_KV}:")).items():
             tail = key.rsplit(":", 1)[-1]
-            if isinstance(saved, dict) and tail.isdigit():
-                self._market_unconfirmed[int(tail)] = (
-                    str(saved.get("kind") or ""),
-                    str(saved.get("id") or ""),
-                    str(saved.get("after") or ""),
-                )
+            if not isinstance(saved, dict) or not tail.isdigit():
+                continue
+            page = str(saved.get("after") or "").lower()
+            if any(caption in page for caption in FIXED_CAPTIONS):
+                # Причину этой подписи бот только что поправил, а кворка в кабинете не было (сверка
+                # шла до вопроса) — спрашивать не о чем, очередь пробует снова.
+                await self.db.kv_delete(key)
+                log.info("вопрос «получилось?» снял сам: причина подписи биржи поправлена в этой версии")
+                continue
+            self._market_unconfirmed[int(tail)] = (
+                str(saved.get("kind") or ""),
+                str(saved.get("id") or ""),
+                str(saved.get("after") or ""),
+            )
+
+    async def _question_expired(self, chat_id: int, kind: MarketKind) -> bool:
+        """Вопрос «получилось?» простоял без ответа сутки: считаем, что не получилось, и снимаем —
+        очередь попробует снова, а сверка с кабинетом перед постановкой не даст поставить кворк дважды."""
+        saved = await self.db.kv_get(f"{UNCONFIRMED_KV}:{chat_id}", {})
+        asked = float(saved.get("asked") or 0) if isinstance(saved, dict) else 0
+        if time.time() - asked < UNCONFIRMED_EXPIRE_SEC:
+            return False
+        self._market_unconfirmed.pop(chat_id, None)
+        await self.db.kv_delete(f"{UNCONFIRMED_KV}:{chat_id}")
+        log.info("вопрос «получилось?» простоял без ответа сутки — снят, %s пробую снова", kind.name.lower())
+        return True
 
     async def _remind_unconfirmed(self, chat_id: int, kind: MarketKind, pending: tuple) -> None:
         """Вопрос «получилось?» без ответа: через несколько часов напомнить — кнопки под прежним
@@ -6378,8 +6404,9 @@ class BotApp(SectionsMixin, CabinetMixin):
                     continue  # остались одни близнецы: о них уже сказано
                 pending = self._market_unconfirmed.get(chat_id)
                 if pending is not None and pending[0] == kind.key:
-                    await self._remind_unconfirmed(chat_id, kind, pending)
-                    continue  # ждём ответа «получилось?» — ставить дальше нельзя
+                    if not await self._question_expired(chat_id, kind):
+                        await self._remind_unconfirmed(chat_id, kind, pending)
+                        continue  # ждём ответа «получилось?» — ставить дальше нельзя
                 log.info(
                     "авто-постановка: %s, ждёт %d — ставлю%s",
                     kind.name,
@@ -7213,6 +7240,17 @@ class BotApp(SectionsMixin, CabinetMixin):
             await self.switch_owner_everything_on(),
         ]
         self.owner_replies_note = "\n\n".join(note for note in notes if note)
+        await self.reset_publish_retries()
+
+    async def reset_publish_retries(self) -> None:
+        """После правки постановки назначенные повторы не ждут своего часа — пробуем сразу: иначе
+        исправленная ошибка сидела бы в очереди до трёх часов. Метка правки — в базе."""
+        if await self.db.kv_get(PUBLISH_FIX_KV, "") == PUBLISH_FIX:
+            return
+        for key in await self.db.kv_items(f"{AUTOPUB_KV}:"):
+            await self.db.kv_delete(key)
+        await self.db.kv_set(PUBLISH_FIX_KV, PUBLISH_FIX)
+        log.info("после правки постановки повторы назначены заново")
 
     async def switch_owner_everything_on(self) -> str:
         """Один раз — по просьбе владельца (2026-12-27: «настрой всю автоматизацию — ничего не

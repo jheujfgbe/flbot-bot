@@ -36,6 +36,10 @@ COVER_SLIDES = f"{ROOT} .form-item--portfolio-cover .cover-upload-mini .preview"
 MODAL_TIMEOUT_MS = 20_000
 UPLOAD_TIMEOUT_SEC = 40
 SAVE_TIMEOUT_MS = 20_000
+CHOOSER_MS = 15_000  # сколько ждать окно выбора файла после щелчка по плитке
+SAVE_AGAIN_SEC = 8  # «Сохранить» нажата, а окно стоит без запроса и подписей — нажать событием
+CLICK_ELEMENT_JS = "element => element.click()"
+HARMLESS_POSTS = frozenset({"/user_online", "/store_frontend_error"})  # служебные, не сохранение
 
 OPTIONS_JS = """
 (index) => [...document.querySelectorAll('#app-portfolio-modal-edit .selects-categories .v-select')[index]
@@ -192,10 +196,18 @@ def _fill_attributes(page, wanted: str) -> None:
 
 
 def _upload(page, path: Path) -> None:
-    """Отдать картинку через плитку «Загрузить изображения или видео» — как человек."""
+    """Отдать картинку через плитку «Загрузить изображения или видео» — как человеку: окно выбора
+    файла открывается щелчком по плитке; щелчок до страницы не дошёл (сервер, 27.12.2026: клики по
+    спискам и окнам Kwork там не всегда доходят) — тем же кликом событием."""
     before = page.locator(MEDIA_CARDS).count()
-    with page.expect_file_chooser(timeout=20_000) as waiting:
-        page.locator(MEDIA_TILE).first.click(timeout=10_000)
+    tile = page.locator(MEDIA_TILE).first
+    try:
+        with page.expect_file_chooser(timeout=CHOOSER_MS) as waiting:
+            tile.click(timeout=10_000)
+    except Exception:  # noqa: BLE001 — окна выбора нет: клик не дошёл
+        log.warning("плитка загрузки примера: окно выбора файла после клика не открылось — клик событием")
+        with page.expect_file_chooser(timeout=CHOOSER_MS) as waiting:
+            tile.evaluate(CLICK_ELEMENT_JS)
     waiting.value.set_files(str(path))
     deadline = time.monotonic() + UPLOAD_TIMEOUT_SEC
     while time.monotonic() < deadline:
@@ -299,6 +311,41 @@ def _review_shots(page, chat_id: int) -> tuple[Path | None, tuple[Path, ...]]:
     return shots[0], tuple(shot for shot in shots[1:] if shot)
 
 
+def _press_save(page) -> None:
+    """Нажать «Сохранить» и ждать, пока окно закроется или биржа напишет, что не так.
+
+    Клик по кнопке мог не дойти до страницы: тогда окно стоит без единого запроса записи и без
+    подписей — кнопка нажимается событием. Запрос ушёл — второго нажатия не будет: оно могло бы
+    сохранить пример дважды. Служебные запросы страницы (маячки защиты, «онлайн») записи не считаются."""
+    sent: list[str] = []
+
+    def _sent(request) -> None:
+        path = re.sub(r"\?.*$", "", request.url.split("kwork.ru", 1)[-1] or request.url).lstrip("/")
+        if request.method == "POST" and not path.startswith("%2F") and f"/{path}" not in HARMLESS_POSTS:
+            sent.append(path[:60])
+
+    page.on("request", _sent)
+    save = page.locator(SAVE_BUTTON).first
+    try:
+        save.click(timeout=15_000)
+        pressed = time.monotonic()
+        deadline = pressed + SAVE_TIMEOUT_MS / 1000
+        again = False
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(1_500)
+            if not page.evaluate(MODAL_OPEN_JS) or _errors(page):
+                return
+            if not sent and not again and time.monotonic() - pressed >= SAVE_AGAIN_SEC:
+                again = True
+                log.warning("окно примера: после «Сохранить» окно стоит без запроса — нажимаю событием")
+                try:
+                    save.evaluate(CLICK_ELEMENT_JS)
+                except Exception:  # noqa: BLE001 — окно перестроилось: дальше решат подписи
+                    pass
+    finally:
+        page.remove_listener("request", _sent)
+
+
 def run_portfolio_page(
     sessions: Sessions, chat_id: int, work: SampleWork, submit: bool, images: list[Path] | None = None
 ) -> PublishResult:
@@ -336,12 +383,7 @@ def run_portfolio_page(
                     extra,
                     needs_confirm=True,
                 )
-            page.locator(SAVE_BUTTON).first.click(timeout=15_000)
-            deadline = time.monotonic() + SAVE_TIMEOUT_MS / 1000
-            while time.monotonic() < deadline:
-                page.wait_for_timeout(1_500)
-                if not page.evaluate(MODAL_OPEN_JS) or _errors(page):
-                    break
+            _press_save(page)
             sessions.remember(context, page, "kwork", chat_id, source)
             if not page.evaluate(MODAL_OPEN_JS):
                 page.goto(PORTFOLIO_URL, wait_until="domcontentloaded", timeout=60_000)

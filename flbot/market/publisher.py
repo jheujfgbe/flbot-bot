@@ -597,6 +597,10 @@ OPTION_MODAL = ".add-package-extra-modal"
 OPTION_NAME = 'input[placeholder="Введите название опции"]'
 OPTION_HINT = 'input[placeholder="Введите подсказку для покупателя"]'
 OPTION_SAVE = "button.kw-button--green"
+OPTION_SAVE_ACTIVE_JS = """
+() => { const button = document.querySelector('.add-package-extra-modal button.kw-button--green');
+  return !!button && !button.classList.contains('kw-button--inactive'); }
+"""
 OPEN_MODAL_MS = 10_000  # сколько ждать окно опции после клика, прежде чем открыть его событием
 BUNDLE_KEY = {"standard": "Standard", "medium": "Medium", "premium": "Premium"}
 
@@ -634,6 +638,14 @@ def _bundle_errors(page) -> str:
     return "; ".join(line for line in lines if line)[:500]
 
 
+def _typed(locator) -> str:
+    """Что сейчас в поле; прочесть не вышло — значение, которое ни с чем не совпадёт."""
+    try:
+        return _norm(locator.input_value())
+    except Exception:  # noqa: BLE001
+        return "\x00"
+
+
 def _add_option(page, name: str, hint: str) -> None:
     """Своя опция пакетов через окно «Добавление опции»: название, вид «Галка», подсказка, «Добавить».
 
@@ -646,12 +658,16 @@ def _add_option(page, name: str, hint: str) -> None:
     content = modal.locator(".k-modal-content").first
     try:
         content.wait_for(state="visible", timeout=OPEN_MODAL_MS)
-    except Exception:  # noqa: BLE001 — клик не дошёл: 27.12.2026 с сервера окно так и не открылось
+    except Exception:  # noqa: BLE001 — клик не дошёл: окно открывается и событием
         log.warning("окно «Добавление опции» после клика не открылось — открываю событием")
         add.first.evaluate(CLICK_ELEMENT_JS)
         content.wait_for(state="visible", timeout=ACTION_TIMEOUT_MS)
-    modal.locator(OPTION_NAME).click(timeout=ACTION_TIMEOUT_MS)
+    name_field = modal.locator(OPTION_NAME)
+    name_field.click(timeout=ACTION_TIMEOUT_MS)
     page.keyboard.type(name, delay=25)
+    if _typed(name_field) != name.strip():
+        log.warning("окно опции: название не записалось через клавиатуру — ввожу в само поле")
+        name_field.fill(name)
     for attempt_hint in (hint, ""):
         field = modal.locator(OPTION_HINT)
         field.click(timeout=ACTION_TIMEOUT_MS)
@@ -659,7 +675,20 @@ def _add_option(page, name: str, hint: str) -> None:
         page.keyboard.press("Delete")
         if attempt_hint:
             page.keyboard.type(attempt_hint, delay=12)
+        if _typed(field) != attempt_hint.strip():
+            field.fill(attempt_hint)
         page.wait_for_timeout(600)
+        # «Добавить» активна, только когда биржа увидела текст в полях; с сервера 27.12.2026 кнопка
+        # так и осталась серой — клик по ней ждал 45 секунд и обрывал шаг пакетов
+        try:
+            page.wait_for_function(OPTION_SAVE_ACTIVE_JS, timeout=ACTION_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001 — поля не заполнились или биржа молчит
+            raise FormProblem(
+                "Kwork не включает кнопку «Добавить» в окне опции пакетов"
+                + (f": {_norm(modal.inner_text())[-200:]}" if modal.count() else "")
+                + ".",
+                _screenshot(page, "kwork-option"),
+            ) from exc
         modal.locator(OPTION_SAVE).first.click(timeout=ACTION_TIMEOUT_MS)
         try:
             # биржа проверяет текст опции у себя и только потом закрывает окно — с сервера это долго

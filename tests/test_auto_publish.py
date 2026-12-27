@@ -306,6 +306,77 @@ async def test_kwork_that_is_already_on_the_exchange_is_not_placed_twice(tmp_pat
     await db.close()
 
 
+async def test_a_question_whose_cause_is_fixed_is_lifted_by_the_bot_itself(tmp_path, monkeypatch):
+    """27.12.2026: кворк не встал из-за «1 Telegram-бот» в поле объёма — биржа требует русский текст.
+    Причина поправлена в этой версии: вопрос «получилось?» с такой подписью бот снимает сам и
+    пробует снова; вопрос с иной подписью по-прежнему ждёт человека."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = list(await three_waiting(db))
+    caption = "Не менее 35% текста должно быть написано на русском языке"
+    question = f"{bot_module.UNCONFIRMED_KV}:1"
+    await db.kv_set(question, {"kind": "kwork", "id": ids[0], "after": f"… {caption}"})
+    await app.restore_market_questions()
+    assert app._market_unconfirmed == {} and await db.kv_get(question) is None
+    other = {"kind": "kwork", "id": ids[0], "after": "Загрузите обложку", "asked": time.time()}
+    await db.kv_set(question, other)
+    await app.restore_market_questions()
+    assert app._market_unconfirmed[1] == ("kwork", ids[0], other["after"])
+    await db.close()
+
+
+async def test_an_unanswered_question_expires_after_a_day(tmp_path, monkeypatch):
+    """Сутки без ответа — «не получилось»: вопрос снимается, очередь пробует снова (сверка с
+    кабинетом перед постановкой не даст поставить кворк дважды). Раньше суток — ждёт."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await three_waiting(db)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: UNCONFIRMED}, calls))
+    app.config.auto.auto_kworks = True
+    await app.autopublish_round()
+    assert calls == [TITLES[0]]
+    saved = await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1")
+    await db.kv_set(
+        f"{bot_module.UNCONFIRMED_KV}:1",
+        {**saved, "asked": time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC + 600},
+    )
+    await app.autopublish_round()
+    assert calls == [TITLES[0]] and 1 in app._market_unconfirmed  # ещё не сутки
+    await db.kv_set(
+        f"{bot_module.UNCONFIRMED_KV}:1",
+        {**saved, "asked": time.time() - bot_module.UNCONFIRMED_EXPIRE_SEC - 60},
+    )
+    await app.autopublish_round()
+    assert calls == [TITLES[0], TITLES[0]]  # вопрос снят — пробует снова
+    assert await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is not None  # и снова ждёт ответа
+    await db.close()
+
+
+async def test_retries_are_not_kept_waiting_after_a_fix_of_publishing(tmp_path, monkeypatch):
+    """Повтор после сбоя назначен на вечер — а ошибку только что поправили: после правки постановки
+    все назначенные повторы сбрасываются, и очередь пробует сразу. Один раз на версию правки."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    ids = await three_waiting(db)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+    for kind in ("kwork", "sample"):
+        await db.kv_set(
+            f"{bot_module.AUTOPUB_KV}:{kind}:1", {"at": time.time() + 7200, "tries": 2, "retry": True}
+        )
+    app.config.auto.auto_kworks = True
+    await app.restore_state()
+    assert await note_of(db) is None and await note_of(db, "sample") is None
+    assert await db.kv_get(bot_module.PUBLISH_FIX_KV) == bot_module.PUBLISH_FIX
+    await app.autopublish_round()
+    assert calls == list(TITLES)  # повтора не ждали — поставил сразу
+    stored = await db.kv_get("kwork_drafts:1", {})
+    assert all(stored[item_id]["sent"] for item_id in ids)
+    late = {"at": time.time() + 7200, "tries": 1, "retry": True}
+    await db.kv_set(f"{bot_module.AUTOPUB_KV}:sample:1", late)
+    await app.restore_state()
+    assert await note_of(db, "sample") is not None  # та же версия — назначенное время не трогается
+    await db.close()
+
+
 def test_the_log_line_keeps_the_words_of_the_exchange(caplog):
     """27.12.2026: в журнале осталось только «не подтвердил создание» — подписи самой биржи
     обрезались. Теперь неудача пишется с подписями и ответом биржи, без её идентификаторов."""

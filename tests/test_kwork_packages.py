@@ -292,6 +292,13 @@ class Box:
         self.click()
         return None
 
+    def input_value(self) -> str:  # что в поле: туда писала клавиатура или fill
+        return self.page.typed.get(self.selector, "")
+
+    def fill(self, text: str) -> None:
+        self.page.typed[self.selector] = text
+        self.page.log.append(("fill", self.selector, text))
+
     def wait_for(self, state="visible", timeout=None) -> None:
         self.page.log.append(("wait", self.selector, state))
         if state == "hidden" and not self.page.modal_closes:
@@ -317,6 +324,8 @@ class Page:
         modal_text="Добавление опции Добавить",
         names=None,
         tick_ok=True,
+        save_stays_inactive=False,
+        typing_lost=False,
     ) -> None:
         self.has_switch = has_switch
         self.switch_disabled = switch_disabled
@@ -325,6 +334,8 @@ class Page:
         self.errors = list(errors)
         self.modal_closes = modal_closes
         self.no_modal = False
+        self.save_stays_inactive = save_stays_inactive
+        self.typing_lost = typing_lost  # клавиатура печатает «мимо поля» — клик по полю не дошёл
         self.modal_text = modal_text
         self.names = names
         self.tick_ok = tick_ok
@@ -343,11 +354,18 @@ class Page:
         self.log.append(("key", key))
 
     def type(self, text: str, delay=None) -> None:
-        self.typed[self.focus] = self.typed.get(self.focus, "") + text
+        lost = self.typing_lost and self.focus and "input[placeholder" in self.focus  # только окно опции
+        if not lost:
+            self.typed[self.focus] = self.typed.get(self.focus, "") + text
         self.log.append(("type", self.focus, text))
 
     def wait_for_timeout(self, ms: int) -> None:
         self.log.append(("pause", ms))
+
+    def wait_for_function(self, js: str, arg=None, timeout=None) -> None:  # кнопка «Добавить» активна
+        self.log.append(("wait_function", js[:40]))
+        if self.save_stays_inactive:
+            raise TimeoutError("кнопка «Добавить» не активна")
 
     def count(self, selector: str) -> int:
         if selector == pub.BUNDLE_ERRORS:
@@ -456,6 +474,34 @@ def test_an_option_the_exchange_did_not_accept_is_retried_without_a_hint_and_the
     hints = [entry for entry in page.log if entry[0] == "type" and entry[1] == hint_field]
     assert hints == [("type", hint_field, "Как запустить бота у себя")]
     assert ("click", ".add-package-extra-modal .k-modal-content__header-close") in page.log
+
+
+def test_a_grey_save_button_is_reported_at_once(no_shots):
+    """27.12.2026, сервер: окно опции открылось, а «Добавить» осталась серой — клик по ней ждал
+    45 секунд и обрывал шаг пакетов. Теперь кнопка сперва ждёт, пока активна; не активна — сразу
+    причина со снимком, без лишней минуты."""
+    draft = from_answer(PACKAGED)
+    page = page_with(draft, save_stays_inactive=True, modal_text="Добавление опции ошибка: поле пустое")
+    with pytest.raises(pub.FormProblem, match="не включает кнопку «Добавить».*поле пустое"):
+        pub._fill_packages(page, draft)
+    assert ("wait_function", pub.OPTION_SAVE_ACTIVE_JS[:40]) in page.log
+    clicked = [entry[1] for entry in page.log if entry[0] == "click"]
+    assert f"{pub.OPTION_MODAL} {pub.OPTION_SAVE}" not in clicked  # по серой кнопке не щёлкали
+
+
+def test_text_that_the_keyboard_did_not_deliver_is_written_into_the_field_itself(no_shots):
+    """Клик по полю окна не дошёл — набранное ушло мимо; бот замечает пустое поле и вводит текст
+    прямо в него."""
+    draft = from_answer(PACKAGED)
+    page = page_with(draft, typing_lost=True)
+    assert pub._fill_packages(page, draft) is True
+    name_field = f"{pub.OPTION_MODAL} {pub.OPTION_NAME}"
+    hint_field = f"{pub.OPTION_MODAL} {pub.OPTION_HINT}"
+    filled = [entry for entry in page.log if entry[0] == "fill"]
+    assert ("fill", name_field, "Инструкция") in filled
+    assert ("fill", hint_field, "Как запустить бота у себя") in filled
+    names = [option.name for option in draft.options]
+    assert [page.typed[name_field] for _ in names][-1] == names[-1]
 
 
 def test_option_names_are_checked_against_what_the_exchange_stored(no_shots):

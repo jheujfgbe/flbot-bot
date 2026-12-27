@@ -21,6 +21,33 @@ DESCRIPTION_GOOD = (250, 950)  # короче выходит вода, длин�
 INSTRUCTION_RANGE = (100, 500)  # знаков «что нужно от покупателя»
 INSTRUCTION_GOOD = (120, 420)
 VOLUME_MAX = 30  # знаков на «объём услуги»: «1 бот», «1 парсер»
+# Kwork не принимает поле, в котором меньше 35% букв — русские (27.12.2026: в поле объёма стояло
+# «1 Telegram-бот», и кворк, который бот ставил с сервера, не встал — «Не менее 35% текста должно
+# быть написано на русском языке»). Своя планка выше биржевой: в коротком поле из двух слов одно
+# латинское уводит долю вниз.
+RUSSIAN_MIN = 0.5
+BRANDS = {  # как латинское название пишут в русских текстах; длинные раньше коротких, иначе
+    # «wordpress» узнался бы как «word»
+    "instagram": "Инстаграм",
+    "wordpress": "Вордпресс",
+    "telegram": "Телеграм",
+    "whatsapp": "Ватсап",
+    "youtube": "Ютуб",
+    "bitrix": "Битрикс",
+    "discord": "Дискорд",
+    "tiktok": "Тикток",
+    "google": "Гугл",
+    "excel": "Эксель",
+    "tilda": "Тильда",
+    "viber": "Вайбер",
+    "word": "Ворд",
+}
+_TAIL_WORDS = (  # что остаётся висеть в конце после убранного латинского слова
+    "на", "для", "под", "из", "со", "по", "от", "до", "в", "во", "с", "без", "и", "или",
+)
+_CYRILLIC_LETTER = re.compile(r"[А-ЯЁа-яё]")
+_LATIN_LETTER = re.compile(r"[A-Za-z]")
+_LATIN_RUN = re.compile(r"[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*")
 DAYS_ASKED = 7  # модель выбирает срок из этого предела; форма биржи допускает и больше
 TYPE_PARENT, CATEGORY = "11", "41"  # Разработка и IT → «Скрипты, боты и mini apps»
 CATEGORY_NAME = "Скрипты, боты и mini apps"  # рубрика, в которую кворки встают по умолчанию
@@ -93,7 +120,8 @@ SYSTEM = """Ты помогаешь фрилансеру выставить ус
  "description": "<описание услуги, 300–900 знаков, 2–4 абзаца обычным текстом: что входит, \
 как идёт работа, что получает заказчик>",
  "instruction": "<что нужно от заказчика, 120–400 знаков: какие данные и доступы приготовить>",
- "volume": "<объём одной услуги, до 30 знаков: «1 бот», «1 парсер», «1 скрипт»>",
+ "volume": "<объём одной услуги, до 30 знаков, по-русски и без латинских букв: «1 бот», «1 парсер», \
+«1 скрипт» — биржа не принимает это поле с латиницей>",
  "price": <цена для заказчика в рублях — число из списка ниже>,
  "days": <срок выполнения, целое число дней от 1 до 7>,
  "languages": [<языки, на которых исполнитель делает эту работу по своей анкете, до 3: Python | \
@@ -246,6 +274,48 @@ def _plain(value: object, limit: int) -> str:
     return text.strip()[:limit]
 
 
+def russian_share(text: object) -> float:
+    """Доля русских букв среди всех букв текста; букв нет — текст нейтральный, доля 1."""
+    text = str(text or "")
+    cyrillic, latin = len(_CYRILLIC_LETTER.findall(text)), len(_LATIN_LETTER.findall(text))
+    return cyrillic / (cyrillic + latin) if cyrillic + latin else 1.0
+
+
+def russian_volume(value: object) -> str:
+    """«Объём услуги» таким, каким его принимает биржа: не меньше половины букв — русские.
+
+    Известные бренды пишутся по-русски («1 Телеграм-бот»), остальная латиница убирается
+    («1 CRM-бот» → «1 бот», «1 скрипт на Python» → «1 скрипт»); после чистки не осталось слов —
+    «1 услуга». Годящееся поле не трогается."""
+    text = _plain(value, 200).strip()
+    if russian_share(text) >= RUSSIAN_MIN:
+        return text[:VOLUME_MAX]
+    kept: list[str] = []
+    for word in text.split():
+        if not _LATIN_LETTER.search(word):
+            kept.append(word)  # число или русское слово — как есть
+            continue
+        key = re.sub(r"[^a-z]", "", word.lower())
+        brand = next((russian for latin, russian in BRANDS.items() if key.startswith(latin)), None)
+        if brand:
+            kept.append(re.sub(r"[A-Za-z]+", brand, word, count=1))
+            continue
+        rest = _LATIN_RUN.sub("", word).strip("-–—_")
+        if _CYRILLIC_LETTER.search(rest):
+            kept.append(rest)
+    text = _plain(" ".join(kept), 200)
+    while True:  # «1 скрипт на» — предлог или союз, оставшиеся от убранного слова, тоже уходят
+        last = re.split(r"[\s\-–—]+", text)[-1].lower().strip(".,;:") if text else ""
+        if last not in _TAIL_WORDS:
+            break
+        text = re.sub(r"[\s\-–—]*\S+$", "", text)
+    text = text.strip(" -–—,;:.")
+    if len(_CYRILLIC_LETTER.findall(text)) < 2 or russian_share(text) < RUSSIAN_MIN:
+        count = re.match(r"\s*(\d+)", str(value or ""))
+        return f"{count.group(1) if count else 1} услуга"
+    return text[:VOLUME_MAX]
+
+
 def clean_field(value: object) -> str:
     """Текст поля кворка, как он уйдёт в форму: без markdown-акцентов, с нормальными пробелами."""
     return _plain(value, 4000)
@@ -362,6 +432,10 @@ class KworkDraft:
     cover_subtitle: str = ""
     package_texts: dict[str, str] = field(default_factory=dict)  # что входит в пакет — словами модели
     options: tuple[KworkOption, ...] = ()  # опции пакетов; пусто — подставятся обычные
+
+    def __post_init__(self) -> None:
+        # Объём — по-русски всегда: и кворкам, придуманным до этого правила, иначе биржа не примет
+        self.volume = russian_volume(self.volume)
 
     @property
     def seller_price(self) -> int:
@@ -647,6 +721,8 @@ def kwork_problems(
         caps = _CAPS.search(text)
         if caps:
             problems.append(f"в поле «{name}» слово целиком заглавными («{caps.group(0)}»)")
+        if russian_share(text) < RUSSIAN_MIN:
+            problems.append(f"в поле «{name}» слишком много латиницы — биржа требует текст по-русски")
     if draft.description and draft.instruction and similarity(draft.description, draft.instruction) > 0.7:
         problems.append("описание и «что нужно от заказчика» почти совпадают — это разные тексты")
     if persona and persona != NO_PERSONA:
