@@ -240,6 +240,22 @@ class ListBox:
         self.page.log.append(("mouseup", self.selector))
 
 
+def test_a_word_flagged_by_the_spellcheck_is_still_part_of_the_text():
+    """27.12.2026, сервер: кворк «Напишу скрипт для скачивания фото с фотохостинга» трижды не ставился
+    с «Kwork записал описание не полностью» — проверка правописания биржи обёртывает «незнакомое»
+    слово в <word-error>, а сверка превращала пометку в пробел перед точкой."""
+    stored = (
+        "<p>Сделаю Python-скрипт для скачивания изображений с популярных "
+        "<word-error>фотохостингов</word-error>. Скрипт запускается.</p>"
+    )
+    assert pub._plain_html(stored) == (
+        "Сделаю Python-скрипт для скачивания изображений с популярных фотохостингов. Скрипт запускается."
+    )
+    assert pub._plain_html("<p>Первая строка<br>вторая</p><p>Третья</p>") == "Первая строка вторая Третья"
+    link = '<p>Ссылка: <a href="/x">сайт</a> и <b>жирное</b>.</p>'
+    assert pub._plain_html(link) == "Ссылка: сайт и жирное."
+
+
 def test_chosen_option_is_chosen_by_event_when_the_click_does_not_go_through():
     page = ListPage()
     shown = pub._pick_chosen(page, "#typicalPriceSelect_chosen", r"^\s*2800\D", "Стоимость 1 кворк")

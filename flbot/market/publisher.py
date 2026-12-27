@@ -574,9 +574,19 @@ def _type(page, locator, text: str, name: str) -> None:
     page.wait_for_timeout(800)
 
 
+_MARKUP_TAGS = re.compile(  # пометки внутри слова: проверка правописания биржи, ссылки, выделение
+    r"</?(?:word-error|span|a|b|strong|i|em|u|s|strike|code|sup|sub|font|mark)(?:\s[^>]*)?>", re.I
+)
+
+
 def _plain_html(value: str) -> str:
-    """Редактор хранит текст с разметкой (<p>, <br>) — сравниваем по словам, а не по тегам."""
-    return _norm(re.sub(r"<[^>]+>", " ", value or ""))
+    """Редактор хранит текст с разметкой (<p>, <br>) — сравниваем по словам, а не по тегам.
+
+    Пометки внутри текста убираются нацело, а не пробелом: проверка правописания биржи обёртывает
+    «незнакомое» слово в <word-error>, и 27 декабря 2026 «фотохостингов» получило пробел перед
+    точкой — бот решил, что описание записалось не полностью, и кворк трижды не ставился."""
+    text = _MARKUP_TAGS.sub("", value or "")
+    return _norm(re.sub(r"<[^>]+>", " ", text))
 
 
 def _fill_texts(page, draft) -> None:
