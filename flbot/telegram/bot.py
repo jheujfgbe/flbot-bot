@@ -37,7 +37,7 @@ from aiogram.types import (
 
 from flbot import updates
 from flbot.config import ROOT, AutoConfig, BotConfig, Env
-from flbot.core import newbie
+from flbot.core import newbie, seller_profile
 from flbot.core.assistant import (
     DAYS as NICHE_DAYS,
 )
@@ -240,9 +240,11 @@ from flbot.telegram.keyboards import (
     persona_keyboard,
     phone_keyboard,
     placed_answer_keyboard,
+    profile_draft_keyboard,
     request_access_keyboard,
     rework_keyboard,
     sample_keyboard,
+    seller_safety_keyboard,
     sent_answer_keyboard,
     sessions_keyboard,
     start_keyboard,
@@ -971,6 +973,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         self._last_order: dict[int, tuple[str, str]] = {}  # чат → заказ, чью карточку открыли последней
         self._story: dict[int, float] = {}  # чат → когда начал рассказ о себе одним сообщением
         self._story_draft: dict[int, Persona] = {}  # чат → анкета из рассказа, ждёт «✅ Всё верно»
+        self._profile_edit: dict[int, tuple[int, dict[str, str], float]] = {}
+        self._profile_preview: dict[int, tuple[str, seller_profile.ProfileDraft]] = {}
         self._market_hint: dict[int, tuple[str, float]] = {}  # чат → (вид, когда задал тему) текстом
         self._market_busy: set[int] = set()  # чаты, у которых сейчас заполняется форма на Kwork
         # чат → (вид, id, чем ответила биржа): публикацию биржа не подтвердила — ждём ответа человека
@@ -2187,6 +2191,7 @@ class BotApp(SectionsMixin, CabinetMixin):
         """Панель анкеты: командой «📝 Анкета» и кнопкой у экрана новичка."""
         persona = await self.own_persona(chat_id)
         self.wizard.pop(chat_id, None)
+        self._profile_edit.pop(chat_id, None)
         self._tz_mode.pop(chat_id, None)  # дальше текст — рассказ о себе, а не правка ТЗ
         self._story[chat_id] = time.time()
         state = (
@@ -2207,7 +2212,9 @@ class BotApp(SectionsMixin, CabinetMixin):
             + (f"\nНе хватает: {', '.join(missing)}.\n" if missing else "")
             + "\nУдобнее по одному вопросу — «✍️ Ответить по вопросам». «стоп» — выйти.\n"
             "Продаёшь на Kwork? «📥 Взять с Kwork» соберёт анкету из описаний твоих кворков — "
-            "ты проверишь результат перед сохранением."
+            "ты проверишь результат перед сохранением.\n\n"
+            "«📝 Черновик профиля» подготовит личное описание для биржи только из твоих фактов, "
+            "без базы умений бота. Тест продавца проходишь лично."
         )
         return text, persona_keyboard()
 
@@ -2393,11 +2400,126 @@ class BotApp(SectionsMixin, CabinetMixin):
                 "уйдут с подписью.",
             )
 
+    async def personal_profile(self, chat_id: int) -> seller_profile.ProfileDraft:
+        """Берём только подтверждённую личную анкету этого пользователя."""
+        prefs = await self.db.kv_get(seller_profile.details_key(chat_id), {})
+        return seller_profile.make_draft(await self.own_persona(chat_id), prefs)
+
+    def clear_profile_input(self, chat_id: int) -> None:
+        self._profile_edit.pop(chat_id, None)
+        self.wizard.pop(chat_id, None)
+        self._story.pop(chat_id, None)
+        self._naming.pop(chat_id, None)
+        self._tz_mode.pop(chat_id, None)
+
+    async def show_profile_draft(self, chat_id: int) -> None:
+        self.clear_profile_input(chat_id)
+        draft = await self.personal_profile(chat_id)
+        self._profile_preview.pop(chat_id, None)
+        if draft.missing:
+            text = "📝 <b>Черновик профиля</b>\n\nНе хватает: " + esc(", ".join(draft.missing))
+            text += ". Заполни личную анкету или добавь услуги. Бот не будет ничего выдумывать."
+            await self.bot.send_message(chat_id, text, reply_markup=profile_draft_keyboard())
+            return
+        token = uuid.uuid4().hex
+        self._profile_preview[chat_id] = (token, draft)
+        text = (
+            "📝 <b>Черновик профиля для биржи</b> — из твоих личных ответов.\n\n"
+            f"<b>Заголовок</b>\n{esc(draft.headline)}\n\n"
+            f"<b>О себе</b>\n{esc(draft.about)}\n\n"
+            "Проверь факты и обещания. Добавь только реальные услуги, работы и условия. "
+            "Ничего не опубликуется: после сохранения сможешь сам скопировать текст на биржу."
+        )
+        await self.bot.send_message(chat_id, text, reply_markup=profile_draft_keyboard(token))
+
+    async def ask_profile_detail(self, chat_id: int) -> None:
+        index, prefs, _ = self._profile_edit[chat_id]
+        field, question = seller_profile.QUESTIONS[index]
+        hint = f"\nСейчас: {esc(prefs[field])}" if prefs[field] else ""
+        await self.bot.send_message(
+            chat_id,
+            f"{index + 1}/{len(seller_profile.QUESTIONS)}. {question}{hint}\n"
+            "Точка — оставить, прочерк — очистить, «стоп» — отменить.",
+        )
+
+    def profile_edit_active(self, chat_id: int) -> bool:
+        entry = self._profile_edit.get(chat_id)
+        if entry is None:
+            return False
+        if time.time() - entry[2] > EDIT_TTL_SEC:
+            self._profile_edit.pop(chat_id, None)
+            return False
+        return True
+
+    async def take_profile_detail(self, message: Message) -> None:
+        chat_id = message.chat.id
+        text = (message.text or "").strip()
+        if text.lower() in {BTN_CANCEL, "/cancel"}:
+            self._profile_edit.pop(chat_id, None)
+            await message.answer("Настройки профиля не изменены.")
+            return
+        if len(text) > seller_profile.FIELD_LIMIT:
+            await message.answer(f"Ответ — до {seller_profile.FIELD_LIMIT} символов. Попробуй короче.")
+            return
+        index, prefs, _ = self._profile_edit[chat_id]
+        field, _question = seller_profile.QUESTIONS[index]
+        if text and text != ".":
+            prefs[field] = "" if text in {"-", "—"} else text
+        if index + 1 < len(seller_profile.QUESTIONS):
+            self._profile_edit[chat_id] = (index + 1, prefs, time.time())
+            await self.ask_profile_detail(chat_id)
+            return
+        self._profile_edit.pop(chat_id, None)
+        await self.db.kv_set(seller_profile.details_key(chat_id), seller_profile.details(prefs))
+        await self.show_profile_draft(chat_id)
+
+    async def cb_profile(self, callback: CallbackQuery, kind: str, token: str) -> None:
+        chat_id = callback.from_user.id
+        if kind == "safety":
+            self.clear_profile_input(chat_id)
+            await callback.answer()
+            await self.bot.send_message(
+                chat_id, seller_profile.SAFETY_TEXT, reply_markup=seller_safety_keyboard()
+            )
+        elif kind == "profile":
+            await callback.answer()
+            await self.show_profile_draft(chat_id)
+        elif kind == "profile_edit":
+            self.clear_profile_input(chat_id)
+            self._profile_preview.pop(chat_id, None)
+            prefs = seller_profile.details(await self.db.kv_get(seller_profile.details_key(chat_id), {}))
+            self._profile_edit[chat_id] = (0, prefs, time.time())
+            await callback.answer()
+            await self.ask_profile_detail(chat_id)
+        elif kind == "profile_save":
+            kept = self._profile_preview.get(chat_id)
+            if kept is None or kept[0] != token:
+                await callback.answer("Этот черновик устарел — открой профиль снова", show_alert=True)
+                return
+            current = await self.personal_profile(chat_id)
+            if current != kept[1] or self._profile_preview.get(chat_id) is not kept:
+                await callback.answer("Анкета изменилась — проверь новый черновик", show_alert=True)
+                return
+            self._profile_preview.pop(chat_id)
+            await self.db.kv_set(seller_profile.draft_key(chat_id), current.as_record())
+            await callback.answer("Черновик сохранён только в боте")
+            await self.bot.send_message(
+                chat_id,
+                "✅ <b>Черновик сохранён</b>. На бирже ничего не изменилось.\n\n"
+                f"{esc(current.headline)}\n\n{esc(current.about)}\n\n"
+                "Скопируй текст в свой профиль после проверки.",
+                reply_markup=profile_draft_keyboard(),
+            )
+
     async def cb_persona(self, callback: CallbackQuery) -> None:
         """Кнопки анкеты: «по вопросам», «сохранить» черновик из рассказа, «в анкету как работу»."""
         chat_id = callback.from_user.id
         _, _, rest = (callback.data or "").partition(":")
         kind, _, key = rest.partition(":")
+        if kind in {"profile", "profile_edit", "profile_save", "safety"}:
+            await self.cb_profile(callback, kind, key)
+            return
+        self._profile_edit.pop(chat_id, None)
         if kind == "add":
             await self.add_case(callback, key)
             return
@@ -2455,6 +2577,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         entry = self.wizard.get(chat_id)
         if entry is None and self.tz_active(chat_id) is not None:
             await self.take_tz_text(message)
+            return
+        if entry is None and self.profile_edit_active(chat_id):
+            await self.take_profile_detail(message)
             return
         if entry is None and self.story_active(chat_id):
             await self.take_story(message)

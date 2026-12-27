@@ -371,6 +371,12 @@ def guide_text(
         mark = _mark(step.key in checked)
         lines.append(f"{mark} {index}. <b>{esc(step.title)}</b>")
         lines.append(f"   {esc(step.text)}" + (" — кнопка под карточкой." if step.bot else ""))
+    if guide.key == "kwork":
+        lines += [
+            "",
+            "🎓 Уроки, мини-тест продавца и личные подтверждения на площадке проходишь самостоятельно. "
+            "Бот поможет подготовиться и собрать честный черновик профиля — кнопки ниже.",
+        ]
     lines += [
         "",
         f"💚 Бесплатно: {esc(guide.free)}",

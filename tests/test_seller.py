@@ -164,7 +164,7 @@ async def test_the_button_is_in_the_questionnaire(tmp_path, monkeypatch):
     note = Note(1, "📝 Анкета")
     await app.cmd_persona(note)
     data = [button.callback_data for row in persona_keyboard().inline_keyboard for button in row]
-    assert data == ["pers:ask", "pers:kwork"]
+    assert data == ["pers:ask", "pers:kwork", "pers:profile", "pers:safety"]
     assert "«📥 Взять с Kwork»" in note.answers[0]
 
 

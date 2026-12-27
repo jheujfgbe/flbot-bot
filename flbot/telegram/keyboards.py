@@ -12,6 +12,7 @@ from aiogram.types import (
 from flbot.config import AutoConfig
 from flbot.core.newbie import BOT_STEP_BUTTONS, MAIN_GUIDES, ExchangeGuide, others_buttons
 from flbot.core.pipeline import Processed
+from flbot.core.seller_profile import FAQ_URL, LESSONS_URL, SAFETY_INFO_URL
 from flbot.telegram.access import RENEW, plural_days, subscribed
 
 BTN_HOME = "🏠 Главное"
@@ -350,8 +351,33 @@ def persona_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="✍️ Ответить по вопросам", callback_data="pers:ask")],
             [InlineKeyboardButton(text="📥 Взять с Kwork", callback_data="pers:kwork")],
+            [InlineKeyboardButton(text="📝 Черновик профиля", callback_data="pers:profile")],
+            [InlineKeyboardButton(text="🎓 Тест продавца Kwork", callback_data="pers:safety")],
         ]
     )
+
+
+def profile_draft_keyboard(token: str = "") -> InlineKeyboardMarkup:
+    rows = []
+    if token:
+        rows.append([
+            InlineKeyboardButton(text="✅ Сохранить черновик", callback_data=f"pers:profile_save:{token}")
+        ])
+    rows.extend([
+        [InlineKeyboardButton(text="✍️ Услуги, языки и условия", callback_data="pers:profile_edit")],
+        [InlineKeyboardButton(text="✍️ Личная анкета", callback_data="pers:ask")],
+        [InlineKeyboardButton(text="📝 Сформировать черновик", callback_data="pers:profile")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def seller_safety_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📚 Официальные уроки", url=LESSONS_URL)],
+        [InlineKeyboardButton(text="🔗 Справка Kwork", url=FAQ_URL)],
+        [InlineKeyboardButton(text="🔗 Об обучении и мини-тесте", url=SAFETY_INFO_URL)],
+        [InlineKeyboardButton(text="📝 Черновик профиля", callback_data="pers:profile")],
+    ])
 
 
 def story_keyboard() -> InlineKeyboardMarkup:
@@ -484,6 +510,9 @@ def guide_keyboard(guide: ExchangeGuide, done: list[str] | tuple[str, ...] = ())
         InlineKeyboardButton(text="🔗 Справка биржи", url=guide.help_url) if guide.help_url else None,
     ]
     rows.append([button for button in links if button is not None])
+    if guide.key == "kwork":
+        rows.append([InlineKeyboardButton(text="🎓 Тест продавца Kwork", callback_data="pers:safety")])
+        rows.append([InlineKeyboardButton(text="📝 Черновик профиля", callback_data="pers:profile")])
     if guide.bot:
         rows.append([InlineKeyboardButton(text="🔐 Войти в боте", callback_data=f"ses:login:{guide.key}")])
     rows.append([InlineKeyboardButton(text="◀️ К новичку", callback_data="nb:start")])
