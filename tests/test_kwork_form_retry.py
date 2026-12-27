@@ -277,8 +277,9 @@ class Answer:
 
 class AfterPage(Page):
     """Страница после «Готово»: биржа ответила отказом и написала почему, со страницы не ушла.
-    late — через сколько пауз страницы приходит ответ (0 — сразу по клику). По запросу читается
-    кабинет продавца: в нём есть (или нет) кворк с тем же названием."""
+    late — через сколько пауз страницы приходит ответ (0 — сразу по клику); silent — клик по кнопке
+    не дошёл до страницы, откликается только событие. По запросу читается кабинет продавца: в нём
+    есть (или нет) кворк с тем же названием."""
 
     def __init__(
         self,
@@ -288,21 +289,33 @@ class AfterPage(Page):
         footer: str = "",
         on_exchange: bool = False,
         late: int = 0,
+        silent: bool = False,
     ) -> None:
         # не через Page.__init__: он подменяет locator своей страницей, закрывающей форму
         self.shots: list[str] = []
         self.answer, self.captions, self.footer = answer, captions, footer
-        self.on_exchange, self.late = on_exchange, late
-        self.listeners: list = []
+        self.on_exchange, self.late, self.silent = on_exchange, late, silent
+        self.listeners: dict[str, list] = {"request": [], "response": []}
         self.visited: list[str] = []
         self.paused = 0
+        self.event_clicks = 0
 
     def on(self, event: str, handler) -> None:
-        assert event == "response"
-        self.listeners.append(handler)
+        assert event in self.listeners
+        self.listeners[event].append(handler)
 
     def remove_listener(self, event: str, handler) -> None:
-        self.listeners.remove(handler)
+        self.listeners[event].remove(handler)
+
+    def _send(self) -> None:
+        for handler in list(self.listeners["request"]):
+            handler(SimpleNamespace(url="https://kwork.ru/save_kwork"))
+        if self.answer is not None and not self.late:
+            self._answer()
+
+    def _answer(self) -> None:
+        for handler in list(self.listeners["response"]):
+            handler(self.answer)
 
     def goto(self, url: str, **_kwargs) -> None:
         self.visited.append(url)
@@ -310,8 +323,7 @@ class AfterPage(Page):
     def wait_for_timeout(self, ms: int) -> None:
         self.paused += 1
         if self.answer is not None and self.late and self.paused == self.late:
-            for handler in list(self.listeners):
-                handler(self.answer)
+            self._answer()
 
     def locator(self, selector: str):
         page = self
@@ -336,9 +348,13 @@ class AfterPage(Page):
 
             def click(self, timeout=None) -> None:
                 assert selector == pub.DONE_BUTTON
-                if page.answer is not None and not page.late:
-                    for handler in list(page.listeners):
-                        handler(page.answer)
+                if not page.silent:
+                    page._send()
+
+            def evaluate(self, js: str, arg=None) -> None:
+                assert selector == pub.DONE_BUTTON and js == pub.CLICK_ELEMENT_JS
+                page.event_clicks += 1
+                page._send()
 
         return Locator()
 
@@ -372,7 +388,7 @@ def test_refused_save_is_told_with_the_words_of_the_exchange(monkeypatch, form, 
         result.note
     )
     assert page.visited == [pub.MANAGE_URL]  # сверился с кабинетом
-    assert page.listeners == []  # слушатель ответа снят
+    assert page.listeners == {"request": [], "response": []}  # слушатели сняты
     words = " | ".join(record.getMessage() for record in caplog.records)
     assert "подписи: Не более <n> знаков" in words and "12345678" not in words  # журнал публичный
 
@@ -409,6 +425,7 @@ def test_kwork_found_in_the_seller_cabinet_counts_as_placed(monkeypatch, form):
     """Биржа не написала «создан» понятными словами, а в кабинете услуга уже стоит — поставлен,
     и спрашивать человека не о чем."""
     monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "ANSWER_GRACE_SEC", 0)  # ответ без подписей — сразу к кабинету
     page = AfterPage(answer=Answer(), captions="", on_exchange=True)
     monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
     monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
@@ -426,3 +443,87 @@ def test_no_answer_at_all_is_waited_for_and_then_the_cabinet_is_checked(monkeypa
     result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
     assert result.unconfirmed and result.note == "ответа на сохранение не было"
     assert page.paused >= 2 and page.visited == [pub.MANAGE_URL]
+    assert page.event_clicks == 0  # запрос ушёл — второго нажатия быть не должно
+
+
+def test_done_that_did_not_reach_the_page_is_pressed_again_by_event(monkeypatch, form):
+    """Клик по «Готово» не дошёл — ни запроса, ни подписей: нажать событием, ответ читается как обычно."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "DONE_AGAIN_SEC", 0)
+    page = AfterPage(answer=Answer(), silent=True)
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert page.event_clicks == 1 and result.unconfirmed
+    assert result.note.startswith("HTTP 200") and "Заполните описание" in result.text
+
+
+def test_a_save_that_was_sent_is_never_pressed_again(monkeypatch, form):
+    """Запрос ушёл, ответа долго нет — второго нажатия быть не должно: второй запрос создал бы
+    кворк дважды."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "DONE_AGAIN_SEC", 0)
+    page = AfterPage(answer=Answer(), late=6)
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), page, None))
+    monkeypatch.setattr(pub, "_fill_form", lambda *args, **kwargs: False)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert page.event_clicks == 0 and page.paused >= 6 and result.note.startswith("HTTP 200")
+
+
+class StepPage:
+    """Форма на шаге «Продолжить»: щелчок по кнопке до страницы не доходит, событие — переводит
+    на шаг дальше (event_works=False — и событие не помогает)."""
+
+    def __init__(self, *, event_works: bool = True) -> None:
+        self.event_works = event_works
+        self.step, self.event_clicks = "1", 0
+
+    def locator(self, selector: str):
+        return StepBox(self, selector)
+
+    def evaluate(self, js: str, arg=None):
+        return self.step
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+
+class StepBox:
+    def __init__(self, page: StepPage, selector: str) -> None:
+        self.page, self.selector = page, selector
+
+    @property
+    def first(self):
+        return self
+
+    def filter(self, has_text=None):
+        return self
+
+    def count(self) -> int:
+        return 1
+
+    def click(self, timeout=None) -> None:
+        pass  # не дошёл
+
+    def evaluate(self, js: str, arg=None) -> None:
+        assert js == pub.CLICK_ELEMENT_JS
+        self.page.event_clicks += 1
+        if self.page.event_works:
+            self.page.step = "2"
+
+
+def test_next_step_that_did_not_reach_the_page_is_pressed_again_by_event(monkeypatch):
+    monkeypatch.setattr(pub, "STEP_AGAIN_SEC", 0)
+    page = StepPage()
+    pub._click_next(page)
+    assert page.event_clicks == 1
+
+
+def test_next_step_that_never_works_is_a_form_problem(monkeypatch):
+    monkeypatch.setattr(pub, "STEP_AGAIN_SEC", 0)
+    monkeypatch.setattr(pub, "STEP_TIMEOUT_MS", 200)
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    page = StepPage(event_works=False)
+    with pytest.raises(pub.FormProblem, match="Kwork не принял шаг формы"):
+        pub._click_next(page)
+    assert page.event_clicks == 1

@@ -67,6 +67,13 @@ SAVE_WATCH = "save_kwork"  # запрос, которым форма отдаё�
 FOOTER_ERROR = ".kwork-save-step__footer-error-wrapper:visible"  # общая ошибка — рядом с «Готово»
 BUTTON_WORDS = frozenset({"Готово", "Сохранение", "Продолжить", "Далее"})
 CABINET_DATA_SEC = 20  # сколько ждать список услуг в кабинете продавца
+# Клик по кнопке может не дойти до страницы (сервер, 27.12.2026: не открывались списки и окна).
+# «Продолжить»: шаг не сменился — нажать ещё раз событием. «Готово»: событием — только если запрос
+# сохранения вообще не ушёл; ушёл — ждать ответа, второй запрос мог бы создать кворк дважды.
+CLICK_ELEMENT_JS = "element => element.click()"
+STEP_AGAIN_SEC = 12
+DONE_AGAIN_SEC = 10
+ANSWER_GRACE_SEC = 4  # после ответа биржи без подписей — столько времени показать результат на странице
 # Ожидание одного действия на форме. 25 декабря 2026 первый настоящий заход с сервера оборвался на
 # «Форма заполнялась с ошибкой: TimeoutError», и одиннадцать кворков владельца остались ждать: с
 # сервера за пределами России Kwork отвечает медленнее, чем с домашнего компьютера, где форма
@@ -371,12 +378,21 @@ def _click_next(page) -> None:
             "На форме нет кнопки «Продолжить» — страница изменилась.", _screenshot(page, "kwork-new")
         )
     before = page.evaluate(ACTIVE_STEP_JS)
+    pressed = time.monotonic()
     button.first.click(timeout=ACTION_TIMEOUT_MS)
-    deadline = time.monotonic() + STEP_TIMEOUT_MS / 1000
+    deadline = pressed + STEP_TIMEOUT_MS / 1000
+    again = False
     while time.monotonic() < deadline:
         page.wait_for_timeout(1_500)
         if page.evaluate(ACTIVE_STEP_JS) != before:
             return
+        if not again and time.monotonic() - pressed >= STEP_AGAIN_SEC:
+            again = True  # шаг стоит на месте — клик, похоже, не дошёл до страницы
+            log.warning("форма кворка: после «Продолжить» шаг не сменился — нажимаю событием")
+            try:
+                button.first.evaluate(CLICK_ELEMENT_JS)
+            except Exception:  # noqa: BLE001 — страница перестроилась: дальше скажут подписи
+                pass
     problems = _form_errors(page)
     raise FormProblem(
         "Kwork не принял шаг формы" + (f": {problems}" if problems else "") + ".",
@@ -582,7 +598,6 @@ OPTION_NAME = 'input[placeholder="Введите название опции"]'
 OPTION_HINT = 'input[placeholder="Введите подсказку для покупателя"]'
 OPTION_SAVE = "button.kw-button--green"
 OPEN_MODAL_MS = 10_000  # сколько ждать окно опции после клика, прежде чем открыть его событием
-CLICK_ELEMENT_JS = "element => element.click()"
 BUNDLE_KEY = {"standard": "Standard", "medium": "Medium", "premium": "Premium"}
 
 CHECKED_JS = "(selector) => document.querySelector(selector)?.checked ?? null"
@@ -937,22 +952,45 @@ def _complete_form(
             False, "На форме нет кнопки «Готово» — страница изменилась.", _shot_at(page, "kwork-form", None)
         )
     answers: list = []
+    answered_at: list[float] = []
+    asked: list = []
+
+    def _asked(request) -> None:
+        if SAVE_WATCH in request.url:
+            asked.append(request)
 
     def _answered(response) -> None:
         if SAVE_WATCH in response.url:
             answers.append(response)
+            answered_at.append(time.monotonic())
 
+    page.on("request", _asked)
     page.on("response", _answered)
     done.first.click(timeout=ACTION_TIMEOUT_MS)
-    deadline = time.monotonic() + DONE_TIMEOUT_MS / 1000
+    pressed = time.monotonic()
+    deadline = pressed + DONE_TIMEOUT_MS / 1000
+    again = False
     while time.monotonic() < deadline:
         page.wait_for_timeout(1_500)
         if _kwork_created(page):
             break
+        if not asked and not again and time.monotonic() - pressed >= DONE_AGAIN_SEC:
+            # ни запроса, ни ухода со страницы — клик не дошёл; запрос ушёл бы сразу
+            again = True
+            log.warning("форма кворка: после «Готово» запроса сохранения не было — нажимаю событием")
+            try:
+                done.first.evaluate(CLICK_ELEMENT_JS)
+            except Exception:  # noqa: BLE001 — страница перестроилась: дальше решит кабинет
+                pass
+            continue
         # Ждём ответа на сохранение, а не первой подписи: со страницы после клика уходить нельзя,
-        # пока запрос в пути, — он оборвётся. Ответ пришёл с подписью — читаем, что написано.
-        if answers and (_form_errors(page) or _footer_error(page)):
+        # пока запрос в пути, — он оборвётся. Ответ пришёл с подписью — читаем, что написано; без
+        # подписей — даём странице время показать результат и идём сверяться с кабинетом.
+        if answers and (
+            _form_errors(page) or _footer_error(page) or time.monotonic() - answered_at[0] >= ANSWER_GRACE_SEC
+        ):
             break
+    page.remove_listener("request", _asked)
     page.remove_listener("response", _answered)
     sessions.remember(context, page, "kwork", chat_id, source)
     if _kwork_created(page):  # дальше страница уйдёт в кабинет — сверять можно только до этого
