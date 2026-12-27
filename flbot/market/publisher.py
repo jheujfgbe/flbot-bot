@@ -257,6 +257,11 @@ class FormStep(Exception):
         self.screenshot = screenshot
 
 
+class PackagesRefused(FormStep):
+    """Kwork уже после «Готово» отказал самим пакетам: этой рубрике они не положены. Кворка нет
+    (кабинет сверен) — второй заход ставит его одним пакетом, как и при любом отказе пакетов."""
+
+
 def _step(page, name: str, action, /, *args):
     """Один шаг формы — с именем: что именно не дождалось, видно в сообщении и в журнале."""
     started = time.monotonic()
@@ -329,7 +334,13 @@ def _json_note(body: str) -> str:
         return ""
     if data.get("success"):
         return "; success: true"
-    said: list[str] = [f"success: {data['success']}"] if "success" in data else []
+    said = [f"success: {data['success']}"] if "success" in data else []
+    return "; " + " | ".join(dict.fromkeys(said + _json_errors(data)))[:500]
+
+
+def _json_errors(data: dict) -> list[str]:
+    """Слова об ошибке из обычных ключей ответа биржи — без идентификаторов, без повторов."""
+    said: list[str] = []
 
     def walk(value) -> None:
         if isinstance(value, dict):
@@ -344,7 +355,28 @@ def _json_note(body: str) -> str:
     for key in ("errors", "error", "message", "error_text", "msg"):
         if key in data:
             walk(data[key])
-    return "; " + " | ".join(dict.fromkeys(said))[:500]
+    return list(dict.fromkeys(said))
+
+
+PACKAGES_REFUSED = re.compile(r"пакет\w*\s+недоступн", re.I)
+
+
+def _refused_packages(answers) -> str:
+    """Kwork после «Готово» отказал из-за самих пакетов: «Пакеты недоступны для выбранной рубрики и
+    классификаций» — сколько ни заполняй, ответ тот же, а одним пакетом кворк проходит. Слова биржи
+    или пусто (биржа такого не говорила)."""
+    for answer in reversed(answers[-2:]):
+        try:
+            if "json" not in (answer.headers.get("content-type") or "").lower():
+                continue
+            data = json.loads(answer.text()[:6000])
+        except Exception:  # noqa: BLE001 — тело могло не дойти
+            continue
+        if isinstance(data, dict) and not data.get("success"):
+            for line in _json_errors(data):
+                if PACKAGES_REFUSED.search(line):
+                    return line
+    return ""
 
 
 def _placed_in_cabinet(page, title: str):
@@ -891,6 +923,7 @@ def run_kwork_page(
         finally:
             artist.close()
         first = ""  # на каком шаге остановился первый заход — скажем, если и второй не выйдет
+        why = ONE_PACKAGE_NOTE  # чем объяснить владельцу один пакет вместо трёх
         for packages in (True, False):
             with ExitStack() as stack:  # неудачный заход закрывает свою страницу, второй — с новой
                 failure, source, context, page, shot = _open_form(stack, playwright, sessions, chat_id)
@@ -902,7 +935,7 @@ def run_kwork_page(
                     )
                     if not first:
                         return done
-                    return replace(done, text=done.text + ONE_PACKAGE_NOTE.format(step=first))
+                    return replace(done, text=done.text + why.format(step=first))
                 except FormProblem as exc:
                     shot = exc.screenshot or _shot_at(page, "kwork-new", None)
                     return PublishResult(False, exc.args[0], shot)
@@ -916,6 +949,8 @@ def run_kwork_page(
                             stuck.screenshot or shot,
                         )
                     first = stuck.step
+                    if isinstance(stuck, PackagesRefused):
+                        why = RUBRIC_ONE_PACKAGE
                     log.warning(
                         "форма кворка: с тремя пакетами не дождались (шаг «%s») — захожу заново, одним "
                         "пакетом: %s",
@@ -936,6 +971,7 @@ ONE_PACKAGE_NOTE = (
     " Ставлю одним пакетом: тремя не вышло — на шаге «{step}» Kwork пакеты не принял или не дождался "
     "их. Пакеты можно добавить потом в кабинете Kwork."
 )
+RUBRIC_ONE_PACKAGE = " Ставлю одним пакетом: Kwork пишет, что для этой рубрики пакеты недоступны."
 SLOW_FORM = (
     "Форма не заполнилась: Kwork отвечает медленно. Первый заход остановился на шаге «{first}», "
     "второй, одним пакетом, — на шаге «{second}» ({error}). Нажми ещё раз через несколько минут — или "
@@ -1049,6 +1085,13 @@ def _complete_form(
     if placed is not None:
         log.info("кворк нашёлся в кабинете продавца (группа «%s») — считаю поставленным", placed.group)
         return PublishResult(True, "✅ Кворк поставлен: теперь он проходит модерацию Kwork.")
+    refused = _refused_packages(answers) if packed else ""
+    if refused:
+        # Пакеты отклонила уже биржа, после «Готово»: сколько ни заполняй — ответ тот же, а одним
+        # пакетом кворк проходит. Кворка нет (кабинет сверен) — вторым заходом он встанет одним.
+        raise PackagesRefused(
+            PACKAGES_STEP, FormProblem(f"Kwork ответил на сохранение: {refused}", shot), shot
+        )
     text = (
         "Kwork не подтвердил создание кворка — и я ничего не отметил как поставленное. "
         "Заполненное сохранено в «Черновиках»: загляни в «Мои кворки» на Kwork."

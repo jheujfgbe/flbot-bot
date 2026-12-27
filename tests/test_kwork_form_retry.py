@@ -448,6 +448,50 @@ def test_kwork_found_in_the_seller_cabinet_counts_as_placed(monkeypatch, form):
     assert result.ok and result.text.startswith("✅ Кворк поставлен") and page.visited == [pub.MANAGE_URL]
 
 
+def test_packages_the_exchange_refuses_for_this_rubric_lead_to_one_package(monkeypatch, caplog):
+    """27.12.2026, сервер: форму с тремя пакетами Kwork заполнить дал, а на «Готово» ответил
+    «Пакеты недоступны для выбранной рубрики и классификаций» — и второй кворк владельца остался
+    ждать, хотя одним пакетом прошёл бы. Такой ответ — второй заход одним пакетом; другой отказ
+    после «Готово» (не про пакеты) вопросом остаётся за человеком, без второго захода."""
+    caplog.set_level(logging.INFO, logger="flbot.market.publisher")
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "ANSWER_GRACE_SEC", 0)
+    refused = Answer(body='{"error":"Пакеты недоступны для выбранной рубрики и классификаций"}')
+    first = AfterPage(answer=refused, captions="")
+    pages = iter([first, Page()])  # вторым заходом Kwork закрывает форму — кворк создан
+    packed: list[bool] = []
+
+    def fill_form(page, draft, cover, packages=True):
+        packed.append(packages)
+        return packages
+
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), next(pages), None))
+    monkeypatch.setattr(pub, "_fill_form", fill_form)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.ok and result.text.startswith("✅ Кворк поставлен")
+    assert "одним пакетом" in result.text and "для этой рубрики пакеты недоступны" in result.text
+    assert "можно добавить потом" not in result.text  # этой рубрике пакеты не положены
+    assert packed == [True, False] and first.visited == [pub.MANAGE_URL]  # кворка в кабинете нет
+    words = " | ".join(record.getMessage() for record in caplog.records)
+    assert "захожу заново, одним пакетом: Kwork ответил на сохранение: Пакеты недоступны" in words
+
+    other = AfterPage(answer=Answer(), captions="Заполните описание")  # отказ не про пакеты
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), other, None))
+    packed.clear()
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.unconfirmed and not result.ok and "Заполните описание" in result.text
+    assert packed == [True]  # второго захода нет
+
+
+def test_only_the_words_about_packages_count_as_the_refusal_of_packages():
+    assert pub._refused_packages([Answer()]) == ""  # «Заполните описание» — не про пакеты
+    assert pub._refused_packages([Answer(body='{"success":true}')]) == ""
+    blocked = Answer(kind="text/html", body="<html><body>Пакеты недоступны</body></html>")
+    assert pub._refused_packages([blocked]) == ""  # страница, а не ответ биржи
+    assert pub._refused_packages([]) == ""
+    assert pub._refused_packages([Answer(body="{broken")]) == ""
+
+
 def test_no_answer_at_all_is_waited_for_and_then_the_cabinet_is_checked(monkeypatch, form):
     """Ответа на «Готово» нет совсем — ждём до срока, затем кабинет; вопрос остаётся человеком."""
     monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)

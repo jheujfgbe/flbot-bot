@@ -309,14 +309,18 @@ async def test_kwork_that_is_already_on_the_exchange_is_not_placed_twice(tmp_pat
 async def test_a_question_whose_cause_is_fixed_is_lifted_by_the_bot_itself(tmp_path, monkeypatch):
     """27.12.2026: кворк не встал из-за «1 Telegram-бот» в поле объёма — биржа требует русский текст.
     Причина поправлена в этой версии: вопрос «получилось?» с такой подписью бот снимает сам и
-    пробует снова; вопрос с иной подписью по-прежнему ждёт человека."""
+    пробует снова; вопрос с иной подписью по-прежнему ждёт человека. То же с отказом пакетов
+    рубрики — такой кворк теперь ставится вторым заходом одним пакетом."""
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     ids = list(await three_waiting(db))
-    caption = "Не менее 35% текста должно быть написано на русском языке"
     question = f"{bot_module.UNCONFIRMED_KV}:1"
-    await db.kv_set(question, {"kind": "kwork", "id": ids[0], "after": f"… {caption}"})
-    await app.restore_market_questions()
-    assert app._market_unconfirmed == {} and await db.kv_get(question) is None
+    for caption in (
+        "Не менее 35% текста должно быть написано на русском языке",
+        "Пакеты недоступны для выбранной рубрики и классификаций",
+    ):
+        await db.kv_set(question, {"kind": "kwork", "id": ids[0], "after": f"… {caption}"})
+        await app.restore_market_questions()
+        assert app._market_unconfirmed == {} and await db.kv_get(question) is None
     other = {"kind": "kwork", "id": ids[0], "after": "Загрузите обложку", "asked": time.time()}
     await db.kv_set(question, other)
     await app.restore_market_questions()
@@ -362,10 +366,16 @@ async def test_retries_are_not_kept_waiting_after_a_fix_of_publishing(tmp_path, 
         await db.kv_set(
             f"{bot_module.AUTOPUB_KV}:{kind}:1", {"at": time.time() + 7200, "tries": 2, "retry": True}
         )
+    # вопрос «получилось?», заданный до правки (страница об ошибке молчала), снимается тоже:
+    # его причиной могло быть то самое, что поправлено, — очередь пробует снова
+    asked = f"{bot_module.UNCONFIRMED_KV}:1"
+    await db.kv_set(asked, {"kind": "kwork", "id": ids[0], "after": "Кворк создан", "asked": 1.0})
+    app._market_unconfirmed[1] = ("kwork", ids[0], "Кворк создан")
     app.config.auto.auto_kworks = True
     await app.restore_state()
     assert await note_of(db) is None and await note_of(db, "sample") is None
     assert await db.kv_get(bot_module.PUBLISH_FIX_KV) == bot_module.PUBLISH_FIX
+    assert await db.kv_get(asked) is None and 1 not in app._market_unconfirmed
     await app.autopublish_round()
     assert calls == list(TITLES)  # повтора не ждали — поставил сразу
     stored = await db.kv_get("kwork_drafts:1", {})
