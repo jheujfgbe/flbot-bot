@@ -459,6 +459,7 @@ AUTOPUB_FIRST_SEC = 90  # после запуска первый круг — н
 AUTOPUB_GAP_SEC = 120  # пауза между кругами: новое придуманное замечается через пару минут
 AUTOPUB_DELAYS = (600, 1800, 3600)  # секунды до повтора после первой, второй и третьей неудачи
 AUTOPUB_REPEAT_SEC = 3 * 3600  # дальше — раз в три часа, пока не выйдет или человек не выключит
+PUBLISH_GAP = (20, 40)  # секунд между соседними кворками (примерами) очереди: не подряд же
 KWORKS_AUTO_PUBLISHING = (
     "🤖 Ставлю на Kwork сам, по очереди: {count}. На каждый — пара минут, снимки и результат "
     "приходят сюда."
@@ -6134,6 +6135,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 placed += 1
                 on_exchange.append(made)
                 await self.say(chat_id, esc(result.text) + label)
+                await asyncio.sleep(random.uniform(*PUBLISH_GAP))  # перед следующим — как человек
             unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == KW.key
             # Не поставленные — и тот, на котором остановился, — остаются ждать; близнецы не в счёт:
             # они не поставятся и в следующий раз.
@@ -6221,6 +6223,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                     await self.market_save(PF, chat_id, items)
                 placed += 1
                 await self.say(chat_id, esc(result.text) + label)
+                await asyncio.sleep(random.uniform(*PUBLISH_GAP))  # перед следующим — как человек
             unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == PF.key
             short = stopped and not unconfirmed and previous == failure  # о сбое уже сказали одной строкой
             if stopped and unconfirmed:

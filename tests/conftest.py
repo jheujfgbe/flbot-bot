@@ -32,6 +32,14 @@ def connects_unread(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_publish_gap(monkeypatch):
+    """Между кворками и примерами очереди бот держит паузу в десятки секунд — в проверках очередь
+    идёт без пауз: сама пауза — просто sleep, проверять в тесте нечего."""
+
+    monkeypatch.setattr(bot_module, "PUBLISH_GAP", (0, 0))
+
+
+@pytest.fixture(autouse=True)
 def cabinet_unread(monkeypatch):
     """Перед постановкой кворков бот сверяется с кабинетом продавца на Kwork — в проверках настоящий
     браузер не нужен: сверки «нет». Тест, которому она нужна, подменяет её своей

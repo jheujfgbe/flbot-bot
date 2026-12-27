@@ -785,7 +785,12 @@ def _fill_form(page, draft, cover: Path, packages: bool = True) -> bool:
     _step(page, "объём, цена и срок", _fill_price, draft)
     if not packages:
         return False
-    return _step(page, PACKAGES_STEP, _fill_packages, draft)
+    try:
+        return _step(page, PACKAGES_STEP, _fill_packages, draft)
+    except FormProblem as refused:
+        # Пакеты биржа не приняла (забраковала опцию, сроки не сошлись) — кворк на бирже важнее трёх
+        # пакетов: второй заход поставит его одним пакетом и скажет об этом, а не оставит ждать.
+        raise FormStep(PACKAGES_STEP, refused, refused.screenshot) from refused
 
 
 def _open_form(stack: ExitStack, playwright, sessions: Sessions, chat_id: int) -> tuple:
@@ -928,8 +933,8 @@ def run_kwork_page(
 
 
 ONE_PACKAGE_NOTE = (
-    " Ставлю одним пакетом: тремя не вышло — Kwork не дождался ответа на шаге «{step}». Пакеты можно "
-    "добавить потом в кабинете Kwork."
+    " Ставлю одним пакетом: тремя не вышло — на шаге «{step}» Kwork пакеты не принял или не дождался "
+    "их. Пакеты можно добавить потом в кабинете Kwork."
 )
 SLOW_FORM = (
     "Форма не заполнилась: Kwork отвечает медленно. Первый заход остановился на шаге «{first}», "

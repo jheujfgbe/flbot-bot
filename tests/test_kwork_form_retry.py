@@ -15,6 +15,7 @@ from flbot.market.drafts import KworkDraft
 
 HOW = {"n": 0}
 NO_SESSIONS = SimpleNamespace(remember=lambda *args: None)  # файл сессии в тесте не нужен
+REAL_FILL_FORM = pub._fill_form  # до заглушек: тест про отказ пакетов гоняет настоящую форму
 
 
 class Page:
@@ -112,6 +113,20 @@ def test_review_form_falls_back_to_one_package_too(form):
     assert result.needs_confirm and not result.ok
     assert "снимки в чате." in result.text and "одним пакетом" in result.text
     assert form.calls == [(True,), (False,)]
+
+
+def test_packages_refused_by_the_exchange_still_place_the_kwork_as_one_package(monkeypatch, form):
+    """Биржа забраковала пакеты (опцию, сроки) — раньше кворк так и оставался ждать: теперь второй
+    заход ставит его одним пакетом и говорит об этом: кворк на бирже важнее трёх пакетов."""
+    monkeypatch.setattr(pub, "_fill_form", REAL_FILL_FORM)  # fixture подменил её своей заглушкой
+
+    def refused(page, draft):
+        raise pub.FormProblem("Kwork не принял опцию пакетов «Инструкция»: опечатка.")
+
+    monkeypatch.setattr(pub, "_fill_packages", refused)
+    result = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Бот для консультаций"), submit=True)
+    assert result.ok and "одним пакетом" in result.text and "Kwork пакеты не принял" in result.text
+    assert "«три пакета»" in result.text and form.opened == [1, 2]
 
 
 def test_when_both_attempts_time_out_the_message_names_both_steps(monkeypatch, form):
