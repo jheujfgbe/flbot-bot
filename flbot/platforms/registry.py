@@ -98,7 +98,7 @@ class PlatformStatus:
             return f"· {title}: {self.missing}"
         if self.retry_at is not None and self.retry_at > now:
             wait = self.retry_at - now
-            minutes = max(1, int(wait.total_seconds() // 60))
+            minutes = max(1, math.ceil(wait.total_seconds() / 60))  # 4 мин 59 с — это «через 5 мин»
             if self.refused:
                 return (
                     f"· {title}: биржа сейчас не отдаёт заказы (HTTP {self.refused}) — "

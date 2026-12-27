@@ -17,7 +17,7 @@ from pathlib import Path
 
 from flbot.market import art
 from flbot.market.publisher import FormProblem, PublishResult
-from flbot.market.samples import TITLE_MAX, SampleWork
+from flbot.market.samples import TITLE_MAX, SampleWork, native_rubric
 from flbot.platforms.browser import AUTH_LOST, HOWTO, SCREENSHOTS, SessionError, Sessions, _screenshot
 
 log = logging.getLogger(__name__)
@@ -181,8 +181,10 @@ def _pick(page, index: int, wanted: str, name: str) -> str:
     """Выбрать в списке (родительская рубрика — 0, подрубрика — 1) вариант с таким названием —
     и проверить, что выбор встал в поле.
 
-    В своём списке варианта нет — заглянем и в остальные: вдруг биржа поменяла порядок списков.
-    Нет нигде — сказано, что за варианты были, а не только «биржа переименовала рубрики»."""
+    В своём списке варианта нет — заглянем и в остальные: вдруг биржа поменяла порядок списков
+    (27.12.2026 с сервера название рубрики нашлось в списке подрубрик — пример был придуман до
+    списка рубрик). Нет нигде — сказано, что за варианты были, а не только «биржа переименовала
+    рубрики»."""
     count = page.locator(SELECTS_JS).count()
     if count <= index:
         raise FormProblem(
@@ -196,12 +198,7 @@ def _pick(page, index: int, wanted: str, name: str) -> str:
         if choice is None:
             continue
         if number != index:
-            log.warning(
-                "рубрика «%s» нашлась в списке №%d, а не №%d — биржа поменяла порядок списков",
-                wanted,
-                number,
-                index,
-            )
+            log.warning("рубрика «%s» нашлась в списке №%d, а не №%d", wanted, number, index)
         if not _choose(page, number, choice, wanted):
             raise FormProblem(
                 f"Рубрика «{wanted}» в списке не выбирается — Kwork отвечает медленно. Попробую ещё раз.",
@@ -258,6 +255,7 @@ def _upload(page, path: Path) -> None:
 
 def _fill_modal(page, work: SampleWork, images: list[Path]) -> None:
     """Всё окно до кнопки «Сохранить»: название, рубрика, поле подрубрики, картинки."""
+    work = native_rubric(work)  # придуманный до рубрик пример встаёт в родную подрубрику
     if not page.locator(TITLE_FIELD).count():
         raise FormProblem(
             "Окно «Загрузить работу» на Kwork не открылось — страница изменилась.",

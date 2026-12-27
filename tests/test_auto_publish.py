@@ -219,6 +219,31 @@ async def test_auto_publish_waits_for_the_person_when_kwork_did_not_confirm(tmp_
     await db.close()
 
 
+async def test_a_question_whose_cause_is_already_fixed_does_not_hold_the_queue(tmp_path, monkeypatch):
+    """27.12.2026: «Готово» нажат, биржа не подтвердила — и вопрос «получилось?» держал очередь
+    кворков до самого перезапуска, хотя подпись на странице была из тех, что работающая версия уже
+    поправила. Такая подпись — не вопрос, а сбой: сказано, и повтор придёт сам по расписанию."""
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    await three_waiting(db)
+    calls: list[str] = []
+    fixed = PublishResult(
+        False,
+        "Kwork не подтвердил создание кворка",
+        unconfirmed=True,
+        after_text="… Бизнес и жизнь Пакеты недоступны для выбранной рубрики и классификаций …",
+    )
+    monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: fixed}, calls))
+    app.config.auto.auto_kworks = True
+    await app.autopublish_round()
+    said = "".join(app.bot.sent)
+    assert calls == [TITLES[0]] and "получилось?" not in said and "Kwork не подтвердил" in said
+    assert await db.kv_get(f"{bot_module.UNCONFIRMED_KV}:1") is None  # вопроса нет — очередь свободна
+    assert 1 not in app._market_unconfirmed
+    note = await note_of(db)
+    assert note["retry"] and note["tries"] == 1 and "Попробую ещё раз сам" in said
+    await db.close()
+
+
 async def test_twins_left_alone_do_not_wake_the_form_every_round(tmp_path, monkeypatch):
     app, db, _engine = await market_app(tmp_path, monkeypatch)
     await waiting_kworks(db, SIBLINGS)

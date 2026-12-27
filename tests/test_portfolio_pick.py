@@ -6,12 +6,16 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from flbot.market import portfolio as pf
 from flbot.market.publisher import FormProblem
+from flbot.market.samples import SampleWork, Screen, native_rubric
 
 DEV = "Разработка и IT"
+Screens = (Screen(kind="bot", heading="Бот записи", items=("Клиент: привет",) * 5),)
 DESIGN = {"id": "vs-1__option-0", "text": "Дизайн"}
 DEV_OPTION = {"id": "vs-1__option-1", "text": DEV}
 TEXTS = {"id": "vs-1__option-2", "text": "Тексты и переводы"}
@@ -198,3 +202,54 @@ def test_missing_list_is_a_changed_page():
     page = Page()
     with pytest.raises(FormProblem, match="страница изменилась"):
         pf._pick(page, 5, DEV, "Подрубрика")
+
+
+def test_a_sample_whose_rubric_is_not_on_the_exchange_goes_to_the_native_one():
+    """27.12.2026, сервер: четвёртый пример владельца нёс подрубрику «Веб-приложения» — такой на
+    Kwork нет, и пример не ставился; первый нёс название самой рубрики вместо подрубрики. Такой
+    пример встаёт в родную подрубрику своей рубрики; годная рубрика не трогается."""
+    home = native_rubric(
+        SampleWork(title="Пример: бот записи", category=DEV, section="Веб-приложения", screens=Screens)
+    )
+    assert (home.category, home.section, home.attribute) == (DEV, "Создание сайта", "Новый сайт")
+    assert home.title == "Пример: бот записи" and home.screens == Screens  # сам пример — как был
+    wrong = native_rubric(SampleWork(category=DEV, section=DEV))
+    assert (wrong.section, wrong.attribute) == ("Создание сайта", "Новый сайт")
+    design = native_rubric(SampleWork(category="Дизайн", section="Логотипы"))
+    assert (design.section, design.attribute) == ("Презентации и инфографика", "Презентации")
+    nowhere = native_rubric(SampleWork(category="Музыка", section="Бит"))
+    assert (nowhere.category, nowhere.section) == (DEV, "Создание сайта")
+    good = SampleWork(category=DEV, section="Верстка", attribute="Верстка по макету")
+    assert native_rubric(good) == good
+
+
+def test_the_modal_is_filled_with_the_native_rubric(monkeypatch):
+    picked: list[tuple[int, str]] = []
+    monkeypatch.setattr(pf, "_pick", lambda page, index, wanted, name: picked.append((index, wanted)))
+    monkeypatch.setattr(pf, "_fill_attributes", lambda page, wanted: picked.append((-1, wanted)))
+    page = SimpleNamespace(
+        keyboard=SimpleNamespace(press=lambda *_: None, type=lambda *_args, **_kw: None),
+        wait_for_timeout=lambda ms: None,
+    )
+
+    class Box:
+        def __init__(self, count: int) -> None:
+            self.number = count
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return self.number
+
+        def click(self, timeout=None) -> None:
+            pass
+
+        def get_attribute(self, name: str) -> str:
+            return "kw-button--green"
+
+    page.locator = lambda selector: Box(1 if selector in (pf.TITLE_FIELD, pf.SAVE_BUTTON) else 0)
+    monkeypatch.setattr(pf, "_errors", lambda page: "")
+    pf._fill_modal(page, SampleWork(title="Пример: бот", category=DEV, section="Веб-приложения"), [])
+    assert picked == [(0, DEV), (1, "Создание сайта"), (-1, "Новый сайт")]

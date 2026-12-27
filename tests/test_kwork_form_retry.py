@@ -77,6 +77,7 @@ class Browser:
 def form(monkeypatch):
     """Форма открывается столько раз, сколько сказано; шаги — заглушки, которые знает тест."""
     HOW["n"] = 0
+    pub._rubrics_without_packages.clear()
     calls: list[tuple[bool]] = []
     opened: list[int] = []
     monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: Browser())
@@ -490,6 +491,45 @@ def test_only_the_words_about_packages_count_as_the_refusal_of_packages():
     assert pub._refused_packages([blocked]) == ""  # страница, а не ответ биржи
     assert pub._refused_packages([]) == ""
     assert pub._refused_packages([Answer(body="{broken")]) == ""
+
+
+def test_a_rubric_the_exchange_refused_packages_to_is_not_offered_them_again(monkeypatch, form):
+    """27.12.2026, сервер: рубрике «Скрипты» биржа пакеты запретила уже после «Готово». Следующий
+    кворк той же рубрики не должен снова терять минуту и черновик на три пакета — он идёт сразу
+    одним. Рубрика опознана по подрубрике и характеристикам; не опознана — пакеты предлагаются как
+    прежде, решает биржа."""
+    monkeypatch.setattr(pub, "_screenshot", lambda page, name: None)
+    monkeypatch.setattr(pub, "ANSWER_GRACE_SEC", 0)
+    monkeypatch.setattr(pub, "_fill_form", REAL_FILL_FORM)  # решение принимает настоящая форма
+
+    class RubricPage(Page):
+        """Страница с подрубрикой 41 и отмеченной характеристикой a1 — после «Готово» кворк создан."""
+
+        def evaluate(self, js, arg=None):
+            return "41|a1" if js == pub.RUBRIC_JS else ""
+
+    class RefusedPage(AfterPage):
+        def evaluate(self, js, arg=None):
+            return "41|a1" if js == pub.RUBRIC_JS else super().evaluate(js, arg)
+
+    refused = Answer(body='{"error":"Пакеты недоступны для выбранной рубрики и классификаций"}')
+    pages = iter([RefusedPage(answer=refused, captions=""), RubricPage(), RubricPage()])
+    monkeypatch.setattr(pub, "_open_form", lambda *args: ("", "state", object(), next(pages), None))
+    offered: list[int] = []
+
+    def packages(page, draft):  # три пакета заполняются всегда — отказ приходит лишь на «Готово»
+        offered.append(1)
+        return True
+
+    monkeypatch.setattr(pub, "_fill_packages", packages)
+    first = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Скрипт учёта"), submit=True)
+    assert first.ok and "для этой рубрики пакеты недоступны" in first.text
+    assert offered == [1] and pub._rubrics_without_packages == {"41|a1"}
+
+    second = pub.run_kwork_page(NO_SESSIONS, 1, KworkDraft(title="Скрипт отчёта"), submit=True)
+    assert second.ok and second.text.startswith("✅ Кворк поставлен")
+    assert offered == [1]  # второй кворк той же рубрики — без захода с тремя пакетами, сразу одним
+    assert next(pages, None) is None  # второй кворк обошёлся одним заходом
 
 
 def test_no_answer_at_all_is_waited_for_and_then_the_cabinet_is_checked(monkeypatch, form):

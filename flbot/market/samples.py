@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 
 from flbot.engine.chain import Chain
 from flbot.engine.proposal import extract_json
@@ -47,6 +47,12 @@ PF_TREE = {
         ),
         "ИИ-тексты": ("ИИ-генерация статей", "ИИ-обработка текстов"),
     },
+}
+# Родная подрубрика каждой рубрики: сюда встаёт пример, чьей подрубрики на бирже нет.
+PF_HOME = {
+    "Разработка и IT": ("Создание сайта", "Новый сайт"),
+    "Дизайн": ("Презентации и инфографика", "Презентации"),
+    "Тексты и переводы": ("Тексты и наполнение сайта", "Статьи"),
 }
 NEED = {  # что обязательно в кадре каждого вида: (поле, минимум, максимум)
     "bot": (("items", 5, 7),),
@@ -218,6 +224,20 @@ class SampleWork:
 
 
 _NAMES = {item.name for item in fields(SampleWork)}
+
+
+def native_rubric(work: SampleWork) -> SampleWork:
+    """Рубрика, которая точно есть на бирже.
+
+    Примеры, придуманные до списка рубрик, несут подрубрику, которой на Kwork нет («Веб-приложения»),
+    или название самой рубрики вместо подрубрики: 27 декабря 2026 из-за этого четвёртый пример
+    владельца не ставился, а первый встал в первую попавшуюся. Такой пример встаёт в родную подрубрику
+    своей рубрики — с первым значением её поля."""
+    category = work.category if work.category in PF_TREE else "Разработка и IT"
+    if work.section in PF_TREE[category]:
+        return replace(work, category=category)
+    section, attribute = PF_HOME[category]
+    return replace(work, category=category, section=section, attribute=attribute)
 
 
 def from_answer(data: dict) -> SampleWork:

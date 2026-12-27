@@ -375,7 +375,16 @@ UNCONFIRMED_EXPIRE_SEC = 24 * 3600  # без ответа столько — «�
 # пакеты, которые рубрике не положены (publisher ставит таким кворк вторым заходом одним пакетом).
 FIXED_CAPTIONS = ("не менее 35% текста", "пакеты недоступны")
 PUBLISH_FIX_KV = "publish_fix"  # метка последней правки постановки: после неё повторы не ждут
-PUBLISH_FIX = "2026-12-27 пакеты рубрики"
+PUBLISH_FIX = "2026-12-27 родная рубрика примера"
+
+
+def _cause_fixed(result) -> bool:
+    """Биржа не подтвердила публикацию, но её подпись — из тех, что эта версия уже поправила
+    (FIXED_CAPTIONS): спрашивать человека не о чем, повтор по расписанию и поставит — кворка в
+    кабинете нет, сверка шла до этого. 27.12.2026 такой вопрос держал очередь кворков до самого
+    перезапуска, хотя причина была поправлена уже в работающей версии."""
+    page = (getattr(result, "after_text", "") or "").lower()
+    return any(caption in page for caption in FIXED_CAPTIONS)
 # Коннекты Kwork — месячный запас откликов аккаунта: у новичка 30, каждое предложение заказчику
 # стоит один, докупить их нельзя, норма возобновляется раз в 30 дней. В декабре 2026 запас ушёл
 # за десять дней, и с 10-го по 22-е отклик с аккаунта не уходил ни сам, ни кнопкой — а бот писал
@@ -6119,7 +6128,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 if not result.ok:
                     stopped = True
                     failure = result.text
-                    if result.unconfirmed:
+                    if result.unconfirmed and not _cause_fixed(result):
                         await self._keep_unconfirmed(chat_id, KW, item_id, result)
                         await self.bot.send_message(
                             chat_id,
@@ -6204,7 +6213,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                 if not result.ok:
                     stopped = True
                     failure = result.text
-                    if result.unconfirmed:
+                    if result.unconfirmed and not _cause_fixed(result):
                         await self._keep_unconfirmed(chat_id, PF, item_id, result)
                         try:
                             await self.bot.send_message(

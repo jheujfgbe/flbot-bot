@@ -174,6 +174,23 @@ OPTION_BY_TEXT_JS = r"""
   const option = [...s.options].find(o => o.text.replace(/\s+/g, ' ').trim() === text);
   return option ? option.value : null; }
 """
+# Подрубрика и отмеченные характеристики — по ним биржа решает, положены ли кворку пакеты
+RUBRIC_JS = """
+() => [document.querySelector('select[name=category_id]')?.value ?? '',
+       ...[...document.querySelectorAll('.js-step input[name^="attribute["]:checked')].map(n => n.id)]
+  .join('|')
+"""
+# Рубрики, которым биржа отказала в пакетах уже после «Готово»: в этой работе бота таким кворкам
+# форма не предлагается с тремя пакетами — заход с ними оставлял бы черновик и минуту ожидания.
+_rubrics_without_packages: set[str] = set()
+
+
+def _rubric_of(page) -> str:
+    """Какая подрубрика и характеристики стоят на форме; пусто — страница перестроилась."""
+    try:
+        return str(page.evaluate(RUBRIC_JS))
+    except Exception:  # noqa: BLE001 — рубрику не опознать: решит сама биржа
+        return ""
 
 
 @dataclass(frozen=True)
@@ -259,7 +276,14 @@ class FormStep(Exception):
 
 class PackagesRefused(FormStep):
     """Kwork уже после «Готово» отказал самим пакетам: этой рубрике они не положены. Кворка нет
-    (кабинет сверен) — второй заход ставит его одним пакетом, как и при любом отказе пакетов."""
+    (кабинет сверен) — второй заход ставит его одним пакетом, как и при любом отказе пакетов.
+    rubric — подрубрика с характеристиками: следующему кворку этой рубрики пакеты не предлагаются."""
+
+    def __init__(
+        self, step: str, error: BaseException, screenshot: Path | None = None, rubric: str = ""
+    ) -> None:
+        super().__init__(step, error, screenshot)
+        self.rubric = rubric
 
 
 def _step(page, name: str, action, /, *args):
@@ -815,8 +839,8 @@ def _fill_form(page, draft, cover: Path, packages: bool = True) -> bool:
     _step(page, "переход к цене", _click_next)
     page.wait_for_timeout(2_000)
     _step(page, "объём, цена и срок", _fill_price, draft)
-    if not packages:
-        return False
+    if not packages or _rubric_of(page) in _rubrics_without_packages:
+        return False  # этой рубрике биржа в пакетах уже отказала — сразу одним
     try:
         return _step(page, PACKAGES_STEP, _fill_packages, draft)
     except FormProblem as refused:
@@ -951,6 +975,8 @@ def run_kwork_page(
                     first = stuck.step
                     if isinstance(stuck, PackagesRefused):
                         why = RUBRIC_ONE_PACKAGE
+                        if stuck.rubric:
+                            _rubrics_without_packages.add(stuck.rubric)
                     log.warning(
                         "форма кворка: с тремя пакетами не дождались (шаг «%s») — захожу заново, одним "
                         "пакетом: %s",
@@ -1081,6 +1107,7 @@ def _complete_form(
         note,
         f"; подписи: {re.sub(r'\d{7,}', '<n>', said)}" if said else "",
     )
+    rubric = _rubric_of(page) if packed else ""  # до ухода в кабинет: дальше формы на странице нет
     placed = _placed_in_cabinet(page, draft.title)
     if placed is not None:
         log.info("кворк нашёлся в кабинете продавца (группа «%s») — считаю поставленным", placed.group)
@@ -1090,7 +1117,7 @@ def _complete_form(
         # Пакеты отклонила уже биржа, после «Готово»: сколько ни заполняй — ответ тот же, а одним
         # пакетом кворк проходит. Кворка нет (кабинет сверен) — вторым заходом он встанет одним.
         raise PackagesRefused(
-            PACKAGES_STEP, FormProblem(f"Kwork ответил на сохранение: {refused}", shot), shot
+            PACKAGES_STEP, FormProblem(f"Kwork ответил на сохранение: {refused}", shot), shot, rubric
         )
     text = (
         "Kwork не подтвердил создание кворка — и я ничего не отметил как поставленное. "
