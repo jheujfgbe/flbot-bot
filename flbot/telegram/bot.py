@@ -378,7 +378,7 @@ UNCONFIRMED_EXPIRE_SEC = 24 * 3600  # без ответа столько — «�
 # пакеты, которые рубрике не положены (publisher ставит таким кворк вторым заходом одним пакетом).
 FIXED_CAPTIONS = ("не менее 35% текста", "пакеты недоступны")
 PUBLISH_FIX_KV = "publish_fix"  # метка последней правки постановки: после неё повторы не ждут
-PUBLISH_FIX = "2026-12-27 рубрика пакетного оформления"
+PUBLISH_FIX = "2026-12-27 технологии сайта и очередь портфолио"
 
 
 def _cause_fixed(result) -> bool:
@@ -6157,6 +6157,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                         await self.say(chat_id, self._failure_words(result.text, previous, "Ставить") + label)
                         if not auto:
                             break
+                        if "примеров работ" in result.text.casefold():
+                            continue  # Требование портфолио относится к конкретной рубрике.
                         if first_failure == result.text:
                             break  # та же причина и у следующего: неполадка общая, дальше не идём
                         first_failure = first_failure or result.text

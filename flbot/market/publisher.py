@@ -223,6 +223,31 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
         options = [o for o in group["options"] if "свой вариант" not in o["label"].lower()]
         if not options:
             continue
+        if not native and draft.category == "Создание сайта":
+            subject = f"{draft.title} {draft.description}".casefold()
+            cms = "Wordpress" if "wordpress" in subject else "Tilda" if "tilda" in subject else "HTML"
+            field = " ".join(group.get("title", "").split()).casefold()
+            labels = {
+                "тип": "Новый сайт",
+                "вид": "Визитка" if "визитк" in subject else "Лендинг",
+                "cms": cms,
+                "язык разработки": "PHP" if cms == "Wordpress" else "JavaScript",
+                "интерфейс на javascript": "Да",
+                "фреймворк javascript": "Без фреймворка",
+                "используется css": "Да",
+                "фреймворк css": "Без фреймворка",
+                "база данных": "Предусмотрена" if cms == "Wordpress" else "Не предусмотрена",
+                "тип бд": "MySQL",
+            }
+            if field in labels:
+                hit = [o for o in options if o["label"].strip().casefold() == labels[field].casefold()]
+                if hit:
+                    return name, hit[:1]
+                if field == "язык разработки" and cms != "Wordpress":
+                    php = [o for o in options if o["label"].strip() == "PHP"]
+                    if php and "форм" in subject and cms == "HTML":
+                        return name, php[:1]
+                raise FormProblem(f"Не найден вариант «{labels[field]}» для поля «{field}».")
         if group.get("title") == "Тип":
             hit = [o for o in options if o["label"].strip() == draft.type]
             return name, hit or options[:1]

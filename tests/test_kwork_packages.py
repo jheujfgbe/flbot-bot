@@ -567,3 +567,14 @@ def test_in_a_rubric_where_the_kwork_is_made_as_a_package_the_single_one_goes_th
     page.bundle_only = True
     with pytest.raises(pub.FormProblem, match="не принимает пакет кворка: .*хотя бы одну опцию"):
         pub._fill_form(page, draft, None)
+
+
+@pytest.mark.parametrize(
+    "title, cms", [("Сайт на Tilda", "Tilda"), ("Сайт на WordPress", "Wordpress"), ("Сайт-визитка", "HTML")]
+)
+def test_site_chooses_only_its_own_platform(title, cms):
+    draft = KworkDraft(title=title, category="Создание сайта")
+    group = dict(
+        title="CMS", checked=[], options=[{"label": x} for x in ("Joomla", "Tilda", "HTML", "Wordpress")]
+    )
+    assert pub.choose({"cms": group}, draft) == ("cms", [{"label": cms}])

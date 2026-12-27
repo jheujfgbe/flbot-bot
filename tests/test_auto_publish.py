@@ -573,3 +573,17 @@ async def test_the_owner_gets_everything_switched_on_once(tmp_path):
         await db.close()
         await fresh.close()
         await paid_db.close()
+
+
+async def test_missing_site_portfolio_does_not_stop_other_services(tmp_path, monkeypatch):
+    app, db, _engine = await market_app(tmp_path, monkeypatch)
+    try:
+        await three_waiting(db)
+        calls = []
+        missing = PublishResult(False, "Необходимо загрузить не менее 5 примеров работ.")
+        monkeypatch.setattr(bot_module, "publish_kwork", publisher(dict.fromkeys(TITLES[:2], missing), calls))
+        app.config.auto.auto_kworks = True
+        await app.autopublish_round()
+        assert calls == list(TITLES[:3])
+    finally:
+        await db.close()
