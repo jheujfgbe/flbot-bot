@@ -279,15 +279,19 @@ def test_kwork_invented_before_rubrics_goes_into_the_native_one():
 
 
 class Answer:
-    """Ответ Kwork на сохранение кворка."""
+    """Ответ Kwork на сохранение кворка. Как в настоящем браузере: тело ответа читается, только
+    пока открыта та же страница — после ухода с неё браузер его уже не отдаёт."""
 
     def __init__(self, status=200, kind="application/json", body: str = "") -> None:
         self.status = status
         self.headers = {"content-type": kind}
         self.url = "https://kwork.ru/save_kwork"
         self.body = body or '{"success":false,"errors":{"description":"Заполните описание"}}'
+        self.gone = False
 
     def text(self) -> str:
+        if self.gone:
+            raise RuntimeError("Protocol error (Network.getResponseBody): No resource with given identifier")
         return self.body
 
 
@@ -335,6 +339,8 @@ class AfterPage(Page):
 
     def goto(self, url: str, **_kwargs) -> None:
         self.visited.append(url)
+        if self.answer is not None:
+            self.answer.gone = True  # страница ушла — тело прежнего ответа больше не прочитать
 
     def wait_for_timeout(self, ms: int) -> None:
         self.paused += 1

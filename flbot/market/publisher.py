@@ -1107,12 +1107,15 @@ def _complete_form(
         note,
         f"; подписи: {re.sub(r'\d{7,}', '<n>', said)}" if said else "",
     )
-    rubric = _rubric_of(page) if packed else ""  # до ухода в кабинет: дальше формы на странице нет
+    # Рубрика и слова отказа читаются, пока открыта та же страница: после ухода в кабинет тело
+    # ответа браузер уже не отдаст (27.12.2026 из-за этого отказ пакетов не узнавался — кворк
+    # оставался ждать, хотя одним пакетом прошёл бы).
+    rubric = _rubric_of(page) if packed else ""
+    refused = _refused_packages(answers) if packed else ""
     placed = _placed_in_cabinet(page, draft.title)
     if placed is not None:
         log.info("кворк нашёлся в кабинете продавца (группа «%s») — считаю поставленным", placed.group)
         return PublishResult(True, "✅ Кворк поставлен: теперь он проходит модерацию Kwork.")
-    refused = _refused_packages(answers) if packed else ""
     if refused:
         # Пакеты отклонила уже биржа, после «Готово»: сколько ни заполняй — ответ тот же, а одним
         # пакетом кворк проходит. Кворка нет (кабинет сверен) — вторым заходом он встанет одним.
