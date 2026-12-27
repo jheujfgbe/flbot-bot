@@ -25,6 +25,7 @@ from flbot.market.drafts import (
     LANGUAGE_LABELS,
     PLATFORM_LIMIT,
     TYPE_PARENT,
+    russian_option_text,
 )
 from flbot.market.seller import GROUPS_JS as CABINET_GROUPS_JS
 from flbot.market.seller import MANAGE_URL, parse_groups, title_key
@@ -157,7 +158,9 @@ SET_SELECT_JS = """
 
 ACTIVE_STEP_JS = """
 () => [...document.querySelectorAll('.js-step')].find(s => {
-  const b = s.querySelector('.js-next-step-btn'); return b && b.innerText.trim(); })?.dataset.step ?? null
+  return [...s.querySelectorAll('.js-next-step-btn')].some(b =>
+    b.getClientRects().length && getComputedStyle(b).visibility === 'visible' &&
+    b.innerText.includes('Продолжить')); })?.dataset.step ?? null
 """
 
 VALUE_JS = "(selector) => document.querySelector(selector)?.value ?? null"
@@ -440,8 +443,13 @@ def _click_next(page) -> None:
     again = False
     while time.monotonic() < deadline:
         page.wait_for_timeout(1_500)
-        if page.evaluate(ACTIVE_STEP_JS) != before:
+        current = page.evaluate(ACTIVE_STEP_JS)
+        if current and current != before:
             return
+        if not current and page.locator(DONE_BUTTON).count():
+            return
+        if not current:
+            continue
         if not again and time.monotonic() - pressed >= STEP_AGAIN_SEC:
             again = True  # шаг стоит на месте — клик, похоже, не дошёл до страницы
             log.warning("форма кворка: после «Продолжить» шаг не сменился — нажимаю событием")
@@ -834,6 +842,88 @@ def _fill_packages(page, draft) -> bool:
 
 
 PACKAGES_STEP = "три пакета"
+ONE_BUNDLE_STEP = "один пакет «Эконом»"
+# Рубрика пакетного оформления («Создание сайта»): полей объёма, цены и срока нет — кворк оформляется
+# пакетом даже в одном варианте, всё лежит в колонке «Эконом» (27.12.2026 бот останавливался здесь
+# с «На форме нет поля «Объём услуг»», и пять кворков владельца не ставились)
+BUNDLE_ONLY_JS = """
+() => { const shown = n => !!n && !!(n.offsetWidth || n.offsetHeight);
+  const single = document.getElementById('typicalPriceSelect')?.closest('.kwork-save-step__field-block');
+  return !shown(single) && shown(document.getElementById('editor-bundle-standard-description')); }
+"""
+# Готовые опции рубрики в колонке «Эконом»: отмечаются те, о которых говорит сам кворк (по основе
+# слова — 4 буквы, чтобы «форму» находила «Форма»; короткие латинские вроде CMS — целиком), ни про
+# одну не сказал — первая: биржа ждёт в пакете хотя бы одну опцию. Вернутся подписи отмеченных.
+# Проверяется настоящим движком (tests/test_form_js_syntax.py): 27.12.2026 опечатка в скобках прошла
+# фальшивую страницу тестов и упала на настоящей форме.
+READY_OPTIONS_JS = """
+(text) => { const lower = s => (s || '').toLowerCase();
+  const stems = t => [...new Set((lower(t).match(/[а-яёa-z]{4,}/g)) || [])].map(w => w.slice(0, 4));
+  const shorts = t => [...new Set((lower(t).match(/\\b[a-z]{2,3}\\b/g)) || [])];
+  const known = new Set(stems(text)); const said = lower(text); const ticked = [];
+  for (const row of document.querySelectorAll('.js-bundle-extras tr')) {
+    const label = row.querySelector('.bundle-item__field_header label');
+    const box = row.querySelector('td.js-bundle-standard input[type=checkbox]');
+    if (!label || !box || box.checked || box.disabled) continue;
+    const words = stems(label.innerText);
+    const brief = shorts(label.innerText);
+    const speaks = words.length + brief.length > 0 && words.every(w => known.has(w))
+                   && brief.every(w => said.includes(w));
+    if (speaks) { box.click(); ticked.push(label.innerText.trim()); }
+  }
+  if (!ticked.length) {
+    const first = document.querySelector('.js-bundle-extras tr td.js-bundle-standard input[type=checkbox]');
+    if (first && !first.checked && !first.disabled) { first.click(); ticked.push('первая по списку'); }
+  }
+  return ticked; }
+"""
+
+
+def _bundle_only(page) -> bool:
+    """Рубрика пакетного оформления: один кворк здесь тоже оформляется как пакет «Эконом»."""
+    try:
+        return bool(page.evaluate(BUNDLE_ONLY_JS))
+    except Exception:  # noqa: BLE001 — страница перестроилась: дальше решат шаги обычной формы
+        return False
+
+
+def _fill_one_bundle(page, draft) -> bool:
+    """Один пакет в рубрике пакетного оформления: описание, срок и цена — в колонке «Эконом», из
+    готовых опций рубрики отмечены те, о которых говорит сам кворк. Всегда False: кворк — одним пакетом."""
+    package = draft.packages[0] if draft.packages else None
+    text = russian_option_text(
+        package.text if package else draft.description, 120, "1 сайт"
+    )
+    days = package.days if package else draft.days
+    price = package.price if package else draft.price
+    seller = package.seller_price if package else draft.seller_price
+    key = "standard"
+    _type(page, page.locator(BUNDLE_EDITOR.format(key=key)), text, "пакет «Эконом»")
+    stored = str(page.evaluate(VALUE_JS, BUNDLE_STORED.format(key=key)))
+    if _plain_html(stored) != _norm(text):
+        raise FormProblem(
+            "Kwork записал описание пакета «Эконом» не полностью.",
+            _shot_at(page, "kwork-packages", BUNDLE_TABLE),
+        )
+    page.evaluate(SET_SELECT_JS, [BUNDLE_DAYS.format(key=key), str(days)])
+    page.wait_for_timeout(1_500)
+    _pick_chosen(
+        page,
+        BUNDLE_PRICE_CHOSEN.format(Key=BUNDLE_KEY[key]),
+        rf"^\s*{seller}(?!\d)",
+        "стоимость кворка",
+    )
+    if str(page.evaluate(VALUE_JS, BUNDLE_PRICE.format(Key=BUNDLE_KEY[key]))) != str(price):
+        raise FormProblem("Цена кворка не встала.", _shot_at(page, "kwork-packages", BUNDLE_TABLE))
+    ticked = page.evaluate(READY_OPTIONS_JS, f"{draft.title} {draft.description}")
+    log.info("рубрика пакетного оформления: готовых опций в «Эконом» отмечено %d", len(ticked))
+    page.wait_for_timeout(1_500)
+    errors = _bundle_errors(page)
+    if errors:
+        raise FormProblem(
+            f"Kwork не принимает пакет кворка: {errors}.", _shot_at(page, "kwork-packages", BUNDLE_TABLE)
+        )
+    return False
 
 
 def _fill_form(page, draft, cover: Path, packages: bool = True) -> bool:
@@ -848,6 +938,8 @@ def _fill_form(page, draft, cover: Path, packages: bool = True) -> bool:
     _step(page, "описание", _fill_texts, draft)
     _step(page, "переход к цене", _click_next)
     page.wait_for_timeout(2_000)
+    if _bundle_only(page):
+        return _step(page, ONE_BUNDLE_STEP, _fill_one_bundle, draft)
     _step(page, "объём, цена и срок", _fill_price, draft)
     if not packages or _rubric_of(page) in _rubrics_without_packages:
         return False  # этой рубрике биржа в пакетах уже отказала — сразу одним
@@ -1025,6 +1117,19 @@ AFTER_FILL = (
 )
 
 
+def _advance_to_done(page) -> None:
+    """После цены могут оставаться портфолио и ответы на вопросы."""
+    seen = set()
+    for _ in range(3):
+        if page.locator(DONE_BUTTON).count():
+            return
+        step = page.evaluate(ACTIVE_STEP_JS)
+        if not step or step in seen:
+            return
+        seen.add(step)
+        _click_next(page)
+
+
 def _complete_form(
     page,
     context,
@@ -1052,6 +1157,7 @@ def _complete_form(
             tuple(shot for shot in shots[1:] if shot),
             needs_confirm=True,
         )
+    _step(page, "переход к кнопке «Готово»", _advance_to_done)
     done = page.locator(DONE_BUTTON)
     if not done.count():
         return PublishResult(

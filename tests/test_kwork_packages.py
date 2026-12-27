@@ -339,6 +339,8 @@ class Page:
         self.modal_text = modal_text
         self.names = names
         self.tick_ok = tick_ok
+        self.bundle_only = False  # рубрика пакетного оформления («Создание сайта»): всё в колонке «Эконом»
+        self.ready_ticked: list[str] = []  # какие готовые опции рубрики отмечены во «Экономе»
         self.log: list = []
         self.focus: str | None = None
         self.typed: dict[str, str] = {}
@@ -404,6 +406,11 @@ class Page:
                 for index in range(len(arg))
                 for column, key in enumerate(keys)
             ]
+        if js == pub.BUNDLE_ONLY_JS:
+            return self.bundle_only
+        if js == pub.READY_OPTIONS_JS:
+            self.log.append(("ready", arg))
+            return list(self.ready_ticked)
         if "window.scrollTo" in js:
             return None
         raise AssertionError(f"не ждали такого скрипта: {js[:60]}")
@@ -530,3 +537,33 @@ def test_the_whole_form_reports_whether_the_kwork_has_packages(no_shots, monkeyp
     assert len(pub._review_shots(page, "x", packed=True)) == 4 and len(pub._review_shots(page, "x")) == 3
     monkeypatch.setattr(pub, "_fill_packages", lambda page, draft: False)
     assert pub._fill_form(page, draft, None) is False
+
+
+def test_in_a_rubric_where_the_kwork_is_made_as_a_package_the_single_one_goes_the_same_way(
+    no_shots, monkeypatch
+):
+    """27.12.2026, сервер: в рубрике «Создание сайта» полей объёма, цены и срока нет — кворк
+    оформляется пакетом даже в одном варианте, всё в колонке «Эконом» с готовыми опциями рубрики.
+    Бот останавливался с «На форме нет поля «Объём услуг»», и пять кворков владельца (сайт-визитки,
+    лендинг на Tilda, сайт на WordPress) не ставились. Теперь такой кворк сразу идёт одним пакетом:
+    описание, срок и цена — во «Эконом», из готовых опций отмечены те, о которых говорит кворк."""
+    for name in ("_fill_basics", "_click_next", "_fill_texts"):
+        monkeypatch.setattr(pub, name, lambda page, *args: None)
+    price_step = []
+    monkeypatch.setattr(pub, "_fill_price", lambda page, draft: price_step.append("цена обычная"))
+    draft = from_answer(PACKAGED)
+    page = page_with(draft)
+    page.bundle_only, page.ready_ticked = True, ["Адаптивный сайт", "Форма обратной связи"]
+    assert pub._fill_form(page, draft, None) is False
+    assert price_step == []  # обычные поля объёма и цены в этой рубрике спрятаны — их не трогаем
+    assert page.typed["#editor-bundle-standard-description"] == draft.packages[0].text
+    assert page.values["#bundle-standard-days"] == "3"
+    assert page.prices == {"#priceStandardSelect": "2500"}
+    assert ("evaluate", "click", ["bundle-switch"]) not in page.log  # без «3 пакетов» — сразу одним
+    assert ("ready", f"{draft.title} {draft.description}") in page.log
+    assert not any(entry[0] == "type" and "input[placeholder" in str(entry[1]) for entry in page.log)
+
+    page = page_with(draft, errors=["В пакете Эконом выберите хотя бы одну опцию"])
+    page.bundle_only = True
+    with pytest.raises(pub.FormProblem, match="не принимает пакет кворка: .*хотя бы одну опцию"):
+        pub._fill_form(page, draft, None)

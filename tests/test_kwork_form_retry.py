@@ -648,3 +648,39 @@ def test_next_step_that_never_works_is_a_form_problem(monkeypatch):
     with pytest.raises(pub.FormProblem, match="Kwork не принял шаг формы"):
         pub._click_next(page)
     assert page.event_clicks == 1
+
+
+@pytest.mark.parametrize("steps", [("3", "4", "5", None), ("3", "4", "3"), (None,)])
+def test_advance_to_done_stops_at_save_or_repeated_step(steps):
+    class Page:
+        index = 0
+
+        def evaluate(self, js):
+            assert js == pub.ACTIVE_STEP_JS
+            return steps[self.index]
+
+        def locator(self, selector):
+            self.selector = selector
+            return self
+
+        def count(self):
+            return int((self.selector == pub.DONE_BUTTON) == (steps[self.index] is None))
+
+        def filter(self, has_text):
+            assert has_text == "Продолжить"
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        def click(self, timeout):
+            assert self.selector == pub.NEXT_BUTTON
+            self.index += 1
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    page = Page()
+    pub._advance_to_done(page)
+    assert page.index == len(steps) - 1
