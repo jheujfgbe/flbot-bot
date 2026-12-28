@@ -227,11 +227,12 @@ def choose(groups: dict, draft) -> tuple[str, list[dict]] | None:
             subject = f"{draft.title} {draft.description}".casefold()
             cms = "Wordpress" if "wordpress" in subject else "Tilda" if "tilda" in subject else "HTML"
             field = " ".join(group.get("title", "").split()).casefold()
+            php = cms == "Wordpress" or re.search(r"\bphp\b", subject)
             labels = {
                 "тип": "Новый сайт",
                 "вид": "Визитка" if "визитк" in subject else "Лендинг",
                 "cms": cms,
-                "язык разработки": "PHP" if cms == "Wordpress" else "JavaScript",
+                "язык разработки": "PHP" if php else "JavaScript",
                 "интерфейс на javascript": "Да",
                 "фреймворк php": "Без фреймворка",
                 "фреймворк javascript": "Без фреймворка",
@@ -566,12 +567,19 @@ def _fill_basics(page, draft, cover: Path) -> None:
     page.wait_for_timeout(3_000)
     if page.evaluate(UNCHECK_JS):  # от прошлого захода могло остаться отмеченным
         page.wait_for_timeout(2_000)
-    for _ in range(10):
+    # WordPress раскрывает ещё одно обязательное поле после выбора базы.
+    previous = None
+    for _ in range(20):
         pick = choose(page.evaluate(GROUPS_JS), draft)
         if pick is None:
             break
+        if pick == previous:
+            raise FormProblem(f"Не удалось выбрать поле «{pick[0]}».")
+        previous = pick
         page.evaluate(CLICK_JS, [option["id"] for option in pick[1]])
         page.wait_for_timeout(2_500)
+    else:
+        raise FormProblem("Проверьте обязательные поля рубрики на Kwork.")
     try:
         with page.expect_response(lambda r: "upload" in r.url, timeout=30_000) as waiting:
             page.locator(COVER_INPUT).first.set_input_files(str(cover))
@@ -1206,8 +1214,15 @@ def _advance_to_done(page, site_examples=None) -> None:
         if not step or step in seen:
             return
         seen.add(step)
-        if step == "4" and site_examples:
-            _attach_site_examples(page, site_examples)
+        if step == "4":
+            if site_examples:
+                _attach_site_examples(page, site_examples)
+            counter = page.get_by_text(re.compile(r"Загружено работ\s*:")).first
+            if counter.is_visible() and re.search(r"\b[0-4]\s*/\s*5\b", counter.inner_text()):
+                raise FormProblem(
+                    "Откройте черновик на Kwork, добавьте свои работы на шаге «Портфолио» "
+                    "и нажмите «Готово». Нужно 5 примеров. Сейчас " + counter.inner_text()
+                )
         _click_next(page)
 
 
@@ -1225,6 +1240,23 @@ def _complete_form(
 ) -> PublishResult:
     """Форма уже открыта: заполнить и показать снимки (submit=False) или нажать «Готово» (submit=True).
     Не дождался — FormStep: вызывающий заходит заново."""
+    folder = None
+    if getattr(draft, "category", "") == "Создание сайта" and chat_id == getattr(
+        sessions, "site_examples_owner", None
+    ):
+        folder = getattr(sessions, "site_examples", None)
+        if folder and (folder / "tilda").is_dir():
+            # Для этих двух согласованных услуг подготовлены разные подборки.
+            if draft.title == "Создам лендинг на Tilda для вашего проекта":
+                folder = folder / "tilda"
+                if "php" not in draft.description.lower():
+                    draft = replace(
+                        draft, description=draft.description + " Добавлю обработку заявок из формы на PHP."
+                    )
+            elif draft.title == "Сделаю одностраничный сайт на WordPress с шаблоном":
+                folder = folder / "wordpress"
+            else:
+                folder = None
     packed = _fill_form(page, draft, cover, packages)
     shots = _review_shots(page, f"draft-{chat_id}", packed) if not submit else []
     if not submit:
@@ -1238,11 +1270,6 @@ def _complete_form(
             tuple(shot for shot in shots[1:] if shot),
             needs_confirm=True,
         )
-    folder = None
-    if getattr(draft, "category", "") == "Создание сайта" and chat_id == getattr(
-        sessions, "site_examples_owner", None
-    ):
-        folder = getattr(sessions, "site_examples", None)
     _step(page, "переход к кнопке «Готово»", _advance_to_done, folder)
     done = page.locator(DONE_BUTTON)
     if not done.count():

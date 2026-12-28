@@ -482,3 +482,14 @@ def test_two_kworks_are_one_service_when_they_say_the_same_in_different_words():
     to_excel = KworkDraft(title="Выгрузка в Excel", description="Данные из таблицы — в файл Excel.")
     from_1c = KworkDraft(title="Настрою выгрузку из 1С")  # одно общее слово — не одна услуга
     assert kwork_twin(to_excel, [from_1c]) is None and kwork_twin(from_1c, [to_excel]) is None
+
+
+def test_site_languages():
+    group = {"checked": False, "title": "Язык разработки",
+             "options": [{"id": "1", "label": "PHP"}, {"id": "2", "label": "JavaScript"}]}
+    draft = KworkDraft(title="Сайт на Tilda", category="Создание сайта")
+    assert choose({"lang": group}, draft)[1][0]["label"] == "JavaScript"
+    draft.description = "Обработка формы на PHP."
+    assert choose({"lang": group}, draft)[1][0]["label"] == "PHP"
+    draft.title, draft.description = "Сайт на WordPress", ""
+    assert choose({"lang": group}, draft)[1][0]["label"] == "PHP"

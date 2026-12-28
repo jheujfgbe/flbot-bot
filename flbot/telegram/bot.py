@@ -1528,7 +1528,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         saved = await self.db.kv_get(FILTERS_KV)
         if isinstance(saved, dict):
             self.config.filters = FilterRules.model_validate(
-                {**FilterRules().model_dump(), **saved}
+                {**FilterRules().model_dump(), "kwork_display_max": self.config.filters.kwork_display_max,
+                 **saved}
             )
             self.pipeline.filters = FilterEngine(self.config.filters)
 
@@ -2868,6 +2869,8 @@ class BotApp(SectionsMixin, CabinetMixin):
 
     def auto_eligible(self, item: Processed, auto: AutoConfig) -> bool:
         """Заказ, который бот без показа человеку считает безопасным взять на себя."""
+        if item.order.platform == "kwork" and self.pipeline.filters.budget_failure(item.order):
+            return False
         assessment, offers = item.assessment, item.order.raw.get("offers")
         return (
             item.verdict.ok
@@ -3325,6 +3328,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         order = await self.db.get_order(platform, external_id)
         if order is None or self.pipeline.gone(order) or key in await self.replied_keys(chat_id):
             return  # закрылся, пока ждал, или человек уже отправил сам
+        if platform == "kwork" and self.pipeline.filters.budget_failure(order):
+            return
         if self.replies_left(chat_id, platform) <= 0 or self.hourly_left(chat_id, platform) <= 0:
             return  # лимит за сутки или за час выбран: это не неудача, карточка придёт списком
         if self.cooling(chat_id, platform):
@@ -3744,15 +3749,17 @@ class BotApp(SectionsMixin, CabinetMixin):
             if chat_id != self.owner_id:
                 # Скан пишет черновики под анкету владельца. Пользователю — под его собственную:
                 # список уходит сразу, готовые отклики приезжают за ним карточками.
-                await self.db.mark_delivered(chat_id, keys)
-                delivered += len(rows)
-                listed = False
-                if not best and len(items) > 1:
-                    listed = await self.send_list(chat_id, items)
+                listed = not best and len(items) > 1
+                if listed and not await self.send_list(chat_id, items):
+                    continue  # Telegram не принял список, оставляем его на следующий круг
+                if listed:
+                    await self.db.mark_delivered(chat_id, keys)
                 ready = await self.draft_for_user(chat_id, rows, best=best)
-                if not best and not listed and not ready:
-                    # один заказ, а модель молчит — карточка без черновика лучше тишины
-                    await self.send_list(chat_id, items)
+                if not listed:
+                    if not best and not ready and not await self.send_list(chat_id, items):
+                        continue
+                    await self.db.mark_delivered(chat_id, keys)
+                delivered += len(rows)
                 await self.stats.bump("shown", len(rows) if not best else ready)
                 continue
             if not items:

@@ -113,6 +113,7 @@ class FilterRules(BaseModel):
     # В рублях. Бюджет заказа в другой валюте пересчитывается по приблизительному курсу (RUB_RATES).
     min_budget: float | None = None
     max_budget: float | None = None
+    kwork_display_max: float | None = None
     exclude_vacancies: bool = True
     only_free_reply: bool = True
     max_age_hours: float = 24
@@ -175,6 +176,25 @@ class FilterEngine:
         self._all = [_keyword_pattern(word) for word in rules.include_all]
         self._exclude = [_keyword_pattern(word) for word in rules.exclude]
 
+    def budget_failure(self, order: Order, *, display: bool = False) -> Verdict | None:
+        """Для показа на Kwork достаточно пересечения. Для отправки нужен весь диапазон."""
+        if order.budget is None:
+            return None
+        rules = self.rules
+        low = order.in_rub(order.budget_min if order.budget_min is not None else order.budget)
+        high = order.in_rub(order.budget)
+        overlap = display and order.platform == "kwork"
+        floor = high if overlap else low
+        ceiling = low if overlap else high
+        if rules.min_budget is not None and floor is not None and floor < rules.min_budget:
+            return Verdict(False, f"бюджет ниже {rules.min_budget:_.0f} ₽".replace("_", " "))
+        maximum = rules.max_budget
+        if overlap and maximum is None:
+            maximum = rules.kwork_display_max
+        if maximum is not None and ceiling is not None and ceiling > maximum:
+            return Verdict(False, f"бюджет выше {maximum:_.0f} ₽".replace("_", " "))
+        return None
+
     def check(self, order: Order, now: datetime | None = None) -> Verdict:
         """Возвращает первое правило, которое заказ не прошёл, или оценку риска."""
         rules = self.rules
@@ -195,15 +215,9 @@ class FilterEngine:
         if rules.only_free_reply and order.free_to_reply is False:
             return Verdict(False, "отклик платный")
 
-        if order.budget is not None:
-            # Нижнюю границу сравниваем с тем, что заказчик хочет заплатить, верхнюю —
-            # с его потолком. Всё — в рублях: порог один, а биржи считают в разных валютах.
-            wanted = order.in_rub(order.budget_min if order.budget_min is not None else order.budget)
-            allowed = order.in_rub(order.budget_max if order.budget_max is not None else order.budget)
-            if rules.min_budget is not None and wanted is not None and wanted < rules.min_budget:
-                return Verdict(False, f"бюджет ниже {rules.min_budget:_.0f} ₽".replace("_", " "))
-            if rules.max_budget is not None and allowed is not None and allowed > rules.max_budget:
-                return Verdict(False, f"бюджет выше {rules.max_budget:_.0f} ₽".replace("_", " "))
+        budget = self.budget_failure(order, display=True)
+        if budget:
+            return budget
 
         category = normalize(order.category)
         if rules.categories_include and not any(normalize(c) in category for c in rules.categories_include):  # noqa: E501 — длинная регулярка/формула

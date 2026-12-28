@@ -309,11 +309,35 @@ class Pipeline:
         конкурентов; first — биржи, которые встают вперёд этой очереди (fair_order).
         quick=True — быстрый обход: только самое новое с бирж, которые это умеют.
         """
-        await self.db.add_orders(await registry.fetch_orders(quick=quick))
+        orders = await registry.fetch_orders(quick=quick)
+        if not quick and any(o.platform == "kwork" for o in orders):
+            await self._restore_overlaps(orders)
+        await self.db.add_orders(orders)
         # Прочитана только та биржа, что обновила время: у прочих «давно не видели» ничего не значит.
         now = datetime.now(UTC)
         self.seen_ok = {platform: now for platform in getattr(registry, "fetched", ())}
         return fair_order(await self.db.pending_orders(limit), limit, first)
+
+    async def _restore_overlaps(self, orders: list[Order]) -> None:
+        """Однократно вернуть только видимые на бирже заказы со старым отсевом по цене."""
+        key = "kwork_overlap_restored_v1"
+        if await self.db.kv_get(key):
+            return
+        live = {o.external_id for o in orders if o.platform == "kwork"}
+        rows = await self.db.conn.execute(
+            "SELECT * FROM orders WHERE platform='kwork' AND status='skipped' AND decision='{}'"
+        )
+        for row in await rows.fetchall():
+            if row["external_id"] not in live:
+                continue
+            old = order_from_row(row)
+            if self.filters.budget_failure(old) and self.filters.check(old).ok:
+                await self.db.conn.execute(
+                    "UPDATE orders SET status='new' WHERE platform='kwork' "
+                    "AND external_id=? AND status='skipped' AND decision='{}'",
+                    (old.external_id,),
+                )
+        await self.db.kv_set(key, True)
 
     async def process_one(
         self,
