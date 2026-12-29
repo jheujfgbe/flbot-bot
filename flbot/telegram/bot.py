@@ -131,6 +131,7 @@ from flbot.market.seller import EXISTING_KV, as_story, read_seller_kworks, title
 from flbot.models import PRICE_LEVELS, Order
 from flbot.platforms import session_store
 from flbot.platforms.browser import (
+    AUTH_LOST,
     LOGIN_ON_MAC,
     LOGIN_ON_PC,
     MAC_COMMAND,
@@ -3328,6 +3329,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         order = await self.db.get_order(platform, external_id)
         if order is None or self.pipeline.gone(order) or key in await self.replied_keys(chat_id):
             return  # закрылся, пока ждал, или человек уже отправил сам
+        if platform == "kwork" and not await self.can_send(platform, chat_id):
+            return  # пока ждал, Kwork запросил новый вход
         if platform == "kwork" and self.pipeline.filters.budget_failure(order):
             return
         if self.replies_left(chat_id, platform) <= 0 or self.hourly_left(chat_id, platform) <= 0:
@@ -3354,8 +3357,9 @@ class BotApp(SectionsMixin, CabinetMixin):
             return  # пока ждал в очереди — человек выключил или подписка кончилась
         stored, problem = await self.draft_for_send(order, chat_id)
         if stored is None:
-            await self.auto_failed(
-                chat_id, item, sender, problem or "не получилось подготовить текст отклика"
+            # До биржи дело не дошло. Перегрузка модели не должна отключать автоотклики.
+            await self.auto_handed(
+                chat_id, item, sender, esc(problem or "не получилось подготовить текст отклика")
             )
             return
         if self.reply_reserved(chat_id, *key) or key in await self.replied_keys(chat_id):
@@ -3428,6 +3432,15 @@ class BotApp(SectionsMixin, CabinetMixin):
         и авто-отправка возвращается сама; удачная отправка счёт обнуляет. Третья подряд выключает
         её: молотить вслепую нельзя, — и «🏠 Главное» напоминает об этом, пока человек не включит.
         """
+        if item.order.platform == "kwork" and await self.kwork_login_lost(chat_id, reason):
+            await self.say(
+                chat_id,
+                "🔐 Kwork просит войти заново. Отклик не отправлен. "
+                "Открой «🌐 Биржи» → Kwork → «🔓 Войти». После проверки входа "
+                "автоотклики продолжатся для новых заказов.",
+                reply_markup=await self.card_buttons(item, chat_id),
+            )
+            return
         fails = self._auto_fails.get(chat_id, 0) + 1
         self._auto_fails[chat_id] = fails
         platform = item.order.platform
@@ -4857,6 +4870,18 @@ class BotApp(SectionsMixin, CabinetMixin):
         session_store.write_raw(blob, session["platform"], chat_id)
         await self.send_sessions_panel(chat_id, [session["platform"]], None)
 
+    async def kwork_login_lost(self, chat_id: int, reason: str) -> bool:
+        """Только явный отказ во входе, до отправки. Сам файл входа не удаляем."""
+        if not reason.startswith(AUTH_LOST):
+            return False
+        key = f"{SESSIONS_KV}:{chat_id}"
+        saved = await self.db.kv_get(key, {})
+        if saved.get("kwork"):
+            saved["kwork"] = False
+            await self.db.kv_set(key, saved)
+            log.warning("Kwork запросил повторный вход, отправка приостановлена до проверки")
+        return True
+
     async def check_session(self, platform: str, chat_id: int) -> str:
         """Проверяет вход пользователя на биржу и запоминает результат."""
         try:
@@ -4866,6 +4891,12 @@ class BotApp(SectionsMixin, CabinetMixin):
         saved = await self.db.kv_get(f"{SESSIONS_KV}:{chat_id}", {})
         saved[platform] = ok
         await self.db.kv_set(f"{SESSIONS_KV}:{chat_id}", saved)
+        if platform == "kwork" and ok:
+            for kind in (KW, PF):
+                key = f"{AUTOPUB_KV}:{kind.key}:{chat_id}"
+                note = await self.db.kv_get(key)
+                if isinstance(note, dict) and str(note.get("last") or "").startswith(AUTH_LOST):
+                    await self.db.kv_delete(key)
         return ("✅ " if ok else "❌ ") + text
 
     async def can_send(self, platform: str, chat_id: int) -> bool:
@@ -5185,6 +5216,8 @@ class BotApp(SectionsMixin, CabinetMixin):
 
     async def report_send(self, chat_id: int, order, result: SendResult) -> None:
         """Итог отправки в чат. Биржа не подтвердила — спрашивает человека: у него виднее."""
+        if order.platform == "kwork" and not result.sent and not result.unconfirmed:
+            await self.kwork_login_lost(chat_id, result.text)
         label = f" — «{esc(order.title[:70])}»"
         if result.sent:
             first = not await self.db.kv_get(f"{SEND_OK_KV}:{chat_id}")
@@ -5371,6 +5404,8 @@ class BotApp(SectionsMixin, CabinetMixin):
         result = await prepare_offer(
             self.sessions, platform, chat_id, external_id, stored["text"], price, days, order.title
         )
+        if platform == "kwork" and not result.needs_confirm:
+            await self.kwork_login_lost(chat_id, result.text)
         label = f" — «{esc(order.title[:70])}»"
         await self.send_shot(chat_id, result)
         if result.needs_confirm:
@@ -6284,6 +6319,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                 result = await (save_sample if submit else prepare_sample)(self.sessions, chat_id, made)
         finally:
             self._market_busy.discard(chat_id)
+        if not result.ok and not result.unconfirmed:
+            await self.kwork_login_lost(chat_id, result.text)
         await self.send_shots(chat_id, result)
         label = f"\n\n{kind.icon} «{esc(made.title[:60])}»"
         if result.needs_confirm:
@@ -6429,7 +6466,7 @@ class BotApp(SectionsMixin, CabinetMixin):
                     else:
                         stopped = True
                         await self.say(chat_id, self._failure_words(result.text, previous, "Ставить") + label)
-                        if not auto:
+                        if await self.kwork_login_lost(chat_id, result.text) or not auto:
                             break
                         if "примеров работ" in result.text.casefold():
                             continue  # Требование портфолио относится к конкретной рубрике.
@@ -6455,7 +6492,9 @@ class BotApp(SectionsMixin, CabinetMixin):
             short = stopped and previous == failure  # о сбое уже сказали одной строкой
             outcome = PublishOutcome(placed, twins, stopped, unconfirmed, failure)
             text = ""
-            if stopped and left < 2:
+            if stopped and failure.startswith(AUTH_LOST):
+                text = "Очередь сохранена. Войди снова через «🌐 Биржи» → Kwork."
+            elif stopped and left < 2:
                 if retry and not short:
                     text = AUTOPUB_RETRY
             elif stopped:
@@ -6532,8 +6571,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                     stopped = True
                     words = self._failure_words(result.text, previous, "Сохранить")
                     await self.say(chat_id, words + label)
-                    if first_failure == result.text:
-                        break  # та же причина и у следующего: неполадка общая, дальше не идём
+                    if await self.kwork_login_lost(chat_id, result.text) or first_failure == result.text:
+                        break
                     first_failure = first_failure or result.text
                     continue  # у этого примера своя причина — остальные тоже пробуем
                 items = await self.market_items(PF, chat_id)
@@ -6545,7 +6584,9 @@ class BotApp(SectionsMixin, CabinetMixin):
                 await asyncio.sleep(random.uniform(*PUBLISH_GAP))  # перед следующим — как человек
             unconfirmed = (self._market_unconfirmed.get(chat_id) or ("",))[0] == PF.key
             short = stopped and previous == failure  # о сбое уже сказали одной строкой
-            if stopped:
+            if stopped and failure.startswith(AUTH_LOST):
+                text = "Очередь сохранена. Войди снова через «🌐 Биржи» → Kwork."
+            elif stopped:
                 text = f"Остальные ({total - placed - held - len(questions)}) ждут своей очереди."
                 text += f"\n\n{AUTOPUB_RETRY}"
             else:
@@ -6758,6 +6799,8 @@ class BotApp(SectionsMixin, CabinetMixin):
                 continue
             auto = await self.person_auto(chat_id)
             for kind in (KW, PF):
+                if not await self.can_send("kwork", chat_id):
+                    break  # предыдущая публикация потребовала повторного входа
                 if not getattr(auto, PUBLISH_SWITCH[kind]) or chat_id in self._market_busy:
                     continue
                 waiting = await self.market_waiting(kind, chat_id)

@@ -587,3 +587,32 @@ async def test_missing_site_portfolio_does_not_stop_other_services(tmp_path, mon
         assert calls == list(TITLES[:3])
     finally:
         await db.close()
+
+
+async def test_login_loss_pauses_only_this_kwork_queue_until_verified(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    app, db, _ = await market_app(tmp_path, monkeypatch)
+    try:
+        ids = await three_waiting(db)
+        calls = []
+        lost = PublishResult(False, "Kwork просит войти: сессия не сработала")
+        monkeypatch.setattr(bot_module, "publish_kwork", publisher({TITLES[0]: lost}, calls))
+        app.config.auto.auto_kworks = True
+        await db.kv_set("sessions:2", {"kwork": True})
+        await app.autopublish_round()
+        await app.autopublish_round()
+        assert calls == [TITLES[0]]
+        assert not await app.can_send("kwork", 1)
+        assert await app.can_send("kwork", 2)
+        assert (await note_of(db))["last"] == lost.text
+        monkeypatch.setattr(app.sessions, "check", AsyncMock(return_value=(True, "OK")))
+        await app.check_session("kwork", 1)
+        assert await note_of(db) is None
+        monkeypatch.setattr(bot_module, "publish_kwork", publisher({}, calls))
+        await app.autopublish_round()
+        assert calls == [TITLES[0], *TITLES]
+        saved = await db.kv_get("kwork_drafts:1")
+        assert all(saved[key]["sent"] for key in ids)
+    finally:
+        await db.close()

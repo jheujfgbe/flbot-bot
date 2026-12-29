@@ -1099,6 +1099,8 @@ def run_kwork_page(
             with ExitStack() as stack:  # неудачный заход закрывает свою страницу, второй — с новой
                 failure, source, context, page, shot = _open_form(stack, playwright, sessions, chat_id)
                 try:
+                    if page is None and failure.startswith(AUTH_LOST):
+                        return PublishResult(False, failure, shot)
                     if page is None:
                         raise FormStep(OPEN_STEP, RuntimeError(failure), shot)
                     done = _complete_form(

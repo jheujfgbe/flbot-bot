@@ -705,3 +705,29 @@ async def test_home_screen_tells_what_is_waiting(tmp_path):
         assert any("Сделать парсер товаров" in text for text in app.bot.sent)  # список открытых заказов
     finally:
         await db.close()
+
+
+async def test_login_loss_is_not_a_send_failure(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    db = await Database.open(tmp_path / "bot.db")
+    try:
+        app = await lightning_app(db)
+        item = best("1")
+        await stored(db, item)
+        send = AsyncMock(return_value=SendResult(False, "Kwork просит войти: сессия не сработала"))
+        monkeypatch.setattr(app, "send_offer", send)
+        await app.auto_send(1, item, "lightning")
+        assert not await app.can_send("kwork", 1)
+        await app.auto_send(1, item, "lightning")
+        assert send.await_count == 1
+        assert not app.cooling(1, "kwork") and not app._auto_fails.get(1)
+        monkeypatch.setattr(app.sessions, "check", AsyncMock(return_value=(True, "OK")))
+        await app.check_session("kwork", 1)
+        assert await app.can_send("kwork", 1)
+        monkeypatch.setattr(app, "draft_for_send", AsyncMock(return_value=(None, "Модель перегружена")))
+        await app.auto_send(1, item, "lightning")
+        assert not app.cooling(1, "kwork") and not app._auto_fails.get(1)
+        assert send.await_count == 1
+    finally:
+        await db.close()
