@@ -6130,6 +6130,9 @@ class BotApp(SectionsMixin, CabinetMixin):
         if action in {"price", "days"}:
             await self.market_adjust(callback, kind, item_id, made, action)
         elif action == "drop":
+            editing = self._market_edit.get(chat_id)
+            if editing and editing[:2] == (kind.key, item_id):
+                self._market_edit.pop(chat_id, None)
             items.pop(item_id)
             await self.market_save(kind, chat_id, items)
             await callback.answer("Убрал")
