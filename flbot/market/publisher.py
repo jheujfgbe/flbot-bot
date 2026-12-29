@@ -25,7 +25,9 @@ from flbot.market.drafts import (
     LANGUAGE_LABELS,
     PLATFORM_LIMIT,
     TYPE_PARENT,
+    localized_title,
     russian_option_text,
+    title_needs_russian,
 )
 from flbot.market.seller import GROUPS_JS as CABINET_GROUPS_JS
 from flbot.market.seller import MANAGE_URL, parse_groups, title_key
@@ -549,10 +551,13 @@ def find_rubric(page, category: str) -> tuple[str, str, str]:
 
 def _fill_basics(page, draft, cover: Path) -> None:
     """Шаг «Основное»: название, рубрика, характеристики, обложка."""
-    page.locator(TITLE_EDITOR).first.click(timeout=ACTION_TIMEOUT_MS)
+    if title_needs_russian(draft.title):
+        raise FormProblem("Измените название кворка. Kwork требует минимум 35% русского текста.")
+    editor = page.locator(TITLE_EDITOR).first
+    editor.click(timeout=ACTION_TIMEOUT_MS)
     page.keyboard.press("Control+A")
     page.keyboard.press("Delete")
-    page.keyboard.type(draft.title, delay=15)
+    page.keyboard.insert_text(draft.title)
     if not page.locator(PARENT_SELECT).count():
         raise FormProblem(
             "На форме нет выбора рубрики — страница изменилась.", _screenshot(page, "kwork-new")
@@ -592,6 +597,12 @@ def _fill_basics(page, draft, cover: Path) -> None:
     except Exception as exc:  # noqa: BLE001 — не поймали ответа: дальше скажут подписи биржи
         log.warning("обложка: ответа о загрузке не дождались (%s)", exc.__class__.__name__)
     page.wait_for_timeout(2_500)
+    # При обновлении рубрики редактор иногда перерисовывается.
+    if title_key(editor.inner_text()) != title_key(draft.title):
+        editor.fill(draft.title, timeout=ACTION_TIMEOUT_MS)
+        editor.blur()
+        if title_key(editor.inner_text()) != title_key(draft.title):
+            raise FormProblem("Kwork не сохранил полное название кворка. Проверьте черновик.")
 
 
 def _editor(page, instruction: bool):
@@ -1257,6 +1268,9 @@ def _complete_form(
                 folder = folder / "wordpress"
             else:
                 folder = None
+    title = localized_title(draft.title)
+    if title != draft.title:
+        draft = replace(draft, title=title)
     packed = _fill_form(page, draft, cover, packages)
     shots = _review_shots(page, f"draft-{chat_id}", packed) if not submit else []
     if not submit:

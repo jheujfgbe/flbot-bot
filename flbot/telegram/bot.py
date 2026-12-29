@@ -6710,7 +6710,12 @@ class BotApp(SectionsMixin, CabinetMixin):
         titles = await self.exchange_titles(chat_id)
         if not titles:
             return
-        placed = [item_id for item_id, made in waiting.items() if title_key(made.title) in titles]
+        from flbot.market.drafts import localized_title
+
+        placed = [
+            item_id for item_id, made in waiting.items()
+            if title_key(made.title) in titles or title_key(localized_title(made.title)) in titles
+        ]
         for item_id in placed:
             items[item_id]["sent"] = time.time()
             log.info("кворк уже стоит на бирже (сверка с кабинетом продавца) — отмечен поставленным")

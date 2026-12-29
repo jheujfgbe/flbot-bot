@@ -295,6 +295,29 @@ def russian_share(text: object) -> float:
     return cyrillic / (cyrillic + latin) if cyrillic + latin else 1.0
 
 
+def title_needs_russian(title: str) -> bool:
+    """На первом шаге учитываем также пробелы, цифры и знаки в заголовке."""
+    return bool(title) and len(_CYRILLIC_LETTER.findall(title)) < 0.35 * len(title)
+
+
+def localized_title(title: str) -> str:
+    """Для старых черновиков заменяем только известные слова, сохраняя состав услуги."""
+    if not title_needs_russian(title):
+        return title
+    words = {
+        **BRANDS, "bot": "бот", "bots": "боты", "python": "Пайтон",
+        "design": "дизайн", "landing": "лендинг", "website": "сайт", "sheets": "Таблицы",
+    }
+    candidate = re.sub(
+        r"(?<![\w./@])[a-zA-Z]+(?![\w./])",
+        lambda m: words.get(m[0].lower(), m[0]),
+        title,
+    )
+    if len(candidate) <= TITLE_MAX and not title_needs_russian(candidate):
+        return candidate
+    return title
+
+
 def mixed_alphabets(text: object) -> bool:
     """В тексте есть и русские, и латинские буквы."""
     text = str(text or "")
@@ -787,7 +810,7 @@ def kwork_problems(
         caps = _CAPS.search(text)
         if caps:
             problems.append(f"в поле «{name}» слово целиком заглавными («{caps.group(0)}»)")
-        if russian_share(text) < RUSSIAN_MIN:
+        if russian_share(text) < RUSSIAN_MIN or (name == "название" and title_needs_russian(text)):
             problems.append(f"в поле «{name}» слишком много латиницы — биржа требует текст по-русски")
     if draft.description and draft.instruction and similarity(draft.description, draft.instruction) > 0.7:
         problems.append("описание и «что нужно от заказчика» почти совпадают — это разные тексты")

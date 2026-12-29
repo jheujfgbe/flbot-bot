@@ -92,3 +92,13 @@ def test_option_names_and_hints_do_not_mix_alphabets():
 def test_the_model_is_told_to_keep_the_volume_russian():
     assert "объём одной услуги, до 30 знаков, по-русски и без латинских букв" in SYSTEM
     assert "опция пакета, до 18 знаков, только по-русски, без латинских букв" in SYSTEM
+
+
+def test_kwork_title_preserves_the_service_and_unknown_names():
+    from flbot.market.drafts import localized_title, title_needs_russian
+
+    assert localized_title("Создам Telegram-бот") == "Создам Telegram-бот"
+    assert localized_title("Сделаю Telegram Bot 24/7") == "Сделаю Телеграм бот 24/7"
+    assert title_needs_russian("Создам API / CRM / AI")
+    assert not title_needs_russian("Настрою Telegram-бот")
+    assert localized_title("Сделаю YourBot.io 24/7") == "Сделаю YourBot.io 24/7"
